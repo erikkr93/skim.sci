@@ -129,6 +129,42 @@ class SkimRepository {
     return rows.map(AreaScanRun.fromJson).toList();
   }
 
+  Future<String> addSeedPaper({
+    required String areaId,
+    String? doi,
+    String? arxivId,
+    String? title,
+  }) async {
+    final trimmedDoi = doi?.trim();
+    final trimmedArxivId = arxivId?.trim();
+    final trimmedTitle = title?.trim();
+    final result = await _client.rpc<Object?>(
+      'add_seed_paper',
+      params: <String, dynamic>{
+        'p_area_id': areaId,
+        'p_doi':
+            (trimmedDoi != null && trimmedDoi.isNotEmpty) ? trimmedDoi : null,
+        'p_arxiv_id': (trimmedArxivId != null && trimmedArxivId.isNotEmpty)
+            ? trimmedArxivId
+            : null,
+        'p_title': (trimmedTitle != null && trimmedTitle.isNotEmpty)
+            ? trimmedTitle
+            : null,
+      },
+    );
+    return result.toString();
+  }
+
+  Future<List<AreaCandidate>> listSeedPapers(String areaId) async {
+    final rows = await _client
+        .from('area_candidates')
+        .select('*, works($_workColumns)')
+        .eq('area_id', areaId)
+        .eq('is_seed', true)
+        .order('discovered_at', ascending: false);
+    return rows.map(AreaCandidate.fromJson).toList();
+  }
+
   // --- Candidates & Triage ---
 
   Future<List<AreaCandidate>> listTriageCandidates(String areaId) async {

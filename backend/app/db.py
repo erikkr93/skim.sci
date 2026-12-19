@@ -8,7 +8,7 @@ from supabase import create_client
 
 from app.config import Settings
 from app.models import NormalizedWork, PaperRelationOutput, QuestionMutation
-from app.sources.dedup import canonicalize_work, work_identity_keys
+from app.sources.dedup import canonicalize_work, compute_title_fingerprint, work_identity_keys
 
 logger = logging.getLogger(__name__)
 
@@ -225,6 +225,87 @@ class SkimRepository:
         resp = self.client.table("works").select("*").eq("id", work_id).limit(1).execute()
         rows = resp.data or []
         return rows[0] if rows else None
+
+    def update_work_metadata(
+        self,
+        work_id: str,
+        work: NormalizedWork,
+        embedding: list[float] | None = None,
+    ) -> dict[str, Any]:
+        """Update an existing canonical work row with fetched metadata and optional embedding.
+
+        Preserves existing non-null identifiers, replaces placeholder 'Seed paper (...)'
+        titles with the fetched real title, computes title_fingerprint if missing, and
+        returns the updated row dict.
+        """
+        existing = self.get_work(work_id)
+        if existing is None:
+            raise ValueError(f"Work {work_id} not found")
+
+        canon = canonicalize_work(work)
+        updates: dict[str, Any] = {}
+
+        existing_title = str(existing.get("title") or "").strip()
+        is_placeholder_title = not existing_title or existing_title.startswith("Seed paper (")
+        if canon.title and is_placeholder_title and not canon.title.startswith("Seed paper ("):
+            updates["title"] = canon.title
+            if canon.title_fingerprint:
+                updates["title_fingerprint"] = canon.title_fingerprint
+
+        if not existing.get("title_fingerprint") and "title_fingerprint" not in updates:
+            fp = canon.title_fingerprint or compute_title_fingerprint(
+                updates.get("title") or existing_title
+            )
+            if fp:
+                updates["title_fingerprint"] = fp
+
+        for field in (
+            "doi",
+            "arxiv_id",
+            "pmid",
+            "openalex_id",
+            "s2_paper_id",
+            "oa_url",
+            "venue",
+        ):
+            new_val = getattr(canon, field)
+            if new_val and not existing.get(field):
+                updates[field] = new_val
+
+        if canon.published_at and not existing.get("published_at"):
+            updates["published_at"] = canon.published_at.isoformat()
+
+        if canon.abstract and (
+            not existing.get("abstract")
+            or len(canon.abstract) > len(str(existing.get("abstract")))
+        ):
+            updates["abstract"] = canon.abstract
+
+        authors_payload = [a.model_dump(exclude_none=True) for a in canon.authors]
+        if authors_payload and not existing.get("authors"):
+            updates["authors"] = authors_payload
+
+        if embedding is not None:
+            updates["embedding"] = _serialize_vector(embedding)
+
+        if canon.metadata:
+            merged_meta = dict(existing.get("metadata") or {})
+            for key, val in canon.metadata.items():
+                if val is not None and key not in merged_meta:
+                    merged_meta[key] = val
+            if merged_meta != (existing.get("metadata") or {}):
+                updates["metadata"] = merged_meta
+
+        if updates:
+            resp = (
+                self.client.table("works")
+                .update(updates)
+                .eq("id", work_id)
+                .execute()
+            )
+            row = (resp.data or [None])[0]
+            return row if row is not None else {**existing, **updates}
+        return existing
 
     def update_work_fulltext(
         self,

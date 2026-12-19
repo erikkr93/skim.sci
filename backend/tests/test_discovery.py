@@ -3,10 +3,11 @@ from datetime import date
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 
 from app.config import Settings
-from app.db import parse_vector
+from app.db import SkimRepository, parse_vector
 from app.models import AreaQueryPlan, Author, NormalizedWork, TriageCardOutput
 from app.pipelines.discovery import (
     compute_preference_embedding,
@@ -21,8 +22,9 @@ from app.sources.dedup import (
     normalize_openalex_id,
     normalize_pmid,
 )
-from app.sources.openalex import normalize_openalex_work, reconstruct_abstract
+from app.sources.openalex import OpenAlexClient, normalize_openalex_work, reconstruct_abstract
 from app.sources.preprints import (
+    ArxivClient,
     normalize_biorxiv_item,
     normalize_epmc_item,
     parse_arxiv_feed,
@@ -280,6 +282,7 @@ class _FakeRepo:
         self.finished_runs: list[dict[str, Any]] = []
         self.updated_states: dict[str, dict[str, Any]] = {}
         self.works: dict[str, dict[str, Any]] = {}
+        self.updated_work_metadata: list[tuple[str, NormalizedWork, list[float] | None]] = []
         self.upserted_candidates: list[dict[str, Any]] = []
         self._work_seq = 1
 
@@ -352,6 +355,37 @@ class _FakeRepo:
         self._work_seq += 1
         self.works[key] = row
         return row, True
+
+    def update_work_metadata(
+        self,
+        work_id: str,
+        work: NormalizedWork,
+        embedding: list[float] | None = None,
+    ) -> dict[str, Any]:
+        self.updated_work_metadata.append((work_id, work, embedding))
+        existing: dict[str, Any] = {"id": work_id}
+        for rows in self.candidates_by_area.values():
+            for cand in rows:
+                w = cand.get("works")
+                if isinstance(w, dict) and str(w.get("id")) == work_id:
+                    existing = dict(w)
+                    break
+        updated = {**existing}
+        if work.title and (
+            not updated.get("title") or str(updated.get("title")).startswith("Seed paper (")
+        ):
+            updated["title"] = work.title
+        for field in ("doi", "arxiv_id", "pmid", "openalex_id", "s2_paper_id", "oa_url", "venue"):
+            val = getattr(work, field)
+            if val and not updated.get(field):
+                updated[field] = val
+        if work.abstract and not updated.get("abstract"):
+            updated["abstract"] = work.abstract
+        if work.title_fingerprint and not updated.get("title_fingerprint"):
+            updated["title_fingerprint"] = work.title_fingerprint
+        if embedding is not None:
+            updated["embedding"] = embedding
+        return updated
 
     def upsert_area_candidate(
         self,
@@ -557,3 +591,364 @@ def test_run_all_areas_discovery_isolates_failures(monkeypatch: pytest.MonkeyPat
     assert results[0]["status"] == "failed"
     assert results[1]["status"] == "completed"
     assert results[1]["candidates_added"] == 3
+
+
+@pytest.mark.asyncio
+async def test_openalex_get_work_by_doi() -> None:
+    settings = _make_settings(openalex_email="test@example.org")
+    payload = {
+        "id": "https://openalex.org/W555666",
+        "display_name": "AlphaFold 3 Structure Prediction",
+        "doi": "https://doi.org/10.1038/s41586-024-07487-w",
+        "abstract_inverted_index": {"Accurate": [0], "biomolecular": [1], "prediction.": [2]},
+        "authorships": [{"author": {"display_name": "John Jumper"}}],
+        "publication_date": "2024-05-08",
+        "primary_location": {"source": {"display_name": "Nature"}},
+        "open_access": {"is_oa": True, "oa_status": "hybrid"},
+    }
+    mock_http = MagicMock()
+    mock_http.get = AsyncMock(
+        return_value=httpx.Response(
+            200,
+            json=payload,
+            request=httpx.Request(
+                "GET", "https://api.openalex.org/works/https://doi.org/10.1038/s41586-024-07487-w"
+            ),
+        )
+    )
+    client = OpenAlexClient(settings, client=mock_http)
+
+    work = await client.get_work_by_doi("https://doi.org/10.1038/S41586-024-07487-W")
+    assert work is not None
+    assert work.openalex_id == "W555666"
+    assert work.doi == "10.1038/s41586-024-07487-w"
+    assert work.title == "AlphaFold 3 Structure Prediction"
+    assert work.abstract == "Accurate biomolecular prediction."
+    assert work.discovery_channel == "seed"
+    called_url = mock_http.get.await_args.args[0]
+    assert called_url == "https://api.openalex.org/works/https://doi.org/10.1038/s41586-024-07487-w"
+
+    mock_http.get = AsyncMock(
+        return_value=httpx.Response(
+            404,
+            request=httpx.Request(
+                "GET", "https://api.openalex.org/works/https://doi.org/10.1000/missing"
+            ),
+        )
+    )
+    assert await client.get_work_by_doi("10.1000/missing") is None
+
+    mock_http.get = AsyncMock(
+        return_value=httpx.Response(
+            200,
+            json={},
+            request=httpx.Request(
+                "GET", "https://api.openalex.org/works/https://doi.org/10.1000/empty"
+            ),
+        )
+    )
+    assert await client.get_work_by_doi("10.1000/empty") is None
+
+    mock_http.get = AsyncMock()
+    assert await client.get_work_by_doi("not-a-doi") is None
+    mock_http.get.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_arxiv_get_arxiv_by_id() -> None:
+    xml_ok = """<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
+      <entry>
+        <id>http://arxiv.org/abs/2612.99999v3</id>
+        <published>2026-12-10T00:00:00Z</published>
+        <title>Diffusion on Riemannian Manifolds</title>
+        <summary>Geometric generative modeling.</summary>
+        <author><name>Emmy Noether</name></author>
+      </entry>
+    </feed>"""
+    mock_http = MagicMock()
+    mock_http.get = AsyncMock(
+        return_value=httpx.Response(
+            200,
+            text=xml_ok,
+            request=httpx.Request("GET", "https://export.arxiv.org/api/query"),
+        )
+    )
+    client = ArxivClient(client=mock_http)
+
+    work = await client.get_arxiv_by_id("arXiv:2612.99999v3.pdf")
+    assert work is not None
+    assert work.arxiv_id == "2612.99999"
+    assert work.title == "Diffusion on Riemannian Manifolds"
+    assert work.abstract == "Geometric generative modeling."
+    assert work.discovery_channel == "seed"
+    assert mock_http.get.await_args.kwargs["params"] == {"id_list": "2612.99999"}
+
+    xml_err = """<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <id>http://arxiv.org/api/errors#incorrect_id_format</id>
+        <title>Error</title>
+        <summary>incorrect id format</summary>
+      </entry>
+    </feed>"""
+    mock_http.get = AsyncMock(
+        return_value=httpx.Response(
+            200,
+            text=xml_err,
+            request=httpx.Request("GET", "https://export.arxiv.org/api/query"),
+        )
+    )
+    assert await client.get_arxiv_by_id("2612.00000") is None
+
+    mock_http.get = AsyncMock()
+    assert await client.get_arxiv_by_id("   ") is None
+    mock_http.get.assert_not_awaited()
+
+
+def test_update_work_metadata_preserves_ids_and_replaces_placeholder() -> None:
+    store: dict[str, dict[str, Any]] = {
+        "w-1": {
+            "id": "w-1",
+            "title": "Seed paper (10.1000/abc)",
+            "doi": "10.1000/abc",
+            "arxiv_id": None,
+            "openalex_id": None,
+            "abstract": None,
+            "authors": [],
+            "title_fingerprint": None,
+            "embedding": None,
+            "metadata": {"source": "manual"},
+        }
+    }
+    captured_updates: list[dict[str, Any]] = []
+
+    class _FakeQuery:
+        def __init__(self) -> None:
+            self._eq_id: str | None = None
+            self._update_payload: dict[str, Any] | None = None
+
+        def select(self, _cols: str) -> "_FakeQuery":
+            return self
+
+        def update(self, payload: dict[str, Any]) -> "_FakeQuery":
+            self._update_payload = payload
+            return self
+
+        def eq(self, _col: str, val: str) -> "_FakeQuery":
+            self._eq_id = val
+            return self
+
+        def limit(self, _n: int) -> "_FakeQuery":
+            return self
+
+        def execute(self) -> Any:
+            row = store.get(self._eq_id or "")
+            if self._update_payload is not None and row is not None:
+                captured_updates.append(dict(self._update_payload))
+                row.update(self._update_payload)
+                return MagicMock(data=[dict(row)])
+            return MagicMock(data=[dict(row)] if row else [])
+
+    fake_sb = MagicMock()
+    fake_sb.table.return_value = _FakeQuery()
+    repo = SkimRepository(_make_settings(), client=fake_sb)
+
+    hydrated = NormalizedWork(
+        title="Real Paper Title",
+        abstract="Detailed abstract.",
+        doi="10.9999/should-not-overwrite",
+        arxiv_id="2612.12345v2",
+        openalex_id="https://openalex.org/W4242",
+        authors=[Author(name="Ada Lovelace")],
+        metadata={"cited_by_count": 10},
+    )
+    updated = repo.update_work_metadata("w-1", hydrated, embedding=[0.1, 0.2, 0.3])
+    assert updated["title"] == "Real Paper Title"
+    assert updated["doi"] == "10.1000/abc"  # preserved existing non-null ID
+    assert updated["arxiv_id"] == "2612.12345"
+    assert updated["openalex_id"] == "W4242"
+    assert updated["abstract"] == "Detailed abstract."
+    assert updated["title_fingerprint"] == "real paper title"
+    assert updated["embedding"] == [0.1, 0.2, 0.3]
+    assert updated["metadata"] == {"source": "manual", "cited_by_count": 10}
+
+
+def test_run_area_discovery_hydrates_doi_and_arxiv_seeds() -> None:
+    settings = _make_settings(daily_triage_limit_per_area=5)
+    area = {
+        "id": "area-1",
+        "name": "Geometric ML",
+        "description": "Equivariant and manifold generative models.",
+        "query_config": {"search_queries": ["geometric generative model"]},
+    }
+    existing_candidates = [
+        {
+            "work_id": "seed-doi",
+            "decision": "included",
+            "is_seed": True,
+            "works": {
+                "id": "seed-doi",
+                "title": "Seed paper (10.1000/doi-seed)",
+                "doi": "10.1000/doi-seed",
+                "openalex_id": None,
+                "abstract": None,
+                "embedding": None,
+            },
+        },
+        {
+            "work_id": "seed-arxiv",
+            "decision": "included",
+            "is_seed": True,
+            "works": {
+                "id": "seed-arxiv",
+                "title": "Seed paper (2612.99999)",
+                "doi": None,
+                "arxiv_id": "2612.99999",
+                "abstract": None,
+                "embedding": None,
+            },
+        },
+        {
+            "work_id": "seed-embed-only",
+            "decision": "included",
+            "is_seed": True,
+            "works": {
+                "id": "seed-embed-only",
+                "title": "Already Fetched Seed",
+                "doi": "10.1000/has-meta",
+                "openalex_id": "W777",
+                "abstract": "Already has abstract.",
+                "embedding": None,
+            },
+        },
+        {
+            "work_id": "seed-fail",
+            "decision": "included",
+            "is_seed": True,
+            "works": {
+                "id": "seed-fail",
+                "title": "Seed paper (10.1000/fail)",
+                "doi": "10.1000/fail",
+                "openalex_id": None,
+                "abstract": None,
+                "embedding": None,
+            },
+        },
+    ]
+    repo = _FakeRepo([area], {"area-1": existing_candidates})
+
+    gemini = MagicMock()
+    # Area embedding points along y-axis; hydrated seed embeddings point along x-axis.
+    gemini.embed_text.side_effect = lambda text: (
+        [0.0, 1.0, 0.0] if "Geometric ML" in text else [1.0, 0.0, 0.0]
+    )
+    gemini.embed_texts.side_effect = lambda texts: [[0.9, 0.1, 0.0] for _ in texts]
+    gemini.generate_triage_card.side_effect = lambda **kw: TriageCardOutput(
+        relevance_score=0.88,
+        tldr=f"TLDR for {kw['work'].title}",
+        match_rationale="Matches hydrated seed.",
+    )
+
+    oa_client = MagicMock()
+
+    async def fake_oa_by_doi(doi: str) -> NormalizedWork | None:
+        if doi == "10.1000/fail":
+            raise RuntimeError("OpenAlex 500")
+        if doi == "10.1000/doi-seed":
+            return NormalizedWork(
+                title="Equivariant Diffusion Seed",
+                abstract="Hydrated DOI seed abstract.",
+                doi="10.1000/doi-seed",
+                openalex_id="W555",
+                discovery_channel="seed",
+            )
+        return None
+
+    oa_client.get_work_by_doi = AsyncMock(side_effect=fake_oa_by_doi)
+    oa_client.search_works = AsyncMock(
+        return_value=[
+            # Matches hydrated seed's OpenAlex ID -> must be skipped!
+            NormalizedWork(
+                title="Equivariant Diffusion Seed Copy",
+                openalex_id="W555",
+                discovery_channel="openalex_search",
+            ),
+            NormalizedWork(
+                title="New Geometric Model",
+                doi="10.1000/fresh",
+                abstract="Fresh paper.",
+                published_at=date.today(),
+                discovery_channel="openalex_search",
+            ),
+        ]
+    )
+    oa_client.get_citing_works = AsyncMock(return_value=[])
+
+    arxiv_client = MagicMock()
+    arxiv_client.get_arxiv_by_id = AsyncMock(
+        return_value=NormalizedWork(
+            title="Riemannian Flow Seed",
+            abstract="Hydrated arXiv seed abstract.",
+            arxiv_id="2612.99999",
+            discovery_channel="seed",
+        )
+    )
+    arxiv_client.search = AsyncMock(return_value=[])
+
+    biorxiv_client = MagicMock()
+    biorxiv_client.search = AsyncMock(return_value=[])
+    epmc_client = MagicMock()
+    epmc_client.search = AsyncMock(return_value=[])
+    s2_client = MagicMock()
+    s2_client.get_citations = AsyncMock(return_value=[])
+    s2_client.get_recommendations = AsyncMock(return_value=[])
+
+    result = run_area_discovery(
+        area=area,
+        repo=repo,  # type: ignore[arg-type]
+        gemini=gemini,
+        settings=settings,
+        lookback_days=7,
+        openalex_client=oa_client,
+        arxiv_client=arxiv_client,
+        biorxiv_client=biorxiv_client,
+        epmc_client=epmc_client,
+        s2_client=s2_client,
+    )
+
+    assert result["status"] == "completed"
+    assert result["stats"]["seeds_hydrated"] == 3
+    assert "seed_hydration:seed-fail" in result["stats"]["errors"]
+
+    # seed-embed-only must NOT trigger external OpenAlex fetch
+    doi_calls = [call.args[0] for call in oa_client.get_work_by_doi.await_args_list]
+    assert doi_calls == ["10.1000/doi-seed", "10.1000/fail"]
+    arxiv_client.get_arxiv_by_id.assert_awaited_once_with("2612.99999")
+
+    # Updated work metadata saved for all 3 hydrated seeds
+    assert {wid for wid, _, _ in repo.updated_work_metadata} == {
+        "seed-doi",
+        "seed-arxiv",
+        "seed-embed-only",
+    }
+
+    # Newly hydrated OpenAlex ID and existing OpenAlex ID feed citation expansion immediately
+    oa_citing_ids = oa_client.get_citing_works.await_args.args[0]
+    assert "W555" in oa_citing_ids
+    assert "W777" in oa_citing_ids
+
+    # Hydrated DOI/arXiv IDs feed S2 expansion
+    s2_pos_ids = s2_client.get_recommendations.await_args.kwargs["positive_paper_ids"]
+    assert "DOI:10.1000/doi-seed" in s2_pos_ids
+    assert "ARXIV:2612.99999" in s2_pos_ids
+
+    # Preference embedding incorporates hydrated [1, 0, 0] seed embeddings
+    pref = repo.updated_states["area-1"]["preference_embedding"]
+    assert pref is not None
+    assert pref[0] > 0.5
+
+    # Duplicate matching newly hydrated seed OpenAlex ID W555 is skipped
+    assert result["candidates_found"] == 1
+    assert result["candidates_added"] == 1
+

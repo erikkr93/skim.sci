@@ -6,6 +6,8 @@ import '../models/skim_models.dart';
 import '../providers/skim_providers.dart';
 import '../theme/skim_theme.dart';
 import '../widgets/area_editor_dialog.dart';
+import '../widgets/seed_paper_dialog.dart';
+import '../widgets/status_badges.dart';
 
 class AreasScreen extends ConsumerStatefulWidget {
   const AreasScreen({super.key});
@@ -61,6 +63,34 @@ class _AreasScreenState extends ConsumerState<AreasScreen> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Could not update area: $e')),
+      );
+    }
+  }
+
+  Future<void> _addSeedPaper(ScientificArea area) async {
+    final result = await SeedPaperDialog.show(context, areaName: area.name);
+    if (result == null) return;
+
+    try {
+      await ref.read(skimRepositoryProvider).addSeedPaper(
+            areaId: area.id,
+            doi: result.doi,
+            arxivId: result.arxivId,
+            title: result.title,
+          );
+      ref.invalidate(seedPapersProvider(area.id));
+      ref.invalidate(includedPapersProvider(area.id));
+      if (!mounted) return;
+      final identifier = result.doi ?? result.arxivId ?? 'seed paper';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Added seed paper ($identifier) to "${area.name}".'),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not add seed paper: $e')),
       );
     }
   }
@@ -234,6 +264,7 @@ class _AreasScreenState extends ConsumerState<AreasScreen> {
                               },
                               onEdit: () => _editArea(area),
                               onDelete: () => _confirmDeleteArea(area),
+                              onAddSeed: () => _addSeedPaper(area),
                               onToggleScan: (bool enabled) =>
                                   _toggleScanEnabled(area, enabled),
                             ),
@@ -259,6 +290,7 @@ class _AreaCard extends StatelessWidget {
     required this.onSelect,
     required this.onEdit,
     required this.onDelete,
+    required this.onAddSeed,
     required this.onToggleScan,
   });
 
@@ -267,6 +299,7 @@ class _AreaCard extends StatelessWidget {
   final VoidCallback onSelect;
   final VoidCallback onEdit;
   final VoidCallback onDelete;
+  final VoidCallback onAddSeed;
   final ValueChanged<bool> onToggleScan;
 
   @override
@@ -276,6 +309,7 @@ class _AreaCard extends StatelessWidget {
     final lastScanned = area.lastScannedAt != null
         ? DateFormat.yMMMd().add_Hm().format(area.lastScannedAt!.toLocal())
         : 'Never scanned';
+    final queryCount = area.searchQueries.length;
 
     return Card(
       shape: RoundedRectangleBorder(
@@ -365,34 +399,55 @@ class _AreaCard extends StatelessWidget {
                 ),
               ],
             ),
-            if (area.keywords.isNotEmpty ||
-                area.excludeTerms.isNotEmpty ||
-                area.arxivCategories.isNotEmpty) ...<Widget>[
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: <Widget>[
-                  for (final kw in area.keywords)
-                    Chip(
-                      label: Text(kw),
-                      visualDensity: VisualDensity.compact,
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: <Widget>[
+                if (queryCount > 0)
+                  Tooltip(
+                    message: area.searchQueries.join('\n'),
+                    child: StatusPill(
+                      label:
+                          '$queryCount search ${queryCount == 1 ? 'query' : 'queries'}',
+                      color: SkimTheme.infoSlate,
+                      icon: Icons.search,
+                      compact: true,
                     ),
-                  for (final cat in area.arxivCategories)
-                    Chip(
-                      avatar: const Icon(Icons.tag, size: 13),
-                      label: Text(cat),
-                      visualDensity: VisualDensity.compact,
-                    ),
-                  for (final ex in area.excludeTerms)
-                    Chip(
-                      avatar: const Icon(Icons.block, size: 13),
-                      label: Text(ex),
-                      visualDensity: VisualDensity.compact,
-                    ),
-                ],
-              ),
-            ],
+                  )
+                else
+                  const StatusPill(
+                    label: 'Auto-generated queries on next scan',
+                    color: SkimTheme.seedTeal,
+                    icon: Icons.auto_awesome_outlined,
+                    compact: true,
+                  ),
+                for (final kw in area.keywords)
+                  Chip(
+                    label: Text(kw),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                for (final cat in area.arxivCategories)
+                  Chip(
+                    avatar: const Icon(Icons.tag, size: 13),
+                    label: Text(cat),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                for (final cat in area.biorxivCategories)
+                  Chip(
+                    avatar: const Icon(Icons.biotech_outlined, size: 13),
+                    label: Text(cat),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                for (final ex in area.excludeTerms)
+                  Chip(
+                    avatar: const Icon(Icons.block, size: 13),
+                    label: Text(ex),
+                    visualDensity: VisualDensity.compact,
+                  ),
+              ],
+            ),
             const SizedBox(height: 12),
             const Divider(),
             const SizedBox(height: 8),
@@ -417,16 +472,27 @@ class _AreaCard extends StatelessWidget {
                     ),
                   ],
                 ),
-                Row(
-                  mainAxisSize: MainAxisSize.min,
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: <Widget>[
-                    const Text('Daily scan'),
-                    const SizedBox(width: 4),
-                    Switch(
-                      value: area.scanEnabled,
-                      onChanged: onToggleScan,
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        const Text('Daily scan'),
+                        const SizedBox(width: 4),
+                        Switch(
+                          value: area.scanEnabled,
+                          onChanged: onToggleScan,
+                        ),
+                      ],
                     ),
-                    const SizedBox(width: 8),
+                    TextButton.icon(
+                      onPressed: onAddSeed,
+                      icon: const Icon(Icons.bookmark_add_outlined, size: 18),
+                      label: const Text('Add seed'),
+                    ),
                     TextButton.icon(
                       onPressed: onSelect,
                       icon: const Icon(Icons.layers_outlined, size: 18),
@@ -436,6 +502,320 @@ class _AreaCard extends StatelessWidget {
                 ),
               ],
             ),
+            const SizedBox(height: 4),
+            _SeedPapersSection(areaId: area.id),
+            _ScanRunsSection(areaId: area.id),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SeedPapersSection extends StatefulWidget {
+  const _SeedPapersSection({required this.areaId});
+
+  final String areaId;
+
+  @override
+  State<_SeedPapersSection> createState() => _SeedPapersSectionState();
+}
+
+class _SeedPapersSectionState extends State<_SeedPapersSection> {
+  bool _expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Theme(
+      data: theme.copyWith(dividerColor: Colors.transparent),
+      child: ExpansionTile(
+        tilePadding: EdgeInsets.zero,
+        childrenPadding: const EdgeInsets.only(bottom: 8),
+        leading: const Icon(Icons.bookmark_outline, size: 20),
+        title: Text('Seed papers', style: theme.textTheme.titleSmall),
+        onExpansionChanged: (bool expanded) =>
+            setState(() => _expanded = expanded),
+        children: <Widget>[
+          if (_expanded) _SeedPapersBody(areaId: widget.areaId),
+        ],
+      ),
+    );
+  }
+}
+
+class _SeedPapersBody extends ConsumerWidget {
+  const _SeedPapersBody({required this.areaId});
+
+  final String areaId;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final seedsAsync = ref.watch(seedPapersProvider(areaId));
+    final theme = Theme.of(context);
+
+    return seedsAsync.when(
+      loading: () => const Padding(
+        padding: EdgeInsets.symmetric(vertical: 12),
+        child: Center(
+          child: SizedBox(
+            width: 20,
+            height: 20,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+        ),
+      ),
+      error: (Object error, StackTrace stack) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: Row(
+          children: <Widget>[
+            Expanded(
+              child: Text(
+                'Could not load seed papers: $error',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: SkimTheme.excludeRed,
+                ),
+              ),
+            ),
+            TextButton(
+              onPressed: () => ref.invalidate(seedPapersProvider(areaId)),
+              child: const Text('Retry'),
+            ),
+          ],
+        ),
+      ),
+      data: (List<AreaCandidate> seeds) {
+        if (seeds.isEmpty) {
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: Text(
+              'No seed papers yet. Use "Add seed" with a DOI or arXiv ID to anchor discovery.',
+              style: theme.textTheme.bodySmall,
+            ),
+          );
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            for (final seed in seeds) _SeedPaperTile(candidate: seed),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _SeedPaperTile extends StatelessWidget {
+  const _SeedPaperTile({required this.candidate});
+
+  final AreaCandidate candidate;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final work = candidate.work;
+    final doi = work?.doi;
+    final arxivId = work?.arxivId;
+    final title = work?.title;
+    final displayTitle = (title != null && title.trim().isNotEmpty)
+        ? title.trim()
+        : (doi != null && doi.trim().isNotEmpty)
+            ? doi.trim()
+            : (arxivId != null && arxivId.trim().isNotEmpty)
+                ? 'arXiv:${arxivId.trim()}'
+                : 'Untitled seed paper';
+    final identifiers = <String>[
+      if (doi != null && doi.trim().isNotEmpty) 'DOI: ${doi.trim()}',
+      if (arxivId != null && arxivId.trim().isNotEmpty)
+        'arXiv: ${arxivId.trim()}',
+    ];
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: BoxDecoration(
+          color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.45),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text(
+              displayTitle,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+            if (identifiers.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 2),
+              Text(
+                identifiers.join('  •  '),
+                style: theme.textTheme.bodySmall,
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ScanRunsSection extends StatefulWidget {
+  const _ScanRunsSection({required this.areaId});
+
+  final String areaId;
+
+  @override
+  State<_ScanRunsSection> createState() => _ScanRunsSectionState();
+}
+
+class _ScanRunsSectionState extends State<_ScanRunsSection> {
+  bool _expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Theme(
+      data: theme.copyWith(dividerColor: Colors.transparent),
+      child: ExpansionTile(
+        tilePadding: EdgeInsets.zero,
+        childrenPadding: const EdgeInsets.only(bottom: 8),
+        leading: const Icon(Icons.history, size: 20),
+        title: Text('Recent scan runs', style: theme.textTheme.titleSmall),
+        onExpansionChanged: (bool expanded) =>
+            setState(() => _expanded = expanded),
+        children: <Widget>[
+          if (_expanded) _ScanRunsBody(areaId: widget.areaId),
+        ],
+      ),
+    );
+  }
+}
+
+class _ScanRunsBody extends ConsumerWidget {
+  const _ScanRunsBody({required this.areaId});
+
+  final String areaId;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final runsAsync = ref.watch(scanRunsProvider(areaId));
+    final theme = Theme.of(context);
+
+    return runsAsync.when(
+      loading: () => const Padding(
+        padding: EdgeInsets.symmetric(vertical: 12),
+        child: Center(
+          child: SizedBox(
+            width: 20,
+            height: 20,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+        ),
+      ),
+      error: (Object error, StackTrace stack) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: Row(
+          children: <Widget>[
+            Expanded(
+              child: Text(
+                'Could not load scan runs: $error',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: SkimTheme.excludeRed,
+                ),
+              ),
+            ),
+            TextButton(
+              onPressed: () => ref.invalidate(scanRunsProvider(areaId)),
+              child: const Text('Retry'),
+            ),
+          ],
+        ),
+      ),
+      data: (List<AreaScanRun> runs) {
+        if (runs.isEmpty) {
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: Text(
+              'No scan runs recorded yet.',
+              style: theme.textTheme.bodySmall,
+            ),
+          );
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            for (final run in runs) _ScanRunTile(run: run),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _ScanRunTile extends StatelessWidget {
+  const _ScanRunTile({required this.run});
+
+  final AreaScanRun run;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final (Color color, IconData icon) = switch (run.status) {
+      ScanRunStatus.running => (const Color(0xFF0284C7), Icons.autorenew),
+      ScanRunStatus.completed => (
+          SkimTheme.includeGreen,
+          Icons.check_circle_outline,
+        ),
+      ScanRunStatus.failed => (SkimTheme.excludeRed, Icons.error_outline),
+    };
+    final timestamp =
+        DateFormat.yMMMd().add_Hm().format(run.startedAt.toLocal());
+    final errorMessage = run.errorMessage;
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: BoxDecoration(
+          color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.45),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: <Widget>[
+                StatusPill(
+                  label: run.status.label,
+                  color: color,
+                  icon: icon,
+                  compact: true,
+                ),
+                Text(timestamp, style: theme.textTheme.bodySmall),
+                Text(
+                  '${run.candidatesFound} found / ${run.candidatesAdded} added',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+            if (run.status == ScanRunStatus.failed &&
+                errorMessage != null &&
+                errorMessage.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 6),
+              Text(
+                errorMessage,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: SkimTheme.excludeRed,
+                ),
+              ),
+            ],
           ],
         ),
       ),

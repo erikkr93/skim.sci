@@ -7,7 +7,7 @@ from typing import Any
 from app.config import Settings
 from app.db import SkimRepository, parse_vector
 from app.gemini_client import GeminiClient
-from app.models import NormalizedWork
+from app.models import Author, NormalizedWork
 from app.sources.dedup import (
     compute_title_fingerprint,
     deduplicate_works,
@@ -91,6 +91,120 @@ def compute_preference_embedding(
 def _extract_work_row(candidate: dict[str, Any]) -> dict[str, Any]:
     work = candidate.get("works")
     return work if isinstance(work, dict) else {}
+
+
+def _is_placeholder_title(title: str | None) -> bool:
+    cleaned = (title or "").strip()
+    return not cleaned or cleaned.startswith("Seed paper (")
+
+
+def _work_row_to_normalized(work_row: dict[str, Any]) -> NormalizedWork:
+    raw_authors = work_row.get("authors") or []
+    authors = [
+        Author(**a) if isinstance(a, dict) else a
+        for a in raw_authors
+        if isinstance(a, (dict, Author))
+    ]
+    published_raw = work_row.get("published_at")
+    published_at: date | None = None
+    if isinstance(published_raw, date):
+        published_at = published_raw
+    elif isinstance(published_raw, str) and published_raw.strip():
+        try:
+            published_at = date.fromisoformat(published_raw[:10])
+        except ValueError:
+            published_at = None
+    return NormalizedWork(
+        title=str(work_row.get("title") or "").strip(),
+        abstract=work_row.get("abstract") or None,
+        authors=authors,
+        venue=work_row.get("venue") or None,
+        published_at=published_at,
+        doi=normalize_doi(work_row.get("doi")),
+        arxiv_id=normalize_arxiv_id(work_row.get("arxiv_id")),
+        pmid=normalize_pmid(work_row.get("pmid")),
+        openalex_id=normalize_openalex_id(work_row.get("openalex_id")),
+        s2_paper_id=normalize_s2_id(work_row.get("s2_paper_id")),
+        oa_url=work_row.get("oa_url") or None,
+        title_fingerprint=str(work_row.get("title_fingerprint") or ""),
+        metadata=dict(work_row.get("metadata") or {}),
+        discovery_channel="seed",
+    )
+
+
+async def _hydrate_seed_works(
+    *,
+    existing_candidates: list[dict[str, Any]],
+    repo: SkimRepository,
+    gemini: GeminiClient,
+    settings: Settings,
+    stats: dict[str, Any],
+    openalex_client: OpenAlexClient | None = None,
+    arxiv_client: ArxivClient | None = None,
+) -> int:
+    """Hydrate seed works missing metadata, OpenAlex ID (when DOI is set), or embedding.
+
+    Updates matching candidate['works'] rows in place so subsequent index building,
+    preference embedding computation, and citation/S2 expansion use hydrated data.
+    """
+    oa: OpenAlexClient | None = openalex_client
+    arxiv: ArxivClient | None = arxiv_client
+    hydrated_count = 0
+
+    for cand in existing_candidates:
+        if not cand.get("is_seed"):
+            continue
+        work_row = _extract_work_row(cand)
+        work_id = str(work_row.get("id") or cand.get("work_id") or "")
+        if not work_id:
+            continue
+
+        doi = normalize_doi(work_row.get("doi"))
+        arxiv_id = normalize_arxiv_id(work_row.get("arxiv_id"))
+        has_abstract = bool(str(work_row.get("abstract") or "").strip())
+        has_embedding = parse_vector(work_row.get("embedding")) is not None
+        needs_openalex_id = bool(doi and not work_row.get("openalex_id"))
+        needs_fetch = (not has_abstract) or needs_openalex_id
+        if not needs_fetch and has_embedding:
+            continue
+
+        try:
+            hydrated_work: NormalizedWork | None = None
+            if needs_fetch:
+                if doi:
+                    if oa is None:
+                        oa = OpenAlexClient(settings)
+                    hydrated_work = await oa.get_work_by_doi(doi)
+                if hydrated_work is None and arxiv_id:
+                    if arxiv is None:
+                        arxiv = ArxivClient(settings)
+                    hydrated_work = await arxiv.get_arxiv_by_id(arxiv_id)
+
+            work_for_update = hydrated_work or _work_row_to_normalized(work_row)
+            title_for_embed = work_for_update.title
+            abstract_for_embed = work_for_update.abstract or str(work_row.get("abstract") or "")
+
+            vec: list[float] | None = None
+            if not has_embedding and (
+                not _is_placeholder_title(title_for_embed) or abstract_for_embed.strip()
+            ):
+                embed_input = f"{title_for_embed}\n\n{abstract_for_embed}".strip()
+                try:
+                    vec = gemini.embed_text(embed_input)
+                except Exception as exc:
+                    logger.warning("Seed paper embedding failed for work %s: %s", work_id, exc)
+                    stats["errors"][f"seed_embedding:{work_id}"] = str(exc)
+
+            if hydrated_work is not None or vec is not None:
+                updated_row = repo.update_work_metadata(work_id, work_for_update, embedding=vec)
+                if isinstance(updated_row, dict) and updated_row:
+                    cand["works"] = updated_row
+                    hydrated_count += 1
+        except Exception as exc:
+            logger.warning("Seed paper hydration failed for work %s: %s", work_id, exc)
+            stats["errors"][f"seed_hydration:{work_id}"] = str(exc)
+
+    return hydrated_count
 
 
 def _build_existing_index(candidates: list[dict[str, Any]]) -> dict[str, set[str]]:
@@ -366,6 +480,20 @@ def run_area_discovery(
 
         # 1. Load existing candidates strictly for this area
         existing_candidates = repo.list_area_candidates(area_id)
+
+        # 1b. Hydrate seed works missing metadata, OpenAlex ID, or embeddings
+        stats["seeds_hydrated"] = _run_coro(
+            _hydrate_seed_works(
+                existing_candidates=existing_candidates,
+                repo=repo,
+                gemini=gemini,
+                settings=settings,
+                stats=stats,
+                openalex_client=openalex_client,
+                arxiv_client=arxiv_client,
+            )
+        )
+
         existing_index = _build_existing_index(existing_candidates)
 
         included_works: list[dict[str, Any]] = []
@@ -426,7 +554,7 @@ def run_area_discovery(
             )
         )
         stats["channels"] = channel_counts
-        stats["errors"] = channel_errors
+        stats["errors"].update(channel_errors)
         stats["raw_collected"] = len(raw_works)
 
         # 5. Deduplicate across channels and skip works already in this area

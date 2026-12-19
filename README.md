@@ -4,7 +4,7 @@ Daily scientific literature discovery, swipe triage, deep synthesis, and living 
 
 ## Stack & Compute Strategy
 
-- **Client**: Flutter (`client/`) — Windows desktop binary, iOS, Android, and Web.
+- **Client**: Flutter (`client/`) — live Web UI on GitHub Pages (`https://erikkr93.github.io/skim.sci/`), Windows desktop binary, iOS, and Android.
 - **Database, Auth & Storage**: Supabase (`supabase/`, project `whwropnmxpasmuwtcoac`) — PostgreSQL 17 + `pgvector` (`extensions.vector(768)`), Auth, Storage (`paper-fulltext` private bucket), and RLS.
 - **Scheduled Compute ($0/month)**: **GitHub Actions** (`.github/workflows/daily-scan.yml`) runs daily at **05:00 UTC** for Phases 1–3.
 - **On-Demand Compute (Optional)**: `backend/Dockerfile` is Cloud Run-ready whenever instant HTTP/webhook latency is needed.
@@ -16,7 +16,8 @@ Daily scientific literature discovery, swipe triage, deep synthesis, and living 
 skim.sci/
 ├── .github/workflows/
 │   ├── ci.yml                                   # Backend lint/tests + Flutter Windows build
-│   └── daily-scan.yml                           # Scheduled daily discovery & analysis
+│   ├── daily-scan.yml                           # Scheduled daily discovery & analysis
+│   └── deploy-web.yml                           # Flutter Web build & GitHub Pages deploy
 ├── backend/
 │   ├── app/                                     # FastAPI API, CLI, discovery & analysis pipelines
 │   ├── tests/
@@ -56,10 +57,10 @@ Configure these under **Settings → Secrets and variables → Actions** in GitH
 
 | Secret | Required | Used By |
 | --- | --- | --- |
-| `SUPABASE_URL` | Yes | `daily-scan.yml`, `ci.yml` |
+| `SUPABASE_URL` | Yes | `daily-scan.yml`, `ci.yml`, `deploy-web.yml` |
 | `SUPABASE_SERVICE_ROLE_KEY` | Yes | `daily-scan.yml` |
 | `GEMINI_API_KEY` | Yes | `daily-scan.yml` |
-| `SUPABASE_ANON_KEY` | Recommended | `ci.yml` (safe placeholder fallback if unset) |
+| `SUPABASE_ANON_KEY` | Recommended | `ci.yml`, `deploy-web.yml` (safe placeholder fallback if unset) |
 | `OPENALEX_API_KEY` | Optional | `daily-scan.yml` |
 | `OPENALEX_EMAIL` | Recommended | `daily-scan.yml` (OpenAlex polite pool) |
 | `SEMANTIC_SCHOLAR_API_KEY` | Optional | `daily-scan.yml` |
@@ -121,6 +122,29 @@ flutter run -d windows \
 ```
 
 For Android/iOS/Web, generate the corresponding runner directory (`--platforms=android,ios,web`) in the same temp-folder manner and pass the same `--dart-define` flags (e.g., `flutter run -d chrome` or `flutter run -d <device>`).
+
+### Live Web UI (GitHub Pages)
+
+The Flutter Web client is deployed automatically via [`.github/workflows/deploy-web.yml`](.github/workflows/deploy-web.yml) to:
+
+- **`https://erikkr93.github.io/skim.sci/`**
+
+The workflow runs on every push to `main` touching `client/**` or `.github/workflows/deploy-web.yml`, and can also be triggered manually from **Actions → Deploy Web (GitHub Pages) → Run workflow**. Because `client/web/` is not committed, the workflow safely scaffolds `client/web/` in `$RUNNER_TEMP/_flutter_web_scaffold` without touching `lib/` or `pubspec.yaml`, runs `flutter analyze --no-fatal-infos` and `flutter test`, builds with `--base-href "/skim.sci/"`, and publishes `client/build/web` to GitHub Pages.
+
+#### One-Time Setup
+
+1. **Repository visibility (GitHub Free)**: GitHub Pages requires a **public** repository on GitHub Free plans. This is safe for `skim.sci` because privileged secrets (`SUPABASE_SERVICE_ROLE_KEY`, `GEMINI_API_KEY`, etc.) live exclusively in GitHub Actions Secrets, the web bundle only embeds the public `SUPABASE_URL` and publishable `SUPABASE_ANON_KEY`, and all database records and PDFs (`paper-fulltext` bucket) are enforced by Supabase Auth + Row Level Security (RLS).
+2. **Enable GitHub Pages**: Go to **GitHub → Settings → Pages → Build and deployment → Source** and select **GitHub Actions**.
+3. **Configure Supabase Auth**: Go to **Supabase → Authentication → URL Configuration** and add `https://erikkr93.github.io/skim.sci/` to **Redirect URLs**. After creating your single user account, **disable new signups** in Supabase Auth settings so nobody else can register.
+
+### Area Management UI
+
+The Flutter client (both Web and desktop/mobile) includes an upgraded Area Management UI supporting:
+
+- Editing `search_queries` and `biorxiv_categories` alongside area scope, keywords, exclude terms, and arXiv categories
+- A **regenerate-queries** toggle to refresh generated discovery queries
+- Adding **seed papers** by DOI or arXiv ID, which are automatically hydrated on the next scan run
+- Viewing **recent scan-run history** per area
 
 ### Downloading the Windows Release Artifact from CI
 

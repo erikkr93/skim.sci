@@ -44,7 +44,10 @@ class _AreaEditorDialogState extends State<AreaEditorDialog> {
   late final TextEditingController _keywordsController;
   late final TextEditingController _excludeTermsController;
   late final TextEditingController _arxivCategoriesController;
+  late final TextEditingController _biorxivCategoriesController;
+  late final TextEditingController _searchQueriesController;
   late bool _scanEnabled;
+  bool _regenerateQueries = false;
 
   @override
   void initState() {
@@ -59,6 +62,10 @@ class _AreaEditorDialogState extends State<AreaEditorDialog> {
         TextEditingController(text: area?.excludeTerms.join(', ') ?? '');
     _arxivCategoriesController =
         TextEditingController(text: area?.arxivCategories.join(', ') ?? '');
+    _biorxivCategoriesController =
+        TextEditingController(text: area?.biorxivCategories.join(', ') ?? '');
+    _searchQueriesController =
+        TextEditingController(text: area?.searchQueries.join('\n') ?? '');
     _scanEnabled = area?.scanEnabled ?? true;
   }
 
@@ -69,6 +76,8 @@ class _AreaEditorDialogState extends State<AreaEditorDialog> {
     _keywordsController.dispose();
     _excludeTermsController.dispose();
     _arxivCategoriesController.dispose();
+    _biorxivCategoriesController.dispose();
+    _searchQueriesController.dispose();
     super.dispose();
   }
 
@@ -80,15 +89,25 @@ class _AreaEditorDialogState extends State<AreaEditorDialog> {
         .toList();
   }
 
+  List<String> _splitLines(String input) {
+    return input
+        .split('\n')
+        .map((String s) => s.trim())
+        .where((String s) => s.isNotEmpty)
+        .toList();
+  }
+
   void _submit() {
     if (!(_formKey.currentState?.validate() ?? false)) return;
 
-    final existingConfig =
-        Map<String, dynamic>.from(widget.existing?.queryConfig ?? const <String, dynamic>{});
+    final existingConfig = Map<String, dynamic>.from(
+      widget.existing?.queryConfig ?? const <String, dynamic>{},
+    );
 
     final keywords = _splitCsv(_keywordsController.text);
     final excludeTerms = _splitCsv(_excludeTermsController.text);
     final arxivCategories = _splitCsv(_arxivCategoriesController.text);
+    final biorxivCategories = _splitCsv(_biorxivCategoriesController.text);
 
     existingConfig['keywords'] = keywords;
     existingConfig['exclude_terms'] = excludeTerms;
@@ -96,6 +115,21 @@ class _AreaEditorDialogState extends State<AreaEditorDialog> {
       existingConfig['arxiv_categories'] = arxivCategories;
     } else {
       existingConfig.remove('arxiv_categories');
+    }
+    if (biorxivCategories.isNotEmpty) {
+      existingConfig['biorxiv_categories'] = biorxivCategories;
+    } else {
+      existingConfig.remove('biorxiv_categories');
+    }
+    if (_regenerateQueries) {
+      existingConfig.remove('search_queries');
+    } else {
+      final searchQueries = _splitLines(_searchQueriesController.text);
+      if (searchQueries.isNotEmpty) {
+        existingConfig['search_queries'] = searchQueries;
+      } else {
+        existingConfig.remove('search_queries');
+      }
     }
 
     Navigator.of(context).pop(
@@ -181,8 +215,48 @@ class _AreaEditorDialogState extends State<AreaEditorDialog> {
                     labelText: 'arXiv categories (optional, comma-separated)',
                     hintText: 'q-bio.BM, cs.LG',
                   ),
-                  textInputAction: TextInputAction.done,
+                  textInputAction: TextInputAction.next,
                 ),
+                const SizedBox(height: 14),
+                TextFormField(
+                  controller: _biorxivCategoriesController,
+                  decoration: const InputDecoration(
+                    labelText: 'bioRxiv categories (optional, comma-separated)',
+                    hintText: 'bioinformatics, neuroscience, genomics',
+                  ),
+                  textInputAction: TextInputAction.next,
+                ),
+                const SizedBox(height: 14),
+                TextFormField(
+                  controller: _searchQueriesController,
+                  enabled: !_regenerateQueries,
+                  decoration: InputDecoration(
+                    labelText:
+                        'Search queries (one per line — leave empty for auto-generation)',
+                    hintText: 'protein diffusion design\nSE(3) flow matching binders',
+                    alignLabelWithHint: true,
+                    helperText: _regenerateQueries
+                        ? 'Saved queries will be cleared and regenerated on the next scan.'
+                        : null,
+                  ),
+                  minLines: 3,
+                  maxLines: 5,
+                ),
+                if (isEditing) ...<Widget>[
+                  const SizedBox(height: 8),
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    title: const Text('Regenerate search queries on next scan'),
+                    subtitle: Text(
+                      'Clears saved search_queries so fresh queries are generated.',
+                      style: theme.textTheme.bodySmall,
+                    ),
+                    value: _regenerateQueries,
+                    onChanged: (bool? value) =>
+                        setState(() => _regenerateQueries = value ?? false),
+                  ),
+                ],
                 const SizedBox(height: 12),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,

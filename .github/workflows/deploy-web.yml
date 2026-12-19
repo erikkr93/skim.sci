@@ -1,0 +1,100 @@
+name: Deploy Web (GitHub Pages)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'client/**'
+      - '.github/workflows/deploy-web.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Enable Web support
+        run: flutter config --enable-web
+
+      - name: Scaffold Web runner if absent
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d "client/web" ]; then
+            pkg_name="$(tr -d '\r' < client/pubspec.yaml | sed -nE 's/^name:[[:space:]]*([A-Za-z0-9_]+)[[:space:]]*$/\1/p' | head -n1)"
+            pkg_name="${pkg_name:-skim_sci}"
+
+            scaffold_dir="${RUNNER_TEMP}/_flutter_web_scaffold"
+            rm -rf "${scaffold_dir}"
+
+            flutter create --platforms=web --project-name "${pkg_name}" "${scaffold_dir}"
+            cp -r "${scaffold_dir}/web" "client/web"
+            rm -rf "${scaffold_dir}"
+            echo "Generated client/web/ from temporary scaffold (lib/ and pubspec.yaml untouched)."
+          else
+            echo "client/web/ already exists; skipping scaffold."
+          fi
+
+      - name: Install Flutter dependencies
+        working-directory: client
+        run: flutter pub get
+
+      - name: Analyze Flutter code
+        working-directory: client
+        run: flutter analyze --no-fatal-infos
+
+      - name: Run Flutter tests
+        working-directory: client
+        run: flutter test
+
+      - name: Build Web release bundle
+        working-directory: client
+        shell: bash
+        env:
+          BASE_HREF: /${{ github.event.repository.name }}/
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          set -euo pipefail
+          supabase_url="${SUPABASE_URL:-https://placeholder.supabase.co}"
+          supabase_anon_key="${SUPABASE_ANON_KEY:-placeholder-anon-key}"
+          flutter build web --release \
+            --base-href "${BASE_HREF}" \
+            --dart-define="SUPABASE_URL=${supabase_url}" \
+            --dart-define="SUPABASE_ANON_KEY=${supabase_anon_key}"
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: client/build/web
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

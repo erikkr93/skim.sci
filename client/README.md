@@ -4,7 +4,7 @@ Cross-platform Flutter client for **iOS**, **Android**, **Windows desktop**, and
 
 ## Capabilities
 
-- **Scientific Areas**: Create, edit, delete, and toggle daily scanning for independent scientific areas (natural-language scope, keywords, exclude terms, arXiv categories).
+- **Scientific Areas**: Create, edit, delete, and toggle daily scanning for independent scientific areas (natural-language scope, keywords, exclude terms, arXiv categories, editable `search_queries` and `biorxiv_categories`, regenerate-queries toggle, seed papers by DOI/arXiv ID with auto-hydration on the next scan, and recent scan-run history).
 - **Daily Triage Deck**: Smooth draggable card deck (right = Include, left = Exclude, up = Defer), optional exclude-reason chips (`off-topic`, `low novelty`, `methods mismatch`, `already read`), Undo stack, and desktop keyboard shortcuts:
   - `→` / `I`: Include
   - `←` / `E`: Exclude
@@ -54,6 +54,20 @@ flutter run \
 ```
 
 If launched without `--dart-define` values, the app displays an in-app setup guide instead of crashing.
+
+## Live Web Deployment (GitHub Pages)
+
+The Web client is built and published automatically by `.github/workflows/deploy-web.yml` to:
+
+- **`https://erikkr93.github.io/skim.sci/`**
+
+The workflow triggers on pushes to `main` touching `client/**` or `.github/workflows/deploy-web.yml` (and on manual `workflow_dispatch`). It scaffolds `client/web/` into a temp directory (`$RUNNER_TEMP/_flutter_web_scaffold`) if absent, runs `flutter analyze --no-fatal-infos` and `flutter test`, builds with `--release --base-href "/skim.sci/"`, and deploys `client/build/web` using GitHub Pages Actions.
+
+### One-Time Setup
+
+1. **Public repository (GitHub Free)**: GitHub Pages requires a public repo on GitHub Free. This is safe because all privileged secrets stay in GitHub Actions Secrets, the client only embeds `SUPABASE_URL` and the public publishable `SUPABASE_ANON_KEY`, and all data and PDFs are protected by Supabase Auth + RLS.
+2. **GitHub Pages Source**: Open **GitHub → Settings → Pages** and set **Source** to **GitHub Actions**.
+3. **Supabase Redirect URLs & Signups**: Open **Supabase → Authentication → URL Configuration** and add `https://erikkr93.github.io/skim.sci/` to **Redirect URLs**. After creating your single user account, disable new signups in Supabase Auth settings.
 
 ## Checks & Tests
 

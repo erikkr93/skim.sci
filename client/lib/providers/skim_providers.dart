@@ -99,6 +99,18 @@ final questionsProvider =
   },
 );
 
+final scanRunsProvider = FutureProvider.family<List<AreaScanRun>, String>(
+  (ref, String areaId) async {
+    return ref.watch(skimRepositoryProvider).listScanRuns(areaId);
+  },
+);
+
+final seedPapersProvider = FutureProvider.family<List<AreaCandidate>, String>(
+  (ref, String areaId) async {
+    return ref.watch(skimRepositoryProvider).listSeedPapers(areaId);
+  },
+);
+
 class PaperRelationsQuery {
   const PaperRelationsQuery({required this.areaId, required this.workId});
 

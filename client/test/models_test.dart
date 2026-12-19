@@ -13,6 +13,7 @@ void main() {
           'keywords': <String>['diffusion', 'SE(3)', 'flow matching'],
           'exclude_terms': <String>['survey'],
           'arxiv_categories': <String>['q-bio.BM', 'cs.LG'],
+          'biorxiv_categories': <String>['bioinformatics', 'genomics'],
           'search_queries': <String>['protein diffusion design'],
         },
         'scan_enabled': true,
@@ -29,6 +30,7 @@ void main() {
       expect(area.keywords, <String>['diffusion', 'SE(3)', 'flow matching']);
       expect(area.excludeTerms, <String>['survey']);
       expect(area.arxivCategories, <String>['q-bio.BM', 'cs.LG']);
+      expect(area.biorxivCategories, <String>['bioinformatics', 'genomics']);
       expect(area.searchQueries, <String>['protein diffusion design']);
 
       final encoded = area.toJson();

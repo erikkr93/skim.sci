@@ -246,6 +246,8 @@ class ScientificArea {
       _parseStringList(queryConfig['exclude_terms']);
   List<String> get arxivCategories =>
       _parseStringList(queryConfig['arxiv_categories']);
+  List<String> get biorxivCategories =>
+      _parseStringList(queryConfig['biorxiv_categories']);
   List<String> get searchQueries =>
       _parseStringList(queryConfig['search_queries']);
 

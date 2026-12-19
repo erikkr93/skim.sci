@@ -164,6 +164,27 @@ class ArxivClient:
                 xml_text = resp.text
         return parse_arxiv_feed(xml_text, from_date=from_date)
 
+    async def get_arxiv_by_id(self, arxiv_id: str) -> NormalizedWork | None:
+        """Fetch a single arXiv work by its canonical arXiv identifier."""
+        clean_id = normalize_arxiv_id(arxiv_id)
+        if not clean_id:
+            return None
+        params = {"id_list": clean_id}
+        if self._client is not None:
+            resp = await self._client.get(ARXIV_API_URL, params=params, timeout=30.0)
+            resp.raise_for_status()
+            xml_text = resp.text
+        else:
+            async with httpx.AsyncClient() as client:
+                resp = await client.get(ARXIV_API_URL, params=params, timeout=30.0)
+                resp.raise_for_status()
+                xml_text = resp.text
+        works = parse_arxiv_feed(xml_text, discovery_channel="seed")
+        for work in works:
+            if work.arxiv_id == clean_id:
+                return work
+        return None
+
 
 def normalize_biorxiv_item(
     item: dict[str, Any],

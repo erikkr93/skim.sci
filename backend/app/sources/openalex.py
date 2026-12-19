@@ -205,3 +205,23 @@ class OpenAlexClient:
                 if work:
                     results.append(work)
         return results
+
+    async def get_work_by_doi(self, doi: str) -> NormalizedWork | None:
+        """Fetch a single OpenAlex work by DOI (free single-entity lookup)."""
+        clean_doi = normalize_doi(doi)
+        if not clean_doi:
+            return None
+        url = f"{OPENALEX_BASE_URL}/https://doi.org/{clean_doi}"
+        params = self._base_params()
+        if self._client is not None:
+            resp = await self._client.get(url, params=params, timeout=30.0)
+        else:
+            async with httpx.AsyncClient() as client:
+                resp = await client.get(url, params=params, timeout=30.0)
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        payload = resp.json()
+        if not isinstance(payload, dict) or not payload:
+            return None
+        return normalize_openalex_work(payload, discovery_channel="seed")
