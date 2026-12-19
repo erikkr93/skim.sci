@@ -1,0 +1,203 @@
+"""Command-line entry point for skim.sci discovery and analysis jobs.
+
+Usage:
+    python -m app.cli scan [--area-id ID] [--lookback-days N]
+    python -m app.cli analyze [--area-id ID] [--work-id ID] [--limit N]
+    python -m app.cli run-daily [--area-id ID] [--lookback-days N] [--limit N]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from collections.abc import Sequence
+from typing import Any
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m app.cli",
+        description="Run skim.sci discovery scans and deep paper analysis pipelines.",
+    )
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        help="Logging verbosity (written to stderr so stdout stays pure JSON).",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    scan_parser = subparsers.add_parser("scan", help="Run per-area literature discovery.")
+    scan_parser.add_argument("--area-id", default=None, help="Limit scan to a single area UUID.")
+    scan_parser.add_argument(
+        "--lookback-days",
+        type=int,
+        default=None,
+        help="Override default lookback window in days.",
+    )
+
+    analyze_parser = subparsers.add_parser(
+        "analyze",
+        help="Acquire full text and run deep analysis for included papers.",
+    )
+    analyze_parser.add_argument(
+        "--area-id",
+        default=None,
+        help="Limit analysis to a single area UUID.",
+    )
+    analyze_parser.add_argument(
+        "--work-id",
+        default=None,
+        help="Force-analyze a specific work UUID.",
+    )
+    analyze_parser.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        help="Maximum number of included papers to analyze.",
+    )
+
+    daily_parser = subparsers.add_parser(
+        "run-daily",
+        help="Run discovery scan followed by pending deep analyses.",
+    )
+    daily_parser.add_argument("--area-id", default=None, help="Limit run to a single area UUID.")
+    daily_parser.add_argument(
+        "--lookback-days",
+        type=int,
+        default=None,
+        help="Override default lookback window in days.",
+    )
+    daily_parser.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        help="Maximum number of included papers to analyze.",
+    )
+
+    return parser
+
+
+def _init_runtime() -> tuple[Any, Any, Any, Any]:
+    from app.config import get_settings
+    from app.db import SkimRepository
+    from app.fulltext.cascade import build_default_cascade
+    from app.gemini_client import GeminiClient
+
+    settings = get_settings()
+    repo = SkimRepository(settings)
+    gemini = GeminiClient(settings)
+    cascade = build_default_cascade(settings)
+    return settings, repo, gemini, cascade
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=getattr(logging, args.log_level),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
+
+    try:
+        settings, repo, gemini, cascade = _init_runtime()
+    except Exception as exc:
+        logging.getLogger(__name__).exception("Fatal setup error while initializing skim.sci CLI")
+        print(
+            json.dumps({"status": "error", "stage": "setup", "error": str(exc)}, indent=2),
+            file=sys.stdout,
+        )
+        return 1
+
+    from app.pipelines.analysis import run_pending_analyses
+    from app.pipelines.discovery import run_all_areas_discovery
+
+    output: dict[str, Any]
+    try:
+        if args.command == "scan":
+            runs = run_all_areas_discovery(
+                repo=repo,
+                gemini=gemini,
+                settings=settings,
+                area_id=args.area_id,
+                lookback_days=args.lookback_days,
+            )
+            output = {
+                "command": "scan",
+                "status": "ok",
+                "runs_count": len(runs),
+                "runs": runs,
+            }
+        elif args.command == "analyze":
+            results = run_pending_analyses(
+                repo=repo,
+                gemini=gemini,
+                cascade=cascade,
+                settings=settings,
+                area_id=args.area_id,
+                work_id=args.work_id,
+                limit=args.limit,
+            )
+            completed = sum(1 for r in results if r.get("status") == "completed")
+            failed = sum(1 for r in results if r.get("status") == "failed")
+            output = {
+                "command": "analyze",
+                "status": "ok",
+                "processed": len(results),
+                "completed": completed,
+                "failed": failed,
+                "results": results,
+            }
+        elif args.command == "run-daily":
+            runs = run_all_areas_discovery(
+                repo=repo,
+                gemini=gemini,
+                settings=settings,
+                area_id=args.area_id,
+                lookback_days=args.lookback_days,
+            )
+            results = run_pending_analyses(
+                repo=repo,
+                gemini=gemini,
+                cascade=cascade,
+                settings=settings,
+                area_id=args.area_id,
+                limit=args.limit,
+            )
+            completed = sum(1 for r in results if r.get("status") == "completed")
+            failed = sum(1 for r in results if r.get("status") == "failed")
+            output = {
+                "command": "run-daily",
+                "status": "ok",
+                "scan": {
+                    "runs_count": len(runs),
+                    "runs": runs,
+                },
+                "analyze": {
+                    "processed": len(results),
+                    "completed": completed,
+                    "failed": failed,
+                    "results": results,
+                },
+            }
+        else:  # pragma: no cover - argparse enforces valid subcommands
+            parser.error(f"Unknown command: {args.command}")
+            return 1
+    except Exception as exc:
+        logging.getLogger(__name__).exception("Fatal error executing command %s", args.command)
+        print(
+            json.dumps({"command": args.command, "status": "error", "error": str(exc)}, indent=2),
+            file=sys.stdout,
+        )
+        return 1
+
+    print(json.dumps(output, indent=2, default=str))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -2,48 +2,158 @@
 
 Daily scientific literature discovery, swipe triage, deep synthesis, and living research-question tracking across user-defined scientific areas.
 
-## Locked-In Stack
+## Stack & Compute Strategy
 
-- **Client**: Flutter (`client/`) — iOS, Android, Windows desktop binary, and Web.
-- **Backend / Workers**: Python FastAPI (`backend/`) on Google Cloud Run, triggered by Cloud Scheduler and Cloud Tasks.
-- **Database, Auth & Storage**: Supabase (`supabase/`) — PostgreSQL + `pgvector` (768-dim), Auth, Storage, and Realtime.
-- **Design Scope**: Single-user first (with `user_id` + RLS baked in for clean evolution). Each scientific area is scanned, embedded, analyzed, and evolved independently.
+- **Client**: Flutter (`client/`) — Windows desktop binary, iOS, Android, and Web.
+- **Database, Auth & Storage**: Supabase (`supabase/`, project `whwropnmxpasmuwtcoac`) — PostgreSQL 17 + `pgvector` (`extensions.vector(768)`), Auth, Storage (`paper-fulltext` private bucket), and RLS.
+- **Scheduled Compute ($0/month)**: **GitHub Actions** (`.github/workflows/daily-scan.yml`) runs daily at **05:00 UTC** for Phases 1–3.
+- **On-Demand Compute (Optional)**: `backend/Dockerfile` is Cloud Run-ready whenever instant HTTP/webhook latency is needed.
+- **Design Scope**: Single-user first (with `user_id` + RLS baked in). Each scientific area is scanned, embedded, analyzed, and evolved independently.
 
 ## Repository Layout
 
 ```text
 skim.sci/
-├── backend/              # Python FastAPI service & Cloud Run workers
-│   ├── app/main.py
-│   ├── Dockerfile
+├── .github/workflows/
+│   ├── ci.yml                                   # Backend lint/tests + Flutter Windows build
+│   └── daily-scan.yml                           # Scheduled daily discovery & analysis
+├── backend/
+│   ├── app/                                     # FastAPI API, CLI, discovery & analysis pipelines
+│   ├── tests/
+│   ├── Dockerfile                               # Cloud Run-ready container
 │   └── pyproject.toml
-├── client/               # Flutter app (to be scaffolded in Phase 2)
-│   └── README.md
+├── client/                                      # Flutter app (iOS, Android, Windows, Web)
 ├── docs/
-│   └── architecture.md   # Technical architecture & future Bibsam / viz hooks
+│   └── architecture.md
 ├── supabase/
 │   ├── config.toml
 │   ├── seed.sql
 │   └── migrations/
-│       └── 20261219000000_initial_schema.sql
+│       ├── 20261219000000_initial_schema.sql
+│       └── 20261219180000_vector_rpc_helpers.sql
 ├── .env.example
 └── .gitignore
 ```
 
-## Connecting GitHub & Supabase
+## 1. Supabase Migrations
 
-1. Push this repo to GitHub (e.g., `https://github.com/erikkr93/skim.sci.git`).
-2. Create a Supabase project (the **Free** tier is sufficient to start for a single user).
-3. Apply [`supabase/migrations/20261219000000_initial_schema.sql`](supabase/migrations/20261219000000_initial_schema.sql):
-   - **Quickest on Free tier**: Paste and run the migration SQL in the Supabase Dashboard → SQL Editor.
-   - **Automated via CLI / GitHub Actions**: Use `supabase db push` (note that Supabase's native GitHub *Branching* integration requires a Pro plan).
+Apply migrations in order against your Supabase project (`whwropnmxpasmuwtcoac`, or your own fork):
 
-## Roadmap
+1. [`supabase/migrations/20261219000000_initial_schema.sql`](supabase/migrations/20261219000000_initial_schema.sql) — core tables, HNSW index, RLS policies, and `paper-fulltext` bucket.
+2. [`supabase/migrations/20261219180000_vector_rpc_helpers.sql`](supabase/migrations/20261219180000_vector_rpc_helpers.sql) — `match_area_included_works` and `match_area_questions` pgvector RPCs (`security invoker`, `search_path = ''`, restricted to `authenticated` / `service_role`).
 
-- **Phase 0**: Repo scaffold, Supabase schema + `pgvector`, CI foundation *(current)*.
-- **Phase 1**: Per-area daily discovery pipeline (OpenAlex, arXiv/bioRxiv/EPMC, Semantic Scholar recs/citations, deduplication, TL;DR cards).
-- **Phase 2**: Flutter app (area management, offline-first swipe deck on mobile, keyboard triage on Windows).
-- **Phase 3**: Async deep analysis on included papers (full-text cascade, frontier delta + lineage edges, atomic scientific question updates).
-- **Phase 4**: Frontier visualization and future Bibsam (Sweden) institutional full-text provider.
+You can paste them into the Supabase Dashboard **SQL Editor** or push with the CLI:
 
-See [`docs/architecture.md`](docs/architecture.md) for details.
+```bash
+supabase db push
+```
+
+## 2. GitHub Actions Secrets & Variables
+
+Configure these under **Settings → Secrets and variables → Actions** in GitHub:
+
+**Secrets**
+
+| Secret | Required | Used By |
+| --- | --- | --- |
+| `SUPABASE_URL` | Yes | `daily-scan.yml`, `ci.yml` |
+| `SUPABASE_SERVICE_ROLE_KEY` | Yes | `daily-scan.yml` |
+| `GEMINI_API_KEY` | Yes | `daily-scan.yml` |
+| `SUPABASE_ANON_KEY` | Recommended | `ci.yml` (safe placeholder fallback if unset) |
+| `OPENALEX_API_KEY` | Optional | `daily-scan.yml` |
+| `OPENALEX_EMAIL` | Recommended | `daily-scan.yml` (OpenAlex polite pool) |
+| `SEMANTIC_SCHOLAR_API_KEY` | Optional | `daily-scan.yml` |
+| `UNPAYWALL_EMAIL` | Recommended | `daily-scan.yml` (Unpaywall OA PDF resolution) |
+
+**Optional Repository Variables**
+
+- `GEMINI_TRIAGE_MODEL` (default: `gemini-2.5-flash`)
+- `GEMINI_ANALYSIS_MODEL` (default: `gemini-2.5-flash`)
+- `GEMINI_EMBEDDING_MODEL` (default: `gemini-embedding-001`)
+
+`daily-scan.yml` runs automatically every day at `05:00 UTC` and can also be triggered manually via **Actions → Daily Scan & Analysis → Run workflow** with optional `mode` (`run-daily`, `scan`, `analyze`), `area_id`, and `lookback_days` inputs.
+
+## 3. Local Backend CLI
+
+Copy `.env.example` to `backend/.env` and fill in your credentials, then:
+
+```bash
+cd backend
+python -m venv .venv
+# Linux/macOS: source .venv/bin/activate
+# Windows PowerShell: .venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
+
+# Run discovery + analysis across all active areas
+python -m app.cli run-daily
+
+# Run discovery only (optionally scoped to one area / lookback window)
+python -m app.cli scan --area-id <AREA_UUID> --lookback-days 7
+
+# Run deep analysis only (optionally scoped to one area, work, or batch size)
+python -m app.cli analyze --area-id <AREA_UUID> --limit 20
+python -m app.cli analyze --work-id <WORK_UUID>
+
+# Lint & tests
+ruff check app tests
+pytest
+```
+
+## 4. Flutter Client (Windows, Mobile & Web)
+
+The repository omits generated platform runner folders (`client/windows/`, etc.) until needed. To generate `client/windows/` locally **without** overwriting `client/lib/` or `client/pubspec.yaml`:
+
+```powershell
+flutter config --enable-windows-desktop
+flutter create --platforms=windows --project-name skim_sci _flutter_scaffold
+Copy-Item -Recurse _flutter_scaffold/windows client/windows
+Remove-Item -Recurse -Force _flutter_scaffold
+```
+
+Run the app with your Supabase credentials:
+
+```bash
+cd client
+flutter pub get
+flutter run -d windows \
+  --dart-define=SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co \
+  --dart-define=SUPABASE_ANON_KEY=YOUR_SUPABASE_ANON_KEY
+```
+
+For Android/iOS/Web, generate the corresponding runner directory (`--platforms=android,ios,web`) in the same temp-folder manner and pass the same `--dart-define` flags (e.g., `flutter run -d chrome` or `flutter run -d <device>`).
+
+### Downloading the Windows Release Artifact from CI
+
+Every push or pull request to `main` runs `.github/workflows/ci.yml`, which scaffolds `client/windows/` safely, verifies `flutter analyze` and `flutter test`, builds the Windows release binary, and uploads it:
+
+1. Open the **Actions** tab on GitHub and select a passing **CI** run.
+2. Scroll to **Artifacts** and download **`skim-sci-windows`**.
+3. Extract the archive and launch the executable inside (keep all bundled `.dll` files and `data/` next to it).
+
+## 5. Future Bibsam Institutional Full-Text Hook
+
+`backend/app/fulltext/providers.py` includes a stubbed `BibsamInstitutionalProvider` designed for future Swedish Bibsam consortium TDM/institutional API access without bypassing publisher terms. It remains disabled until both env vars are configured:
+
+```bash
+BIBSAM_ENABLED=true
+BIBSAM_PROXY_URL=https://your-authorized-endpoint.example.edu
+```
+
+Fetched institutional texts map to `works.fulltext_source = 'bibsam_institutional'`.
+
+## 6. Optional Cloud Run Deployment
+
+When you want instant HTTP/webhook triggers (e.g., immediate analysis on swipe-right or PDF upload), deploy `backend/Dockerfile` to Google Cloud Run:
+
+```bash
+gcloud run deploy skim-sci-backend \
+  --source ./backend \
+  --region europe-north1 \
+  --platform managed \
+  --allow-unauthenticated \
+  --set-env-vars "SUPABASE_URL=...,SUPABASE_SERVICE_ROLE_KEY=...,GEMINI_API_KEY=...,BACKEND_API_SECRET=...,OPENALEX_EMAIL=...,UNPAYWALL_EMAIL=..."
+```
+
+When `BACKEND_API_SECRET` is set, API routes require either `X-API-Key: <secret>` or `Authorization: Bearer <secret>`. For production, prefer storing secrets in Secret Manager (`--set-secrets`) instead of plaintext `--set-env-vars`.
+
+See [`docs/architecture.md`](docs/architecture.md) for full architecture details.

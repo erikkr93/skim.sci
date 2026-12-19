@@ -1,0 +1,106 @@
+from datetime import date
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+class Author(BaseModel):
+    name: str
+    affiliation: str | None = None
+    orcid: str | None = None
+
+
+class NormalizedWork(BaseModel):
+    title: str
+    abstract: str | None = None
+    authors: list[Author] = Field(default_factory=list)
+    venue: str | None = None
+    published_at: date | None = None
+    doi: str | None = None
+    arxiv_id: str | None = None
+    pmid: str | None = None
+    openalex_id: str | None = None
+    s2_paper_id: str | None = None
+    oa_url: str | None = None
+    title_fingerprint: str = ""
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    discovery_channel: str = ""
+
+
+class AreaQueryPlan(BaseModel):
+    search_queries: list[str]
+    keywords: list[str]
+    arxiv_categories: list[str] = Field(default_factory=list)
+    biorxiv_categories: list[str] = Field(default_factory=list)
+    exclude_terms: list[str] = Field(default_factory=list)
+
+
+class TriageCardOutput(BaseModel):
+    relevance_score: float = Field(description="Relevance score between 0.0 and 1.0")
+    tldr: str = Field(description="Concise 1-2 sentence TL;DR for mobile triage card")
+    match_rationale: str = Field(description="Why this paper matches or misses the area")
+
+
+class FindingsStructured(BaseModel):
+    core_claim: str
+    methodology: str
+    key_results: list[str]
+    limitations: list[str]
+    evidence_strength: Literal["strong", "moderate", "preliminary"]
+    grounding_quotes: list[str] = Field(default_factory=list)
+
+
+class PaperRelationOutput(BaseModel):
+    target_work_id: str
+    relation_type: Literal[
+        "extends",
+        "contradicts",
+        "replicates",
+        "borrows_method",
+        "opens_new_branch",
+        "supersedes",
+        "related",
+    ]
+    similarity_score: float = Field(description="Similarity score between 0.0 and 1.0")
+    explanation: str
+
+
+class QuestionMutation(BaseModel):
+    action: Literal[
+        "create",
+        "refine",
+        "add_evidence",
+        "partially_address",
+        "resolve",
+        "branch",
+    ]
+    question_id: str | None = None
+    question_text: str
+    rationale: str | None = None
+    summary: str
+
+
+class DeepAnalysisOutput(BaseModel):
+    main_findings_summary: str
+    findings_structured: FindingsStructured
+    frontier_movement_summary: str
+    methods_tags: list[str] = Field(default_factory=list)
+    datasets_tags: list[str] = Field(default_factory=list)
+    novelty_score: float = Field(description="Novelty score between 0.0 and 1.0")
+    relations: list[PaperRelationOutput] = Field(default_factory=list)
+    question_mutations: list[QuestionMutation] = Field(default_factory=list)
+
+
+class FullTextResult(BaseModel):
+    source: Literal[
+        "none",
+        "epmc_xml",
+        "arxiv_src",
+        "oa_pdf",
+        "manual_upload",
+        "bibsam_institutional",
+    ]
+    text: str | None = None
+    pdf_bytes: bytes | None = None
+    storage_path: str | None = None
+    mime_type: str | None = None

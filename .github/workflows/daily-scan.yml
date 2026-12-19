@@ -1,0 +1,97 @@
+name: Daily Scan & Analysis
+
+on:
+  schedule:
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Pipeline mode to run
+        required: true
+        default: run-daily
+        type: choice
+        options:
+          - run-daily
+          - scan
+          - analyze
+      area_id:
+        description: Optional scientific area UUID to target
+        required: false
+        type: string
+      lookback_days:
+        description: Optional lookback window in days (scan / run-daily)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-scan
+  cancel-in-progress: false
+
+jobs:
+  run-pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Install backend package
+        run: |
+          python -m pip install --upgrade pip
+          pip install ./backend
+
+      - name: Run skim.sci CLI
+        working-directory: backend
+        env:
+          SCAN_MODE: ${{ inputs.mode || 'run-daily' }}
+          INPUT_AREA_ID: ${{ inputs.area_id }}
+          INPUT_LOOKBACK_DAYS: ${{ inputs.lookback_days }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
+          OPENALEX_EMAIL: ${{ secrets.OPENALEX_EMAIL }}
+          SEMANTIC_SCHOLAR_API_KEY: ${{ secrets.SEMANTIC_SCHOLAR_API_KEY }}
+          UNPAYWALL_EMAIL: ${{ secrets.UNPAYWALL_EMAIL }}
+          GEMINI_TRIAGE_MODEL: ${{ vars.GEMINI_TRIAGE_MODEL }}
+          GEMINI_ANALYSIS_MODEL: ${{ vars.GEMINI_ANALYSIS_MODEL }}
+          GEMINI_EMBEDDING_MODEL: ${{ vars.GEMINI_EMBEDDING_MODEL }}
+        run: |
+          set -euo pipefail
+
+          # Drop empty optional variables so Pydantic defaults are preserved.
+          for var in \
+            OPENALEX_API_KEY \
+            OPENALEX_EMAIL \
+            SEMANTIC_SCHOLAR_API_KEY \
+            UNPAYWALL_EMAIL \
+            GEMINI_TRIAGE_MODEL \
+            GEMINI_ANALYSIS_MODEL \
+            GEMINI_EMBEDDING_MODEL; do
+            if [ -z "${!var:-}" ]; then
+              unset "$var"
+            fi
+          done
+
+          args=("${SCAN_MODE}")
+
+          if [ -n "${INPUT_AREA_ID:-}" ]; then
+            args+=(--area-id "${INPUT_AREA_ID}")
+          fi
+
+          if [ -n "${INPUT_LOOKBACK_DAYS:-}" ] && { [ "${SCAN_MODE}" = "scan" ] || [ "${SCAN_MODE}" = "run-daily" ]; }; then
+            args+=(--lookback-days "${INPUT_LOOKBACK_DAYS}")
+          fi
+
+          python -m app.cli "${args[@]}"

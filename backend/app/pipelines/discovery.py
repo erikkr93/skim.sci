@@ -1,0 +1,573 @@
+import asyncio
+import logging
+import math
+from datetime import date, timedelta
+from typing import Any
+
+from app.config import Settings
+from app.db import SkimRepository, parse_vector
+from app.gemini_client import GeminiClient
+from app.models import NormalizedWork
+from app.sources.dedup import (
+    compute_title_fingerprint,
+    deduplicate_works,
+    normalize_arxiv_id,
+    normalize_doi,
+    normalize_openalex_id,
+    normalize_pmid,
+    normalize_s2_id,
+)
+from app.sources.openalex import OpenAlexClient
+from app.sources.preprints import ArxivClient, BioRxivClient, EuropePMCClient
+from app.sources.semantic_scholar import SemanticScholarClient, to_s2_identifier
+
+logger = logging.getLogger(__name__)
+
+
+def _l2_normalize(vec: list[float]) -> list[float] | None:
+    norm = math.sqrt(sum(v * v for v in vec))
+    if norm == 0.0:
+        return None
+    return [v / norm for v in vec]
+
+
+def _mean_vector(vectors: list[list[float]], dim: int) -> list[float] | None:
+    valid = [v for v in vectors if len(v) == dim]
+    if not valid:
+        return None
+    acc = [0.0] * dim
+    for vec in valid:
+        for i in range(dim):
+            acc[i] += vec[i]
+    count = float(len(valid))
+    return [v / count for v in acc]
+
+
+def _cosine_similarity(a: list[float] | None, b: list[float] | None) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
+    norm_a = math.sqrt(sum(x * x for x in a))
+    norm_b = math.sqrt(sum(y * y for y in b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def compute_preference_embedding(
+    area_embedding: list[float] | None,
+    included_embeddings: list[list[float]],
+    excluded_embeddings: list[list[float]],
+) -> list[float] | None:
+    """Compute L2-normalized weighted centroid: area + included - 0.5 * excluded."""
+    dim = 0
+    if area_embedding:
+        dim = len(area_embedding)
+    elif included_embeddings:
+        dim = len(included_embeddings[0])
+    elif excluded_embeddings:
+        dim = len(excluded_embeddings[0])
+    if dim == 0:
+        return None
+
+    combined = [0.0] * dim
+    if area_embedding and len(area_embedding) == dim:
+        for i in range(dim):
+            combined[i] += area_embedding[i]
+
+    inc_mean = _mean_vector(included_embeddings, dim)
+    if inc_mean is not None:
+        for i in range(dim):
+            combined[i] += inc_mean[i]
+
+    exc_mean = _mean_vector(excluded_embeddings, dim)
+    if exc_mean is not None:
+        for i in range(dim):
+            combined[i] -= 0.5 * exc_mean[i]
+
+    return _l2_normalize(combined)
+
+
+def _extract_work_row(candidate: dict[str, Any]) -> dict[str, Any]:
+    work = candidate.get("works")
+    return work if isinstance(work, dict) else {}
+
+
+def _build_existing_index(candidates: list[dict[str, Any]]) -> dict[str, set[str]]:
+    index: dict[str, set[str]] = {
+        "work_id": set(),
+        "doi": set(),
+        "arxiv_id": set(),
+        "pmid": set(),
+        "openalex_id": set(),
+        "s2_paper_id": set(),
+        "title_fingerprint": set(),
+    }
+    for cand in candidates:
+        if cand.get("work_id"):
+            index["work_id"].add(str(cand["work_id"]))
+        work = _extract_work_row(cand)
+        if work.get("id"):
+            index["work_id"].add(str(work["id"]))
+        if (val := normalize_doi(work.get("doi"))):
+            index["doi"].add(val)
+        if (val := normalize_arxiv_id(work.get("arxiv_id"))):
+            index["arxiv_id"].add(val)
+        if (val := normalize_pmid(work.get("pmid"))):
+            index["pmid"].add(val)
+        if (val := normalize_openalex_id(work.get("openalex_id"))):
+            index["openalex_id"].add(val)
+        if (val := normalize_s2_id(work.get("s2_paper_id"))):
+            index["s2_paper_id"].add(val)
+        fp = work.get("title_fingerprint") or compute_title_fingerprint(work.get("title"))
+        if fp:
+            index["title_fingerprint"].add(str(fp))
+    return index
+
+
+def _is_already_seen(work: NormalizedWork, existing: dict[str, set[str]]) -> bool:
+    if work.doi and work.doi in existing["doi"]:
+        return True
+    if work.arxiv_id and work.arxiv_id in existing["arxiv_id"]:
+        return True
+    if work.pmid and work.pmid in existing["pmid"]:
+        return True
+    if work.openalex_id and work.openalex_id in existing["openalex_id"]:
+        return True
+    if work.s2_paper_id and work.s2_paper_id in existing["s2_paper_id"]:
+        return True
+    return bool(work.title_fingerprint and work.title_fingerprint in existing["title_fingerprint"])
+
+
+def _matches_exclude_terms(work: NormalizedWork, exclude_terms: list[str]) -> bool:
+    if not exclude_terms:
+        return False
+    blob = f"{work.title} {work.abstract or ''}".lower()
+    return any(term.strip().lower() in blob for term in exclude_terms if term.strip())
+
+
+def _score_candidate(
+    work: NormalizedWork,
+    channels: list[str],
+    work_embedding: list[float] | None,
+    preference_embedding: list[float] | None,
+    today: date,
+) -> float:
+    sim = (
+        max(0.0, _cosine_similarity(work_embedding, preference_embedding))
+        if work_embedding and preference_embedding
+        else 0.5
+    )
+    channel_bonus = min(0.24, max(0, len(channels) - 1) * 0.08)
+    graph_bonus = 0.0
+    if any(ch in {"openalex_citations", "s2_citations", "s2_recommendations"} for ch in channels):
+        graph_bonus = 0.08
+
+    recency_bonus = 0.0
+    if work.published_at:
+        age_days = max(0, (today - work.published_at).days)
+        recency_bonus = max(0.0, 0.1 * (1.0 - min(age_days, 30) / 30.0))
+
+    return sim + channel_bonus + graph_bonus + recency_bonus
+
+
+def _top_similar_included_titles(
+    work_embedding: list[float] | None,
+    included_items: list[tuple[str, list[float] | None]],
+    k: int = 3,
+) -> list[str]:
+    if not included_items:
+        return []
+    if not work_embedding:
+        return [title for title, _ in included_items[:k]]
+    scored = [
+        (_cosine_similarity(work_embedding, inc_vec), title)
+        for title, inc_vec in included_items
+        if inc_vec is not None
+    ]
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return [title for _, title in scored[:k]]
+
+
+async def _collect_candidates(
+    *,
+    query_plan: dict[str, Any],
+    included_works: list[dict[str, Any]],
+    excluded_works: list[dict[str, Any]],
+    from_date: date,
+    today: date,
+    settings: Settings,
+    openalex_client: OpenAlexClient | None = None,
+    arxiv_client: ArxivClient | None = None,
+    biorxiv_client: BioRxivClient | None = None,
+    epmc_client: EuropePMCClient | None = None,
+    s2_client: SemanticScholarClient | None = None,
+) -> tuple[list[NormalizedWork], dict[str, int], dict[str, str]]:
+    """Run Channels A, B, and C with graceful per-channel failure isolation."""
+    oa = openalex_client or OpenAlexClient(settings)
+    arxiv = arxiv_client or ArxivClient(settings)
+    biorxiv = biorxiv_client or BioRxivClient(settings)
+    epmc = epmc_client or EuropePMCClient(settings)
+    s2 = s2_client or SemanticScholarClient(settings)
+
+    queries = [str(q) for q in (query_plan.get("search_queries") or []) if str(q).strip()]
+    keywords = [str(k) for k in (query_plan.get("keywords") or []) if str(k).strip()]
+    arxiv_cats = [str(c) for c in (query_plan.get("arxiv_categories") or []) if str(c).strip()]
+    biorxiv_cats = [str(c) for c in (query_plan.get("biorxiv_categories") or []) if str(c).strip()]
+
+    raw_works: list[NormalizedWork] = []
+    channel_counts: dict[str, int] = {}
+    channel_errors: dict[str, str] = {}
+
+    # Channel A: OpenAlex search
+    oa_found: list[NormalizedWork] = []
+    for query in queries[:3]:
+        try:
+            oa_found.extend(await oa.search_works(query, from_date=from_date, per_page=20))
+        except Exception as exc:
+            logger.warning("OpenAlex search failed for %r: %s", query, exc)
+            channel_errors["openalex_search"] = str(exc)
+    channel_counts["openalex_search"] = len(oa_found)
+    raw_works.extend(oa_found)
+
+    # Channel A: arXiv
+    if queries or arxiv_cats:
+        try:
+            found = await arxiv.search(
+                queries=queries[:3],
+                categories=arxiv_cats,
+                from_date=from_date,
+                max_results=25,
+            )
+            channel_counts["arxiv_search"] = len(found)
+            raw_works.extend(found)
+        except Exception as exc:
+            logger.warning("arXiv search failed: %s", exc)
+            channel_errors["arxiv_search"] = str(exc)
+
+    # Channel A: bioRxiv (when bioRxiv categories are configured)
+    if biorxiv_cats:
+        try:
+            found = await biorxiv.search(
+                server="biorxiv",
+                from_date=from_date,
+                to_date=today,
+                categories=biorxiv_cats,
+                keywords=keywords[:8],
+                max_pages=2,
+            )
+            channel_counts["biorxiv_search"] = len(found)
+            raw_works.extend(found)
+        except Exception as exc:
+            logger.warning("bioRxiv search failed: %s", exc)
+            channel_errors["biorxiv_search"] = str(exc)
+
+    # Channel A: Europe PMC
+    epmc_found: list[NormalizedWork] = []
+    for query in queries[:2]:
+        try:
+            epmc_found.extend(await epmc.search(query, from_date=from_date, page_size=20))
+        except Exception as exc:
+            logger.warning("Europe PMC search failed for %r: %s", query, exc)
+            channel_errors["europe_pmc_search"] = str(exc)
+    channel_counts["europe_pmc_search"] = len(epmc_found)
+    raw_works.extend(epmc_found)
+
+    # Channel B: Citation expansion via OpenAlex
+    inc_oa_ids = [
+        str(w["openalex_id"])
+        for w in included_works[:15]
+        if w.get("openalex_id")
+    ]
+    if inc_oa_ids:
+        try:
+            found = await oa.get_citing_works(inc_oa_ids, from_date=from_date, per_page=25)
+            channel_counts["openalex_citations"] = len(found)
+            raw_works.extend(found)
+        except Exception as exc:
+            logger.warning("OpenAlex citations failed: %s", exc)
+            channel_errors["openalex_citations"] = str(exc)
+
+    # Channel B: Citation expansion via Semantic Scholar
+    inc_s2_ids = [sid for w in included_works if (sid := to_s2_identifier(w))]
+    exc_s2_ids = [sid for w in excluded_works if (sid := to_s2_identifier(w))]
+
+    s2_cite_found: list[NormalizedWork] = []
+    for sid in inc_s2_ids[:5]:
+        try:
+            s2_cite_found.extend(
+                await s2.get_citations(sid, limit=15, from_date=from_date)
+            )
+        except Exception as exc:
+            logger.warning("Semantic Scholar citations failed for %r: %s", sid, exc)
+            channel_errors["s2_citations"] = str(exc)
+    if inc_s2_ids:
+        channel_counts["s2_citations"] = len(s2_cite_found)
+        raw_works.extend(s2_cite_found)
+
+    # Channel C: Semantic Scholar Recommendations
+    if inc_s2_ids:
+        try:
+            found = await s2.get_recommendations(
+                positive_paper_ids=inc_s2_ids[:20],
+                negative_paper_ids=exc_s2_ids[:20] or None,
+                limit=25,
+            )
+            channel_counts["s2_recommendations"] = len(found)
+            raw_works.extend(found)
+        except Exception as exc:
+            logger.warning("Semantic Scholar recommendations failed: %s", exc)
+            channel_errors["s2_recommendations"] = str(exc)
+
+    return raw_works, channel_counts, channel_errors
+
+
+def _run_coro(coro: Any) -> Any:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    # Fallback when called inside an already-running event loop (rare sync caller)
+    import concurrent.futures
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def run_area_discovery(
+    area: dict[str, Any],
+    repo: SkimRepository,
+    gemini: GeminiClient,
+    settings: Settings,
+    lookback_days: int | None = None,
+    *,
+    openalex_client: OpenAlexClient | None = None,
+    arxiv_client: ArxivClient | None = None,
+    biorxiv_client: BioRxivClient | None = None,
+    epmc_client: EuropePMCClient | None = None,
+    s2_client: SemanticScholarClient | None = None,
+) -> dict[str, Any]:
+    """Run independent hybrid discovery, dedup, ranking, and triage for one area."""
+    area_id = str(area["id"])
+    area_name = str(area.get("name") or "")
+    area_description = str(area.get("description") or "")
+    existing_config = dict(area.get("query_config") or {})
+
+    run = repo.create_scan_run(area_id)
+    run_id = str(run.get("id") or "")
+    stats: dict[str, Any] = {"channels": {}, "errors": {}}
+
+    try:
+        today = date.today()
+        effective_lookback = (
+            lookback_days if lookback_days is not None else settings.lookback_days_default
+        )
+        from_date = today - timedelta(days=max(1, effective_lookback))
+
+        # 1. Load existing candidates strictly for this area
+        existing_candidates = repo.list_area_candidates(area_id)
+        existing_index = _build_existing_index(existing_candidates)
+
+        included_works: list[dict[str, Any]] = []
+        excluded_works: list[dict[str, Any]] = []
+        included_embeddings: list[list[float]] = []
+        excluded_embeddings: list[list[float]] = []
+        included_titles_with_vecs: list[tuple[str, list[float] | None]] = []
+
+        for cand in existing_candidates:
+            work_row = _extract_work_row(cand)
+            vec = parse_vector(work_row.get("embedding"))
+            decision = cand.get("decision")
+            if decision == "included" or cand.get("is_seed"):
+                included_works.append(work_row)
+                if vec is not None:
+                    included_embeddings.append(vec)
+                if work_row.get("title"):
+                    included_titles_with_vecs.append((str(work_row["title"]), vec))
+            elif decision == "excluded":
+                excluded_works.append(work_row)
+                if vec is not None:
+                    excluded_embeddings.append(vec)
+
+        # 2. Compute per-area preference embedding
+        area_embedding = gemini.embed_text(f"{area_name}\n\n{area_description}")
+        preference_embedding = compute_preference_embedding(
+            area_embedding=area_embedding,
+            included_embeddings=included_embeddings,
+            excluded_embeddings=excluded_embeddings,
+        )
+
+        # 3. Expand query plan if missing search_queries
+        query_plan = dict(existing_config)
+        if not query_plan.get("search_queries"):
+            expanded = gemini.expand_area_query(area_name, area_description, existing_config)
+            query_plan = {**existing_config, **expanded.model_dump()}
+
+        repo.update_area_scan_state(
+            area_id=area_id,
+            preference_embedding=preference_embedding,
+            query_config=query_plan,
+        )
+
+        # 4. Collect candidates from Channels A, B, C
+        raw_works, channel_counts, channel_errors = _run_coro(
+            _collect_candidates(
+                query_plan=query_plan,
+                included_works=included_works,
+                excluded_works=excluded_works,
+                from_date=from_date,
+                today=today,
+                settings=settings,
+                openalex_client=openalex_client,
+                arxiv_client=arxiv_client,
+                biorxiv_client=biorxiv_client,
+                epmc_client=epmc_client,
+                s2_client=s2_client,
+            )
+        )
+        stats["channels"] = channel_counts
+        stats["errors"] = channel_errors
+        stats["raw_collected"] = len(raw_works)
+
+        # 5. Deduplicate across channels and skip works already in this area
+        deduped = deduplicate_works(raw_works)
+        stats["deduped_count"] = len(deduped)
+
+        exclude_terms = [str(t) for t in (query_plan.get("exclude_terms") or []) if str(t).strip()]
+        fresh_candidates: list[tuple[NormalizedWork, list[str]]] = []
+        skipped_existing = 0
+        skipped_excluded_terms = 0
+        for work, channels in deduped:
+            if _is_already_seen(work, existing_index):
+                skipped_existing += 1
+                continue
+            if _matches_exclude_terms(work, exclude_terms):
+                skipped_excluded_terms += 1
+                continue
+            fresh_candidates.append((work, channels))
+
+        stats["skipped_existing"] = skipped_existing
+        stats["skipped_exclude_terms"] = skipped_excluded_terms
+        candidates_found = len(fresh_candidates)
+
+        # 6. Embed fresh candidates & rank
+        embeddings: list[list[float] | None] = [None] * len(fresh_candidates)
+        if fresh_candidates:
+            try:
+                texts = [f"{w.title}\n\n{w.abstract or ''}" for w, _ in fresh_candidates]
+                batch_vecs = gemini.embed_texts(texts)
+                for idx, vec in enumerate(batch_vecs[: len(fresh_candidates)]):
+                    embeddings[idx] = vec
+            except Exception as exc:
+                logger.warning("Candidate embedding failed for area %s: %s", area_id, exc)
+                stats["errors"]["candidate_embeddings"] = str(exc)
+
+        ranked: list[tuple[float, NormalizedWork, list[str], list[float] | None]] = []
+        for idx, (work, channels) in enumerate(fresh_candidates):
+            vec = embeddings[idx]
+            rank_score = _score_candidate(work, channels, vec, preference_embedding, today)
+            ranked.append((rank_score, work, channels, vec))
+        ranked.sort(key=lambda item: item[0], reverse=True)
+
+        selected = ranked[: max(0, settings.daily_triage_limit_per_area)]
+
+        # 7. Generate TL;DR cards and persist works + area_candidates
+        candidates_added = 0
+        for rank_score, work, channels, vec in selected:
+            similar_titles = _top_similar_included_titles(vec, included_titles_with_vecs, k=3)
+            try:
+                card = gemini.generate_triage_card(
+                    area_name=area_name,
+                    area_description=area_description,
+                    work=work,
+                    channels=channels,
+                    similar_included_titles=similar_titles,
+                )
+                relevance_score = card.relevance_score
+                tldr = card.tldr
+                match_rationale = card.match_rationale
+            except Exception as exc:
+                logger.warning("Triage card generation failed for %r: %s", work.title, exc)
+                relevance_score = max(0.0, min(1.0, rank_score))
+                tldr = (work.abstract[:240].strip() + "...") if work.abstract else work.title
+                match_rationale = f"Matched via {', '.join(channels) or 'discovery pipeline'}."
+
+            work_row, _created = repo.find_or_upsert_work(work, embedding=vec)
+            work_id = str(work_row["id"])
+            if work_id in existing_index["work_id"]:
+                continue
+
+            repo.upsert_area_candidate(
+                area_id=area_id,
+                work_id=work_id,
+                scan_run_id=run_id or None,
+                channels=channels,
+                relevance_score=relevance_score,
+                match_rationale=match_rationale,
+                tldr=tldr,
+                is_seed=False,
+                decision="pending",
+            )
+            existing_index["work_id"].add(work_id)
+            candidates_added += 1
+
+        stats["selected_for_triage"] = len(selected)
+        repo.finish_scan_run(
+            run_id=run_id,
+            status="completed",
+            candidates_found=candidates_found,
+            candidates_added=candidates_added,
+            stats=stats,
+        )
+        return {
+            "area_id": area_id,
+            "area_name": area_name,
+            "scan_run_id": run_id,
+            "status": "completed",
+            "candidates_found": candidates_found,
+            "candidates_added": candidates_added,
+            "stats": stats,
+        }
+    except Exception as exc:
+        logger.exception("Discovery failed for area %s", area_id)
+        repo.finish_scan_run(
+            run_id=run_id,
+            status="failed",
+            candidates_found=0,
+            candidates_added=0,
+            stats=stats,
+            error_message=str(exc),
+        )
+        raise
+
+
+def run_all_areas_discovery(
+    repo: SkimRepository,
+    gemini: GeminiClient,
+    settings: Settings,
+    area_id: str | None = None,
+    lookback_days: int | None = None,
+) -> list[dict[str, Any]]:
+    """Run independent discovery for each active scientific area."""
+    areas = repo.list_active_areas(area_id=area_id)
+    results: list[dict[str, Any]] = []
+    for area in areas:
+        try:
+            result = run_area_discovery(
+                area=area,
+                repo=repo,
+                gemini=gemini,
+                settings=settings,
+                lookback_days=lookback_days,
+            )
+            results.append(result)
+        except Exception as exc:
+            results.append(
+                {
+                    "area_id": str(area.get("id") or ""),
+                    "area_name": str(area.get("name") or ""),
+                    "status": "failed",
+                    "error": str(exc),
+                }
+            )
+    return results

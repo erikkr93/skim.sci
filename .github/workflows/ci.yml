@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+
+      - name: Install backend with dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "./backend[dev]"
+
+      - name: Lint backend (ruff)
+        working-directory: backend
+        run: ruff check app tests
+
+      - name: Run backend tests (pytest)
+        working-directory: backend
+        run: pytest
+
+  flutter-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Enable Windows desktop support
+        run: flutter config --enable-windows-desktop
+
+      - name: Scaffold Windows runner if absent
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "client/windows")) {
+            $pubspec = Get-Content "client/pubspec.yaml" -Raw
+            $pkgName = "skim_sci"
+            if ($pubspec -match '(?m)^name:\s*([A-Za-z0-9_]+)\s*$') {
+              $pkgName = $Matches[1]
+            }
+
+            $scaffoldDir = Join-Path $env:RUNNER_TEMP "_flutter_scaffold"
+            if (Test-Path $scaffoldDir) {
+              Remove-Item -Recurse -Force $scaffoldDir
+            }
+
+            flutter create --platforms=windows --project-name $pkgName $scaffoldDir
+            Copy-Item -Recurse -Path (Join-Path $scaffoldDir "windows") -Destination "client/windows"
+            Remove-Item -Recurse -Force $scaffoldDir
+            Write-Host "Generated client/windows/ from temporary scaffold (lib/ and pubspec.yaml untouched)."
+          } else {
+            Write-Host "client/windows/ already exists; skipping scaffold."
+          }
+
+      - name: Install Flutter dependencies
+        working-directory: client
+        run: flutter pub get
+
+      - name: Analyze Flutter code
+        working-directory: client
+        run: flutter analyze
+
+      - name: Run Flutter tests
+        working-directory: client
+        run: flutter test
+
+      - name: Build Windows release binary
+        working-directory: client
+        shell: pwsh
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          $supabaseUrl = if ($env:SUPABASE_URL) { $env:SUPABASE_URL } else { "https://placeholder.supabase.co" }
+          $supabaseAnonKey = if ($env:SUPABASE_ANON_KEY) { $env:SUPABASE_ANON_KEY } else { "placeholder-anon-key" }
+          flutter build windows --release `
+            --dart-define="SUPABASE_URL=$supabaseUrl" `
+            --dart-define="SUPABASE_ANON_KEY=$supabaseAnonKey"
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: skim-sci-windows
+          path: client/build/windows/x64/runner/Release/
+          if-no-files-found: error

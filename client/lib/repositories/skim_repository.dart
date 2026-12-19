@@ -1,0 +1,332 @@
+import 'dart:typed_data';
+
+import 'package:supabase_flutter/supabase_flutter.dart';
+
+import '../config/supabase_config.dart';
+import '../models/skim_models.dart';
+
+/// Column projections that omit 768-dim pgvector blobs to keep client payloads small.
+const String _areaColumns =
+    'id, user_id, name, description, query_config, scan_enabled, '
+    'last_scanned_at, created_at, updated_at';
+
+const String _workColumns =
+    'id, doi, arxiv_id, pmid, openalex_id, s2_paper_id, title_fingerprint, '
+    'title, abstract, authors, venue, published_at, oa_url, fulltext_source, '
+    'fulltext_storage_path, metadata, created_at, updated_at';
+
+const String _questionColumns =
+    'id, area_id, question_text, rationale, status, momentum_score, '
+    'created_at, updated_at';
+
+class SkimRepository {
+  SkimRepository(this._client);
+
+  final SupabaseClient _client;
+
+  User? get currentUser => _client.auth.currentUser;
+
+  Stream<AuthState> get authStateChanges => _client.auth.onAuthStateChange;
+
+  Future<AuthResponse> signInWithPassword({
+    required String email,
+    required String password,
+  }) {
+    return _client.auth.signInWithPassword(
+      email: email.trim(),
+      password: password,
+    );
+  }
+
+  Future<AuthResponse> signUp({
+    required String email,
+    required String password,
+  }) {
+    return _client.auth.signUp(
+      email: email.trim(),
+      password: password,
+    );
+  }
+
+  Future<void> signOut() => _client.auth.signOut();
+
+  // --- Scientific Areas ---
+
+  Future<List<ScientificArea>> listAreas() async {
+    final rows = await _client
+        .from('scientific_areas')
+        .select(_areaColumns)
+        .order('created_at', ascending: true);
+    return rows.map(ScientificArea.fromJson).toList();
+  }
+
+  Future<ScientificArea> createArea({
+    required String name,
+    required String description,
+    required Map<String, dynamic> queryConfig,
+    bool scanEnabled = true,
+  }) async {
+    final user = currentUser;
+    if (user == null) {
+      throw const AuthException('You must be signed in to create an area.');
+    }
+    final row = await _client
+        .from('scientific_areas')
+        .insert(<String, dynamic>{
+          'user_id': user.id,
+          'name': name.trim(),
+          'description': description.trim(),
+          'query_config': queryConfig,
+          'scan_enabled': scanEnabled,
+        })
+        .select(_areaColumns)
+        .single();
+    return ScientificArea.fromJson(row);
+  }
+
+  Future<ScientificArea> updateArea({
+    required String areaId,
+    required String name,
+    required String description,
+    required Map<String, dynamic> queryConfig,
+    required bool scanEnabled,
+  }) async {
+    final row = await _client
+        .from('scientific_areas')
+        .update(<String, dynamic>{
+          'name': name.trim(),
+          'description': description.trim(),
+          'query_config': queryConfig,
+          'scan_enabled': scanEnabled,
+        })
+        .eq('id', areaId)
+        .select(_areaColumns)
+        .single();
+    return ScientificArea.fromJson(row);
+  }
+
+  Future<void> toggleAreaScanEnabled({
+    required String areaId,
+    required bool scanEnabled,
+  }) async {
+    await _client
+        .from('scientific_areas')
+        .update(<String, dynamic>{'scan_enabled': scanEnabled})
+        .eq('id', areaId);
+  }
+
+  Future<void> deleteArea(String areaId) async {
+    await _client.from('scientific_areas').delete().eq('id', areaId);
+  }
+
+  Future<List<AreaScanRun>> listScanRuns(String areaId, {int limit = 5}) async {
+    final rows = await _client
+        .from('area_scan_runs')
+        .select()
+        .eq('area_id', areaId)
+        .order('started_at', ascending: false)
+        .limit(limit);
+    return rows.map(AreaScanRun.fromJson).toList();
+  }
+
+  // --- Candidates & Triage ---
+
+  Future<List<AreaCandidate>> listTriageCandidates(String areaId) async {
+    final rows = await _client
+        .from('area_candidates')
+        .select('*, works($_workColumns)')
+        .eq('area_id', areaId)
+        .eq('decision', CandidateDecision.pending.value)
+        .order('relevance_score', ascending: false, nullsFirst: false)
+        .order('discovered_at', ascending: false);
+    return rows.map(AreaCandidate.fromJson).toList();
+  }
+
+  Future<AreaCandidate> updateCandidateDecision({
+    required String candidateId,
+    required CandidateDecision decision,
+    String? excludeReason,
+  }) async {
+    final isPending = decision == CandidateDecision.pending;
+    final payload = <String, dynamic>{
+      'decision': decision.value,
+      'exclude_reason':
+          decision == CandidateDecision.excluded ? excludeReason : null,
+      'decided_at': isPending ? null : DateTime.now().toUtc().toIso8601String(),
+    };
+    final row = await _client
+        .from('area_candidates')
+        .update(payload)
+        .eq('id', candidateId)
+        .select('*, works($_workColumns)')
+        .single();
+    return AreaCandidate.fromJson(row);
+  }
+
+  /// Ensures a `queued` analysis record exists when a user includes a paper.
+  Future<void> ensureQueuedAnalysis({
+    required String areaId,
+    required String workId,
+  }) async {
+    await _client.from('paper_analyses').upsert(
+      <String, dynamic>{
+        'area_id': areaId,
+        'work_id': workId,
+        'status': AnalysisStatus.queued.value,
+      },
+      onConflict: 'area_id,work_id',
+      ignoreDuplicates: true,
+    );
+  }
+
+  // --- Included Papers & Deep Analysis ---
+
+  Future<List<IncludedPaperItem>> listIncludedPapers(String areaId) async {
+    final candidateRows = await _client
+        .from('area_candidates')
+        .select('*, works($_workColumns)')
+        .eq('area_id', areaId)
+        .eq('decision', CandidateDecision.included.value)
+        .order('decided_at', ascending: false, nullsFirst: false)
+        .order('discovered_at', ascending: false);
+
+    final analysisRows = await _client
+        .from('paper_analyses')
+        .select()
+        .eq('area_id', areaId);
+
+    final analysesByWork = <String, PaperAnalysis>{};
+    for (final row in analysisRows) {
+      final parsed = PaperAnalysis.fromJson(row);
+      analysesByWork[parsed.workId] = parsed;
+    }
+
+    return candidateRows.map((Map<String, dynamic> row) {
+      final candidate = AreaCandidate.fromJson(row);
+      return IncludedPaperItem(
+        candidate: candidate,
+        analysis: analysesByWork[candidate.workId],
+      );
+    }).toList();
+  }
+
+  Future<List<PaperRelation>> listRelationsForWork({
+    required String areaId,
+    required String workId,
+  }) async {
+    final outgoingRows = await _client
+        .from('paper_relations')
+        .select()
+        .eq('area_id', areaId)
+        .eq('source_work_id', workId)
+        .order('similarity_score', ascending: false, nullsFirst: false);
+
+    final incomingRows = await _client
+        .from('paper_relations')
+        .select()
+        .eq('area_id', areaId)
+        .eq('target_work_id', workId)
+        .order('similarity_score', ascending: false, nullsFirst: false);
+
+    final allRelations = <PaperRelation>[
+      ...outgoingRows.map(PaperRelation.fromJson),
+      ...incomingRows.map(PaperRelation.fromJson),
+    ];
+
+    if (allRelations.isEmpty) return allRelations;
+
+    final relatedIds = <String>{};
+    for (final rel in allRelations) {
+      if (rel.sourceWorkId != workId) relatedIds.add(rel.sourceWorkId);
+      if (rel.targetWorkId != workId) relatedIds.add(rel.targetWorkId);
+    }
+
+    if (relatedIds.isEmpty) return allRelations;
+
+    final workRows = await _client
+        .from('works')
+        .select(_workColumns)
+        .inFilter('id', relatedIds.toList());
+
+    final workMap = <String, Work>{};
+    for (final row in workRows) {
+      final w = Work.fromJson(row);
+      workMap[w.id] = w;
+    }
+
+    return allRelations.map((PaperRelation rel) {
+      return rel.copyWith(
+        sourceWork: workMap[rel.sourceWorkId],
+        targetWork: workMap[rel.targetWorkId],
+      );
+    }).toList();
+  }
+
+  /// Uploads a manually selected PDF to the private `paper-fulltext` bucket
+  /// and queues re-analysis for the given area/work when possible.
+  Future<String> uploadManualPdf({
+    required String areaId,
+    required String workId,
+    required Uint8List bytes,
+  }) async {
+    if (bytes.length < 4 ||
+        bytes[0] != 0x25 || // %
+        bytes[1] != 0x50 || // P
+        bytes[2] != 0x44 || // D
+        bytes[3] != 0x46) {
+      // F
+      throw const FormatException('Selected file is not a valid PDF.');
+    }
+
+    final storagePath = 'works/$workId/paper.pdf';
+    await _client.storage.from(SupabaseConfig.fulltextBucket).uploadBinary(
+          storagePath,
+          bytes,
+          fileOptions: const FileOptions(
+            contentType: 'application/pdf',
+            upsert: true,
+          ),
+        );
+
+    // Register manual upload metadata on works and queue re-analysis atomically.
+    await _client.rpc<void>(
+      'attach_manual_fulltext',
+      params: <String, dynamic>{
+        'p_area_id': areaId,
+        'p_work_id': workId,
+        'p_storage_path': storagePath,
+      },
+    );
+
+    return storagePath;
+  }
+
+  // --- Living Scientific Questions ---
+
+  Future<List<ScientificQuestion>> listQuestions(String areaId) async {
+    final questionRows = await _client
+        .from('scientific_questions')
+        .select(_questionColumns)
+        .eq('area_id', areaId)
+        .order('momentum_score', ascending: false)
+        .order('updated_at', ascending: false);
+
+    final eventRows = await _client
+        .from('question_events')
+        .select()
+        .eq('area_id', areaId)
+        .order('created_at', ascending: false);
+
+    final eventsByQuestion = <String, List<QuestionEvent>>{};
+    for (final row in eventRows) {
+      final event = QuestionEvent.fromJson(row);
+      eventsByQuestion.putIfAbsent(event.questionId, () => <QuestionEvent>[]);
+      eventsByQuestion[event.questionId]!.add(event);
+    }
+
+    return questionRows.map((Map<String, dynamic> row) {
+      final q = ScientificQuestion.fromJson(row);
+      return q.copyWith(events: eventsByQuestion[q.id] ?? const <QuestionEvent>[]);
+    }).toList();
+  }
+}

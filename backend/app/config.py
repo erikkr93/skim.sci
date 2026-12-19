@@ -1,0 +1,32 @@
+from functools import lru_cache
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Runtime configuration loaded from environment variables or .env."""
+
+    supabase_url: str
+    supabase_service_role_key: str
+    gemini_api_key: str
+    gemini_triage_model: str = "gemini-2.5-flash"
+    gemini_analysis_model: str = "gemini-2.5-flash"
+    gemini_embedding_model: str = "gemini-embedding-001"
+    embedding_dimensions: int = 768
+    openalex_api_key: str | None = None
+    openalex_email: str | None = None
+    semantic_scholar_api_key: str | None = None
+    unpaywall_email: str | None = None
+    backend_api_secret: str | None = None
+    bibsam_enabled: bool = False
+    bibsam_proxy_url: str | None = None
+    daily_triage_limit_per_area: int = 25
+    lookback_days_default: int = 7
+
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached application settings instance."""
+    return Settings()  # type: ignore[call-arg]

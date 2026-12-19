@@ -5,19 +5,23 @@ description = "Cloud Run API and background workers for skim.sci"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",
+    "python-multipart>=0.0.12",
     "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
     "pydantic-settings>=2.6.0",
     "httpx>=0.28.0",
     "supabase>=2.10.0",
+    "google-genai>=1.0.0",
+    "pymupdf4llm>=0.0.17",
+    "tenacity>=9.0.0",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "respx>=0.22.0",
     "ruff>=0.8.0",
-]
-parsing = [
-    "pymupdf4llm>=0.0.17",
 ]
 
 [build-system]
@@ -30,3 +34,11 @@ packages = ["app"]
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+
+[tool.ruff.lint]
+# B008: FastAPI uses Depends()/File()/Form() in parameter defaults by design.
+# BLE001: External discovery/LLM calls catch broad exceptions for per-channel graceful degradation.
+ignore = ["B008", "BLE001"]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
