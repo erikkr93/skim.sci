@@ -115,6 +115,7 @@ void main() {
           ),
         ),
       );
+      await tester.pumpAndSettle();
 
       expect(resolvedLight, isNotNull);
       expect(resolvedLight!.cardBg, SkimColors.light.cardBg);
@@ -254,7 +255,8 @@ void main() {
 
       // Read initial provider to trigger async restoration from SharedPreferences.
       container.read(themeModeProvider);
-      await Future<void>.delayed(Duration.zero);
+      await SharedPreferences.getInstance();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
       expect(container.read(themeModeProvider), ThemeMode.dark);
 
       await container

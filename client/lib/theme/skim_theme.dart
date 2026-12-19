@@ -111,8 +111,11 @@ class SkimColors extends ThemeExtension<SkimColors> {
 
   @override
   SkimColors lerp(ThemeExtension<SkimColors>? other, double t) {
-    if (other is! SkimColors) {
+    if (other is! SkimColors || t <= 0.0) {
       return this;
+    }
+    if (t >= 1.0) {
+      return other;
     }
     return SkimColors(
       include: Color.lerp(include, other.include, t) ?? include,
