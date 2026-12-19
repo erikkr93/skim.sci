@@ -333,15 +333,29 @@ class SkimRepository:
         decision: str | None = None,
     ) -> list[dict[str, Any]]:
         """List candidates for an area including the joined canonical work under 'works'."""
-        query = (
-            self.client.table("area_candidates")
-            .select("*, works(*)")
-            .eq("area_id", area_id)
-        )
-        if decision is not None:
-            query = query.eq("decision", decision)
-        resp = query.execute()
-        return list(resp.data or [])
+        page_size = 1000
+        all_rows: list[dict[str, Any]] = []
+        offset = 0
+        while True:
+            query = (
+                self.client.table("area_candidates")
+                .select("*, works(*)")
+                .eq("area_id", area_id)
+            )
+            if decision is not None:
+                query = query.eq("decision", decision)
+            if callable(getattr(query, "order", None)):
+                query = query.order("id")
+            if not callable(getattr(query, "range", None)):
+                resp = query.execute()
+                return list(resp.data or [])
+            resp = query.range(offset, offset + page_size - 1).execute()
+            batch = list(resp.data or [])
+            all_rows.extend(batch)
+            if len(batch) < page_size:
+                break
+            offset += page_size
+        return all_rows
 
     def upsert_area_candidate(
         self,
@@ -354,6 +368,8 @@ class SkimRepository:
         tldr: str,
         is_seed: bool = False,
         decision: str = "pending",
+        exclude_reason: str | None = None,
+        decided_at: str | None = None,
     ) -> dict[str, Any]:
         """Upsert a candidate row in area_candidates scoped to (area_id, work_id)."""
         payload: dict[str, Any] = {
@@ -367,6 +383,10 @@ class SkimRepository:
             "is_seed": is_seed,
             "decision": decision,
         }
+        if exclude_reason is not None:
+            payload["exclude_reason"] = exclude_reason
+        if decided_at is not None:
+            payload["decided_at"] = decided_at
         resp = (
             self.client.table("area_candidates")
             .upsert(payload, on_conflict="area_id,work_id")

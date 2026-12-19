@@ -596,11 +596,16 @@ class SkimRepository {
     String mode = 'run-daily',
     String? areaId,
     int? lookbackDays,
+    int? maxCandidates,
+    double? autoDeclineThreshold,
   }) async {
     final body = <String, dynamic>{
       'mode': mode,
       if (areaId != null && areaId.trim().isNotEmpty) 'area_id': areaId.trim(),
       if (lookbackDays != null) 'lookback_days': lookbackDays,
+      if (maxCandidates != null) 'max_candidates': maxCandidates,
+      if (autoDeclineThreshold != null)
+        'auto_decline_threshold': autoDeclineThreshold,
     };
 
     final response = await _client.functions.invoke(

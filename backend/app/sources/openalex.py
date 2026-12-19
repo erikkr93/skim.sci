@@ -1,5 +1,6 @@
 import logging
 import re
+from collections.abc import Callable
 from datetime import date
 from typing import Any
 
@@ -160,22 +161,41 @@ class OpenAlexClient:
         query: str,
         from_date: date,
         per_page: int = 25,
+        *,
+        sort: str = "publication_date:desc",
+        max_pages: int = 1,
+        is_seen: Callable[[NormalizedWork], bool] | None = None,
+        target_new: int | None = None,
     ) -> list[NormalizedWork]:
         """Search OpenAlex works published on or after from_date."""
         if not query.strip():
             return []
-        params = {
-            "search": query.strip(),
-            "filter": f"from_publication_date:{from_date.isoformat()},type:article|preprint",
-            "sort": "publication_date:desc",
-            "per-page": min(max(per_page, 1), 100),
-        }
-        payload = await self._get(params)
+        effective_per_page = min(max(per_page, 1), 100)
         results: list[NormalizedWork] = []
-        for item in payload.get("results") or []:
-            work = normalize_openalex_work(item, discovery_channel="openalex_search")
-            if work:
-                results.append(work)
+        new_count = 0
+        for page in range(1, max(1, max_pages) + 1):
+            params: dict[str, Any] = {
+                "search": query.strip(),
+                "filter": f"from_publication_date:{from_date.isoformat()},type:article|preprint",
+                "sort": sort,
+                "per-page": effective_per_page,
+            }
+            if page > 1:
+                params["page"] = page
+            payload = await self._get(params)
+            raw_results = payload.get("results") or []
+            if not raw_results:
+                break
+            for item in raw_results:
+                work = normalize_openalex_work(item, discovery_channel="openalex_search")
+                if work:
+                    results.append(work)
+                    if is_seen is None or not is_seen(work):
+                        new_count += 1
+            if len(raw_results) < effective_per_page:
+                break
+            if target_new is not None and new_count >= target_new:
+                break
         return results
 
     async def get_citing_works(
@@ -183,27 +203,46 @@ class OpenAlexClient:
         openalex_ids: list[str],
         from_date: date,
         per_page: int = 25,
+        *,
+        sort: str = "publication_date:desc",
+        max_pages: int = 1,
+        is_seen: Callable[[NormalizedWork], bool] | None = None,
+        target_new: int | None = None,
     ) -> list[NormalizedWork]:
         """Fetch recent works citing any of the given OpenAlex work IDs."""
         clean_ids = [oid for raw in openalex_ids if (oid := normalize_openalex_id(raw))]
         if not clean_ids:
             return []
 
+        effective_per_page = min(max(per_page, 1), 100)
         results: list[NormalizedWork] = []
         batch_size = 50
         for start in range(0, len(clean_ids), batch_size):
             batch = clean_ids[start : start + batch_size]
             cites_filter = "|".join(batch)
-            params = {
-                "filter": f"cites:{cites_filter},from_publication_date:{from_date.isoformat()}",
-                "sort": "publication_date:desc",
-                "per-page": min(max(per_page, 1), 100),
-            }
-            payload = await self._get(params)
-            for item in payload.get("results") or []:
-                work = normalize_openalex_work(item, discovery_channel="openalex_citations")
-                if work:
-                    results.append(work)
+            new_count = 0
+            for page in range(1, max(1, max_pages) + 1):
+                params: dict[str, Any] = {
+                    "filter": f"cites:{cites_filter},from_publication_date:{from_date.isoformat()}",
+                    "sort": sort,
+                    "per-page": effective_per_page,
+                }
+                if page > 1:
+                    params["page"] = page
+                payload = await self._get(params)
+                raw_results = payload.get("results") or []
+                if not raw_results:
+                    break
+                for item in raw_results:
+                    work = normalize_openalex_work(item, discovery_channel="openalex_citations")
+                    if work:
+                        results.append(work)
+                        if is_seen is None or not is_seen(work):
+                            new_count += 1
+                if len(raw_results) < effective_per_page:
+                    break
+                if target_new is not None and new_count >= target_new:
+                    break
         return results
 
     async def get_work_by_doi(self, doi: str) -> NormalizedWork | None:

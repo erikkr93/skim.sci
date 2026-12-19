@@ -1,5 +1,6 @@
 import re
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from datetime import date
 from typing import Any, Literal
 
@@ -132,6 +133,11 @@ class ArxivClient:
         categories: list[str] | None = None,
         from_date: date | None = None,
         max_results: int = 25,
+        *,
+        sort_by: str = "submittedDate",
+        max_pages: int = 1,
+        is_seen: Callable[[NormalizedWork], bool] | None = None,
+        target_new: int | None = None,
     ) -> list[NormalizedWork]:
         """Search arXiv using query terms and optional category filters."""
         clauses: list[str] = []
@@ -147,22 +153,51 @@ class ArxivClient:
             return []
 
         search_query = " AND ".join(clauses)
-        params = {
-            "search_query": search_query,
-            "sortBy": "submittedDate",
-            "sortOrder": "descending",
-            "max_results": min(max(max_results, 1), 100),
-        }
-        if self._client is not None:
-            resp = await self._client.get(ARXIV_API_URL, params=params, timeout=30.0)
-            resp.raise_for_status()
-            xml_text = resp.text
-        else:
-            async with httpx.AsyncClient() as client:
-                resp = await client.get(ARXIV_API_URL, params=params, timeout=30.0)
+        page_size = min(max(max_results, 1), 100)
+        results: list[NormalizedWork] = []
+        new_count = 0
+
+        for page_idx in range(max(1, max_pages)):
+            params: dict[str, Any] = {
+                "search_query": search_query,
+                "sortBy": sort_by,
+                "sortOrder": "descending",
+                "max_results": page_size,
+            }
+            if page_idx > 0:
+                params["start"] = page_idx * page_size
+            if self._client is not None:
+                resp = await self._client.get(ARXIV_API_URL, params=params, timeout=30.0)
                 resp.raise_for_status()
                 xml_text = resp.text
-        return parse_arxiv_feed(xml_text, from_date=from_date)
+            else:
+                async with httpx.AsyncClient() as client:
+                    resp = await client.get(ARXIV_API_URL, params=params, timeout=30.0)
+                    resp.raise_for_status()
+                    xml_text = resp.text
+
+            raw_entry_count = (
+                len(ET.fromstring(xml_text).findall("atom:entry", _ATOM_NS))
+                if xml_text.strip()
+                else 0
+            )
+            if raw_entry_count == 0:
+                break
+
+            parsed = parse_arxiv_feed(xml_text, from_date=from_date)
+            for work in parsed:
+                results.append(work)
+                if is_seen is None or not is_seen(work):
+                    new_count += 1
+
+            if raw_entry_count < page_size:
+                break
+            if sort_by == "submittedDate" and not parsed:
+                break
+            if target_new is not None and new_count >= target_new:
+                break
+
+        return results
 
     async def get_arxiv_by_id(self, arxiv_id: str) -> NormalizedWork | None:
         """Fetch a single arXiv work by its canonical arXiv identifier."""
@@ -370,33 +405,64 @@ class EuropePMCClient:
         query: str,
         from_date: date,
         page_size: int = 25,
+        *,
+        sort_by: str = "date",
+        max_pages: int = 1,
+        is_seen: Callable[[NormalizedWork], bool] | None = None,
+        target_new: int | None = None,
     ) -> list[NormalizedWork]:
         """Search Europe PMC works first published on or after from_date."""
         if not query.strip():
             return []
         today = date.today().isoformat()
         full_query = f"({query.strip()}) AND FIRST_PDATE:[{from_date.isoformat()} TO {today}]"
-        params = {
-            "query": full_query,
-            "format": "json",
-            "resultType": "core",
-            "sort": "P_PDATE_D desc",
-            "pageSize": min(max(page_size, 1), 100),
-        }
-        if self._client is not None:
-            resp = await self._client.get(EPMC_SEARCH_URL, params=params, timeout=30.0)
-            resp.raise_for_status()
-            payload = resp.json()
-        else:
-            async with httpx.AsyncClient() as client:
-                resp = await client.get(EPMC_SEARCH_URL, params=params, timeout=30.0)
+        effective_page_size = min(max(page_size, 1), 100)
+        total_pages = max(1, max_pages)
+        use_cursor = total_pages > 1
+        cursor_mark = "*"
+        results: list[NormalizedWork] = []
+        new_count = 0
+
+        for _ in range(total_pages):
+            params: dict[str, Any] = {
+                "query": full_query,
+                "format": "json",
+                "resultType": "core",
+                "pageSize": effective_page_size,
+            }
+            if sort_by == "date":
+                params["sort"] = "P_PDATE_D desc"
+            if use_cursor:
+                params["cursorMark"] = cursor_mark
+
+            if self._client is not None:
+                resp = await self._client.get(EPMC_SEARCH_URL, params=params, timeout=30.0)
                 resp.raise_for_status()
                 payload = resp.json()
+            else:
+                async with httpx.AsyncClient() as client:
+                    resp = await client.get(EPMC_SEARCH_URL, params=params, timeout=30.0)
+                    resp.raise_for_status()
+                    payload = resp.json()
 
-        items = (payload.get("resultList") or {}).get("result") or []
-        results: list[NormalizedWork] = []
-        for item in items:
-            work = normalize_epmc_item(item, discovery_channel="europe_pmc_search")
-            if work:
-                results.append(work)
+            items = (payload.get("resultList") or {}).get("result") or []
+            if not items:
+                break
+            for item in items:
+                work = normalize_epmc_item(item, discovery_channel="europe_pmc_search")
+                if work:
+                    results.append(work)
+                    if is_seen is None or not is_seen(work):
+                        new_count += 1
+
+            if len(items) < effective_page_size:
+                break
+            if target_new is not None and new_count >= target_new:
+                break
+            if use_cursor:
+                next_cursor = payload.get("nextCursorMark")
+                if not next_cursor or next_cursor == cursor_mark:
+                    break
+                cursor_mark = next_cursor
+
         return results

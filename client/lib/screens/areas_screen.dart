@@ -98,6 +98,14 @@ class _AreasScreenState extends ConsumerState<AreasScreen> {
     }
   }
 
+  String _formatLookback(int days) {
+    if (days >= 365 && days % 365 == 0) {
+      final years = days ~/ 365;
+      return years == 1 ? '1 year' : '$years years';
+    }
+    return days == 1 ? '1 day' : '$days days';
+  }
+
   Future<void> _triggerAreaScan(
     ScientificArea area, {
     bool askOptions = true,
@@ -107,18 +115,23 @@ class _AreasScreenState extends ConsumerState<AreasScreen> {
 
     var selectedLookback = defaultLookbackDays;
     var selectedMode = 'run-daily';
+    int? selectedMaxCandidates;
+    double? selectedAutoDeclineThreshold;
 
     if (askOptions) {
-      final options = await showDialog<(String, int)>(
+      final options = await showDialog<_ScanOptionsResult>(
         context: context,
         builder: (BuildContext ctx) => _ScanOptionsDialog(
           areaName: area.name,
           initialLookbackDays: defaultLookbackDays,
+          initialAutoDeclineThreshold: area.autoDeclineThreshold,
         ),
       );
       if (options == null || !mounted) return;
-      selectedMode = options.$1;
-      selectedLookback = options.$2;
+      selectedMode = options.mode;
+      selectedLookback = options.lookbackDays;
+      selectedMaxCandidates = options.maxCandidates;
+      selectedAutoDeclineThreshold = options.autoDeclineThreshold;
     }
 
     setState(() => _scanningAreaIds.add(area.id));
@@ -127,13 +140,23 @@ class _AreasScreenState extends ConsumerState<AreasScreen> {
             mode: selectedMode,
             areaId: area.id,
             lookbackDays: selectedLookback,
+            maxCandidates: selectedMaxCandidates,
+            autoDeclineThreshold: selectedAutoDeclineThreshold,
           );
       ref.invalidate(scanRunsProvider(area.id));
       if (!mounted) return;
+      final effectiveThreshold =
+          selectedAutoDeclineThreshold ?? area.autoDeclineThreshold;
+      final details = <String>[
+        _formatLookback(selectedLookback),
+        if (selectedMaxCandidates != null) 'max $selectedMaxCandidates papers',
+        if (effectiveThreshold != null && effectiveThreshold > 0.0)
+          'auto-decline < ${(effectiveThreshold * 100).round()}%',
+      ];
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            'Scan triggered for "${area.name}" ($selectedLookback days) — '
+            'Scan triggered for "${area.name}" (${details.join(', ')}) — '
             'results will appear in ~1–2 minutes.',
           ),
         ),
@@ -458,6 +481,7 @@ class _AreaCard extends StatelessWidget {
         ? DateFormat.yMMMd().add_Hm().format(area.lastScannedAt!.toLocal())
         : 'Never scanned';
     final queryCount = area.searchQueries.length;
+    final autoDeclineThreshold = area.autoDeclineThreshold;
     final shortId =
         area.id.length > 8 ? area.id.substring(0, 8) : area.id;
 
@@ -656,6 +680,15 @@ class _AreaCard extends StatelessWidget {
                           icon: Icons.auto_awesome_outlined,
                           compact: true,
                         ),
+                      if (autoDeclineThreshold != null)
+                        StatusPill(
+                          label:
+                              'Auto-decline < ${(autoDeclineThreshold * 100).round()}%',
+                          color: skimColors.defer,
+                          icon: Icons.filter_alt_outlined,
+                          compact: true,
+                          tabularFigures: true,
+                        ),
                       for (final kw in area.keywords)
                         Chip(
                           label: Text(kw),
@@ -809,29 +842,143 @@ class _AreaCard extends StatelessWidget {
   }
 }
 
+class _ScanOptionsResult {
+  const _ScanOptionsResult({
+    required this.mode,
+    required this.lookbackDays,
+    required this.maxCandidates,
+    this.autoDeclineThreshold,
+  });
+
+  final String mode;
+  final int lookbackDays;
+  final int maxCandidates;
+  final double? autoDeclineThreshold;
+}
+
 class _ScanOptionsDialog extends StatefulWidget {
   const _ScanOptionsDialog({
     required this.areaName,
     required this.initialLookbackDays,
+    this.initialAutoDeclineThreshold,
   });
 
   final String areaName;
   final int initialLookbackDays;
+  final double? initialAutoDeclineThreshold;
 
   @override
   State<_ScanOptionsDialog> createState() => _ScanOptionsDialogState();
 }
 
 class _ScanOptionsDialogState extends State<_ScanOptionsDialog> {
-  static const List<int> _lookbackOptions = <int>[7, 14, 30];
+  static const List<(String, int)> _lookbackPresets = <(String, int)>[
+    ('7d', 7),
+    ('14d', 14),
+    ('30d', 30),
+    ('1 yr', 365),
+    ('3 yrs', 1095),
+    ('5 yrs', 1825),
+    ('10 yrs', 3650),
+  ];
+  static const List<int> _maxCandidateOptions = <int>[25, 50, 100];
 
   late int _lookbackDays;
+  late bool _useCustomYears;
+  late final TextEditingController _customYearsController;
+  int _maxCandidates = 25;
   String _mode = 'run-daily';
+  late bool _autoDeclineEnabled;
+  late double _autoDeclineThreshold;
 
   @override
   void initState() {
     super.initState();
     _lookbackDays = widget.initialLookbackDays;
+    final matchesPreset = _lookbackPresets.any(
+      ((String, int) preset) => preset.$2 == widget.initialLookbackDays,
+    );
+    _useCustomYears = !matchesPreset &&
+        widget.initialLookbackDays >= 365 &&
+        widget.initialLookbackDays % 365 == 0;
+    _customYearsController = TextEditingController(
+      text: _useCustomYears ? '${widget.initialLookbackDays ~/ 365}' : '',
+    );
+    _maxCandidates = _lookbackDays >= 365 ? 100 : 25;
+    final savedThreshold = widget.initialAutoDeclineThreshold;
+    _autoDeclineEnabled = savedThreshold != null;
+    _autoDeclineThreshold = (savedThreshold ?? 0.55).clamp(0.20, 0.90);
+  }
+
+  @override
+  void dispose() {
+    _customYearsController.dispose();
+    super.dispose();
+  }
+
+  int? get _parsedCustomYears {
+    final raw = _customYearsController.text.trim();
+    if (raw.isEmpty) return null;
+    final years = int.tryParse(raw);
+    if (years == null || years < 1 || years > 100) return null;
+    return years;
+  }
+
+  int? get _effectiveLookbackDays {
+    if (_useCustomYears) {
+      final years = _parsedCustomYears;
+      return years != null ? years * 365 : null;
+    }
+    return _lookbackDays;
+  }
+
+  void _selectPresetLookback(int days) {
+    final previousDays = _effectiveLookbackDays ?? _lookbackDays;
+    setState(() {
+      _useCustomYears = false;
+      _lookbackDays = days;
+      if (previousDays < 365 && days >= 365) {
+        _maxCandidates = 100;
+      } else if (previousDays > 30 && days <= 30) {
+        _maxCandidates = 25;
+      }
+    });
+  }
+
+  void _selectCustomYears() {
+    final previousDays = _effectiveLookbackDays ?? _lookbackDays;
+    setState(() {
+      _useCustomYears = true;
+      final years = _parsedCustomYears;
+      if (years != null) {
+        final nextDays = years * 365;
+        if (previousDays < 365 && nextDays >= 365) {
+          _maxCandidates = 100;
+        }
+        _lookbackDays = nextDays;
+      }
+    });
+  }
+
+  void _submit() {
+    final effectiveDays = _effectiveLookbackDays;
+    if (effectiveDays == null) return;
+    final double? thresholdParam;
+    if (_autoDeclineEnabled) {
+      thresholdParam = double.parse(_autoDeclineThreshold.toStringAsFixed(2));
+    } else if (widget.initialAutoDeclineThreshold != null) {
+      thresholdParam = 0.0;
+    } else {
+      thresholdParam = null;
+    }
+    Navigator.of(context).pop(
+      _ScanOptionsResult(
+        mode: _mode,
+        lookbackDays: effectiveDays,
+        maxCandidates: _maxCandidates,
+        autoDeclineThreshold: thresholdParam,
+      ),
+    );
   }
 
   @override
@@ -839,6 +986,11 @@ class _ScanOptionsDialogState extends State<_ScanOptionsDialog> {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final skimColors = SkimColors.of(context);
+    final customYears = _parsedCustomYears;
+    final effectiveLookbackDays = _effectiveLookbackDays;
+    final hasCustomError = _useCustomYears &&
+        _customYearsController.text.trim().isNotEmpty &&
+        customYears == null;
 
     return AlertDialog(
       title: Row(
@@ -854,72 +1006,200 @@ class _ScanOptionsDialogState extends State<_ScanOptionsDialog> {
         ],
       ),
       content: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 440),
+        constraints: const BoxConstraints(maxWidth: 460),
         child: SizedBox(
-          width: 420,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Text('Lookback window', style: theme.textTheme.labelLarge),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: <Widget>[
-                  for (final days in _lookbackOptions)
-                    ChoiceChip(
-                      label: Text(
-                        '$days days',
-                        style: const TextStyle(
-                          fontFeatures: <FontFeature>[
-                            FontFeature.tabularFigures(),
-                          ],
+          width: 440,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text('Lookback window', style: theme.textTheme.labelLarge),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: <Widget>[
+                    for (final preset in _lookbackPresets)
+                      ChoiceChip(
+                        label: Text(
+                          preset.$1,
+                          style: const TextStyle(
+                            fontFeatures: <FontFeature>[
+                              FontFeature.tabularFigures(),
+                            ],
+                          ),
                         ),
+                        selected:
+                            !_useCustomYears && _lookbackDays == preset.$2,
+                        onSelected: (bool _) =>
+                            _selectPresetLookback(preset.$2),
                       ),
-                      selected: _lookbackDays == days,
-                      onSelected: (bool _) =>
-                          setState(() => _lookbackDays = days),
+                    ChoiceChip(
+                      label: const Text('Custom yrs'),
+                      selected: _useCustomYears,
+                      onSelected: (bool _) => _selectCustomYears(),
                     ),
-                ],
-              ),
-              const SizedBox(height: 16),
-              Text('Pipeline mode', style: theme.textTheme.labelLarge),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: <Widget>[
-                  ChoiceChip(
-                    label: const Text('Scan & analyze'),
-                    selected: _mode == 'run-daily',
-                    onSelected: (bool _) =>
-                        setState(() => _mode = 'run-daily'),
-                  ),
-                  ChoiceChip(
-                    label: const Text('Scan only'),
-                    selected: _mode == 'scan',
-                    onSelected: (bool _) => setState(() => _mode = 'scan'),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 14),
-              Container(
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: skimColors.elevatedBg.withValues(alpha: 0.65),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: skimColors.border),
+                  ],
                 ),
-                child: Text(
-                  'Dispatches daily-scan.yml via GitHub Actions. '
-                  'New candidates typically appear in 1–2 minutes.',
+                if (_useCustomYears) ...<Widget>[
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _customYearsController,
+                    keyboardType: TextInputType.number,
+                    inputFormatters: <TextInputFormatter>[
+                      FilteringTextInputFormatter.digitsOnly,
+                    ],
+                    decoration: InputDecoration(
+                      labelText: 'Years (1–100)',
+                      hintText: 'e.g. 2',
+                      isDense: true,
+                      helperText: customYears != null
+                          ? '${customYears * 365} days'
+                          : 'Enter a whole number of years (1–100).',
+                      errorText: hasCustomError
+                          ? 'Enter a whole number between 1 and 100.'
+                          : null,
+                    ),
+                    onChanged: (String _) {
+                      final previousDays = _lookbackDays;
+                      final years = _parsedCustomYears;
+                      setState(() {
+                        if (years != null) {
+                          final nextDays = years * 365;
+                          if (previousDays < 365 && nextDays >= 365) {
+                            _maxCandidates = 100;
+                          }
+                          _lookbackDays = nextDays;
+                        }
+                      });
+                    },
+                  ),
+                ],
+                const SizedBox(height: 16),
+                Text('Max new papers', style: theme.textTheme.labelLarge),
+                const SizedBox(height: 2),
+                Text(
+                  'New unseen papers evaluated per scan (after dedup)',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: skimColors.subtleText,
                   ),
                 ),
-              ),
-            ],
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: <Widget>[
+                    for (final count in _maxCandidateOptions)
+                      ChoiceChip(
+                        label: Text(
+                          '$count',
+                          style: const TextStyle(
+                            fontFeatures: <FontFeature>[
+                              FontFeature.tabularFigures(),
+                            ],
+                          ),
+                        ),
+                        selected: _maxCandidates == count,
+                        onSelected: (bool _) =>
+                            setState(() => _maxCandidates = count),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            'Auto-decline low-match papers',
+                            style: theme.textTheme.labelLarge,
+                          ),
+                          if (!_autoDeclineEnabled &&
+                              widget.initialAutoDeclineThreshold != null)
+                            Text(
+                              'Area default disabled for this run.',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: skimColors.subtleText,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    Switch(
+                      value: _autoDeclineEnabled,
+                      onChanged: (bool value) =>
+                          setState(() => _autoDeclineEnabled = value),
+                    ),
+                  ],
+                ),
+                if (_autoDeclineEnabled)
+                  Row(
+                    children: <Widget>[
+                      Text(
+                        'Below ${(_autoDeclineThreshold * 100).round()}%',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          fontWeight: FontWeight.w600,
+                          fontFeatures: const <FontFeature>[
+                            FontFeature.tabularFigures(),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Slider(
+                          value: _autoDeclineThreshold,
+                          min: 0.20,
+                          max: 0.90,
+                          divisions: 14,
+                          label: '${(_autoDeclineThreshold * 100).round()}%',
+                          onChanged: (double value) =>
+                              setState(() => _autoDeclineThreshold = value),
+                        ),
+                      ),
+                    ],
+                  ),
+                const SizedBox(height: 16),
+                Text('Pipeline mode', style: theme.textTheme.labelLarge),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: <Widget>[
+                    ChoiceChip(
+                      label: const Text('Scan & analyze'),
+                      selected: _mode == 'run-daily',
+                      onSelected: (bool _) =>
+                          setState(() => _mode = 'run-daily'),
+                    ),
+                    ChoiceChip(
+                      label: const Text('Scan only'),
+                      selected: _mode == 'scan',
+                      onSelected: (bool _) => setState(() => _mode = 'scan'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: skimColors.elevatedBg.withValues(alpha: 0.65),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: skimColors.border),
+                  ),
+                  child: Text(
+                    'Dispatches daily-scan.yml via GitHub Actions. '
+                    'Historical scans (30+ days) rank most-relevant papers first '
+                    'and skip papers already seen.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: skimColors.subtleText,
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -929,7 +1209,7 @@ class _ScanOptionsDialogState extends State<_ScanOptionsDialog> {
           child: const Text('Cancel'),
         ),
         FilledButton.icon(
-          onPressed: () => Navigator.of(context).pop((_mode, _lookbackDays)),
+          onPressed: effectiveLookbackDays == null ? null : _submit,
           icon: const Icon(Icons.radar_outlined, size: 18),
           label: const Text('Run scan'),
         ),
@@ -1328,6 +1608,16 @@ class _ScanRunTile extends StatelessWidget {
     final shortRunId =
         run.id.length > 8 ? run.id.substring(0, 8) : run.id;
     final errorMessage = run.errorMessage;
+    final lookbackDays = run.lookbackDays;
+    final lookbackLabel = lookbackDays != null
+        ? (lookbackDays >= 365 && lookbackDays % 365 == 0
+            ? '${lookbackDays ~/ 365}y'
+            : '${lookbackDays}d')
+        : null;
+    final autoDeclined = run.autoDeclinedCount;
+    final countsText =
+        '${run.candidatesFound} new · +${run.candidatesAdded} triage'
+        '${autoDeclined > 0 ? ' · $autoDeclined auto-declined' : ''}';
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
@@ -1352,6 +1642,13 @@ class _ScanRunTile extends StatelessWidget {
                   icon: icon,
                   compact: true,
                 ),
+                if (lookbackLabel != null)
+                  StatusPill(
+                    label: lookbackLabel,
+                    color: skimColors.neutral,
+                    compact: true,
+                    tabularFigures: true,
+                  ),
                 Text(
                   timestamp,
                   style: theme.textTheme.labelSmall?.copyWith(
@@ -1372,7 +1669,7 @@ class _ScanRunTile extends StatelessWidget {
                   ),
                 ),
                 Text(
-                  '${run.candidatesFound} found · +${run.candidatesAdded} added',
+                  countsText,
                   style: theme.textTheme.labelSmall?.copyWith(
                     fontFamily: SkimTheme.monoFontFamily,
                     fontSize: 11,

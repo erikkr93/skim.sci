@@ -1,7 +1,8 @@
 import asyncio
+import concurrent.futures
 import logging
 import math
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from app.config import Settings
@@ -22,6 +23,20 @@ from app.sources.preprints import ArxivClient, BioRxivClient, EuropePMCClient
 from app.sources.semantic_scholar import SemanticScholarClient, to_s2_identifier
 
 logger = logging.getLogger(__name__)
+
+AUTO_DECLINE_EXCLUDE_REASON = "auto_declined_low_match"
+
+
+def _normalize_auto_decline_threshold(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        return None
+    return min(1.0, parsed)
 
 
 def _l2_normalize(vec: list[float]) -> list[float] | None:
@@ -275,6 +290,7 @@ def _score_candidate(
     work_embedding: list[float] | None,
     preference_embedding: list[float] | None,
     today: date,
+    is_historical: bool = False,
 ) -> float:
     sim = (
         max(0.0, _cosine_similarity(work_embedding, preference_embedding))
@@ -287,7 +303,7 @@ def _score_candidate(
         graph_bonus = 0.08
 
     recency_bonus = 0.0
-    if work.published_at:
+    if not is_historical and work.published_at:
         age_days = max(0, (today - work.published_at).days)
         recency_bonus = max(0.0, 0.1 * (1.0 - min(age_days, 30) / 30.0))
 
@@ -320,6 +336,11 @@ async def _collect_candidates(
     from_date: date,
     today: date,
     settings: Settings,
+    existing_index: dict[str, set[str]] | None = None,
+    is_historical: bool = False,
+    lookback_days: int = 7,
+    target_new: int = 25,
+    stats: dict[str, Any] | None = None,
     openalex_client: OpenAlexClient | None = None,
     arxiv_client: ArxivClient | None = None,
     biorxiv_client: BioRxivClient | None = None,
@@ -338,15 +359,45 @@ async def _collect_candidates(
     arxiv_cats = [str(c) for c in (query_plan.get("arxiv_categories") or []) if str(c).strip()]
     biorxiv_cats = [str(c) for c in (query_plan.get("biorxiv_categories") or []) if str(c).strip()]
 
+    is_seen = (
+        (lambda w: _is_already_seen(w, existing_index)) if existing_index is not None else None
+    )
+    daily_max_pages = 2 if target_new > 25 else 1
+    hist_target_new = max(40, target_new)
+
     raw_works: list[NormalizedWork] = []
     channel_counts: dict[str, int] = {}
     channel_errors: dict[str, str] = {}
 
     # Channel A: OpenAlex search
     oa_found: list[NormalizedWork] = []
-    for query in queries[:3]:
+    oa_queries = queries[:4] if is_historical else queries[:3]
+    for query in oa_queries:
         try:
-            oa_found.extend(await oa.search_works(query, from_date=from_date, per_page=20))
+            if is_historical:
+                oa_found.extend(
+                    await oa.search_works(
+                        query,
+                        from_date=from_date,
+                        per_page=100,
+                        sort="relevance_score:desc",
+                        max_pages=8,
+                        is_seen=is_seen,
+                        target_new=hist_target_new,
+                    )
+                )
+            else:
+                oa_found.extend(
+                    await oa.search_works(
+                        query,
+                        from_date=from_date,
+                        per_page=20,
+                        sort="publication_date:desc",
+                        max_pages=daily_max_pages,
+                        is_seen=is_seen,
+                        target_new=target_new,
+                    )
+                )
         except Exception as exc:
             logger.warning("OpenAlex search failed for %r: %s", query, exc)
             channel_errors["openalex_search"] = str(exc)
@@ -356,12 +407,28 @@ async def _collect_candidates(
     # Channel A: arXiv
     if queries or arxiv_cats:
         try:
-            found = await arxiv.search(
-                queries=queries[:3],
-                categories=arxiv_cats,
-                from_date=from_date,
-                max_results=25,
-            )
+            if is_historical:
+                found = await arxiv.search(
+                    queries=queries[:3],
+                    categories=arxiv_cats,
+                    from_date=from_date,
+                    max_results=50,
+                    sort_by="relevance",
+                    max_pages=4,
+                    is_seen=is_seen,
+                    target_new=hist_target_new,
+                )
+            else:
+                found = await arxiv.search(
+                    queries=queries[:3],
+                    categories=arxiv_cats,
+                    from_date=from_date,
+                    max_results=25,
+                    sort_by="submittedDate",
+                    max_pages=daily_max_pages,
+                    is_seen=is_seen,
+                    target_new=target_new,
+                )
             channel_counts["arxiv_search"] = len(found)
             raw_works.extend(found)
         except Exception as exc:
@@ -370,26 +437,55 @@ async def _collect_candidates(
 
     # Channel A: bioRxiv (when bioRxiv categories are configured)
     if biorxiv_cats:
-        try:
-            found = await biorxiv.search(
-                server="biorxiv",
-                from_date=from_date,
-                to_date=today,
-                categories=biorxiv_cats,
-                keywords=keywords[:8],
-                max_pages=2,
-            )
-            channel_counts["biorxiv_search"] = len(found)
-            raw_works.extend(found)
-        except Exception as exc:
-            logger.warning("bioRxiv search failed: %s", exc)
-            channel_errors["biorxiv_search"] = str(exc)
+        if is_historical and lookback_days > 90:
+            channel_counts["biorxiv_search"] = 0
+            if stats is not None:
+                stats["biorxiv_skipped_historical"] = True
+        else:
+            try:
+                found = await biorxiv.search(
+                    server="biorxiv",
+                    from_date=from_date,
+                    to_date=today,
+                    categories=biorxiv_cats,
+                    keywords=keywords[:8],
+                    max_pages=3 if is_historical else 2,
+                )
+                channel_counts["biorxiv_search"] = len(found)
+                raw_works.extend(found)
+            except Exception as exc:
+                logger.warning("bioRxiv search failed: %s", exc)
+                channel_errors["biorxiv_search"] = str(exc)
 
     # Channel A: Europe PMC
     epmc_found: list[NormalizedWork] = []
-    for query in queries[:2]:
+    epmc_queries = queries[:3] if is_historical else queries[:2]
+    for query in epmc_queries:
         try:
-            epmc_found.extend(await epmc.search(query, from_date=from_date, page_size=20))
+            if is_historical:
+                epmc_found.extend(
+                    await epmc.search(
+                        query,
+                        from_date=from_date,
+                        page_size=100,
+                        sort_by="relevance",
+                        max_pages=5,
+                        is_seen=is_seen,
+                        target_new=hist_target_new,
+                    )
+                )
+            else:
+                epmc_found.extend(
+                    await epmc.search(
+                        query,
+                        from_date=from_date,
+                        page_size=20,
+                        sort_by="date",
+                        max_pages=daily_max_pages,
+                        is_seen=is_seen,
+                        target_new=target_new,
+                    )
+                )
         except Exception as exc:
             logger.warning("Europe PMC search failed for %r: %s", query, exc)
             channel_errors["europe_pmc_search"] = str(exc)
@@ -404,7 +500,26 @@ async def _collect_candidates(
     ]
     if inc_oa_ids:
         try:
-            found = await oa.get_citing_works(inc_oa_ids, from_date=from_date, per_page=25)
+            if is_historical:
+                found = await oa.get_citing_works(
+                    inc_oa_ids,
+                    from_date=from_date,
+                    per_page=100,
+                    sort="cited_by_count:desc",
+                    max_pages=5,
+                    is_seen=is_seen,
+                    target_new=hist_target_new,
+                )
+            else:
+                found = await oa.get_citing_works(
+                    inc_oa_ids,
+                    from_date=from_date,
+                    per_page=25,
+                    sort="publication_date:desc",
+                    max_pages=daily_max_pages,
+                    is_seen=is_seen,
+                    target_new=target_new,
+                )
             channel_counts["openalex_citations"] = len(found)
             raw_works.extend(found)
         except Exception as exc:
@@ -416,10 +531,11 @@ async def _collect_candidates(
     exc_s2_ids = [sid for w in excluded_works if (sid := to_s2_identifier(w))]
 
     s2_cite_found: list[NormalizedWork] = []
+    s2_cite_limit = 50 if is_historical else 15
     for sid in inc_s2_ids[:5]:
         try:
             s2_cite_found.extend(
-                await s2.get_citations(sid, limit=15, from_date=from_date)
+                await s2.get_citations(sid, limit=s2_cite_limit, from_date=from_date)
             )
         except Exception as exc:
             logger.warning("Semantic Scholar citations failed for %r: %s", sid, exc)
@@ -434,7 +550,7 @@ async def _collect_candidates(
             found = await s2.get_recommendations(
                 positive_paper_ids=inc_s2_ids[:20],
                 negative_paper_ids=exc_s2_ids[:20] or None,
-                limit=25,
+                limit=100 if is_historical else 25,
             )
             channel_counts["s2_recommendations"] = len(found)
             raw_works.extend(found)
@@ -451,8 +567,6 @@ def _run_coro(coro: Any) -> Any:
     except RuntimeError:
         return asyncio.run(coro)
     # Fallback when called inside an already-running event loop (rare sync caller)
-    import concurrent.futures
-
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         return pool.submit(asyncio.run, coro).result()
 
@@ -463,6 +577,8 @@ def run_area_discovery(
     gemini: GeminiClient,
     settings: Settings,
     lookback_days: int | None = None,
+    max_candidates: int | None = None,
+    auto_decline_threshold: float | None = None,
     *,
     openalex_client: OpenAlexClient | None = None,
     arxiv_client: ArxivClient | None = None,
@@ -482,10 +598,30 @@ def run_area_discovery(
 
     try:
         today = date.today()
-        effective_lookback = (
-            lookback_days if lookback_days is not None else settings.lookback_days_default
+        effective_lookback = max(
+            1,
+            lookback_days if lookback_days is not None else settings.lookback_days_default,
         )
-        from_date = today - timedelta(days=max(1, effective_lookback))
+        is_historical = effective_lookback > 30
+        if max_candidates is not None:
+            effective_max_candidates = max(1, min(100, int(max_candidates)))
+        elif effective_lookback >= 365:
+            effective_max_candidates = max(
+                1, min(100, int(settings.historical_triage_limit_per_area))
+            )
+        else:
+            effective_max_candidates = max(0, int(settings.daily_triage_limit_per_area))
+        effective_threshold = (
+            _normalize_auto_decline_threshold(auto_decline_threshold)
+            if auto_decline_threshold is not None
+            else _normalize_auto_decline_threshold(existing_config.get("auto_decline_threshold"))
+        )
+        from_date = today - timedelta(days=effective_lookback)
+
+        stats["lookback_days"] = effective_lookback
+        stats["historical_mode"] = is_historical
+        stats["max_candidates"] = effective_max_candidates
+        stats["auto_decline_threshold"] = effective_threshold
 
         # 1. Load existing candidates strictly for this area
         existing_candidates = repo.list_area_candidates(area_id)
@@ -530,7 +666,12 @@ def run_area_discovery(
                     included_embeddings.append(vec)
                 if work_row.get("title"):
                     included_titles_with_vecs.append((str(work_row["title"]), vec))
-            elif decision == "excluded":
+            elif (
+                decision == "excluded"
+                and cand.get("exclude_reason") != AUTO_DECLINE_EXCLUDE_REASON
+            ):
+                # Keep auto-declined papers out of negative preference vectors & S2 feedback;
+                # they remain in existing_index so they are never re-discovered.
                 excluded_works.append(work_row)
                 if vec is not None:
                     excluded_embeddings.append(vec)
@@ -570,6 +711,11 @@ def run_area_discovery(
                 from_date=from_date,
                 today=today,
                 settings=settings,
+                existing_index=existing_index,
+                is_historical=is_historical,
+                lookback_days=effective_lookback,
+                target_new=effective_max_candidates,
+                stats=stats,
                 openalex_client=openalex_client,
                 arxiv_client=arxiv_client,
                 biorxiv_client=biorxiv_client,
@@ -617,15 +763,24 @@ def run_area_discovery(
         ranked: list[tuple[float, NormalizedWork, list[str], list[float] | None]] = []
         for idx, (work, channels) in enumerate(fresh_candidates):
             vec = embeddings[idx]
-            rank_score = _score_candidate(work, channels, vec, preference_embedding, today)
+            rank_score = _score_candidate(
+                work,
+                channels,
+                vec,
+                preference_embedding,
+                today,
+                is_historical=is_historical,
+            )
             ranked.append((rank_score, work, channels, vec))
         ranked.sort(key=lambda item: item[0], reverse=True)
 
-        selected = ranked[: max(0, settings.daily_triage_limit_per_area)]
+        selected = ranked[: max(0, effective_max_candidates)]
 
-        # 7. Generate TL;DR cards and persist works + area_candidates
-        candidates_added = 0
-        for rank_score, work, channels, vec in selected:
+        # 7. Generate TL;DR cards (bounded parallelism) and persist works + area_candidates
+        def _score_one(
+            item: tuple[float, NormalizedWork, list[str], list[float] | None],
+        ) -> tuple[float, NormalizedWork, list[str], list[float] | None, float, str, str]:
+            rank_score, work, channels, vec = item
             similar_titles = _top_similar_included_titles(vec, included_titles_with_vecs, k=3)
             try:
                 card = gemini.generate_triage_card(
@@ -643,27 +798,58 @@ def run_area_discovery(
                 relevance_score = max(0.0, min(1.0, rank_score))
                 tldr = (work.abstract[:240].strip() + "...") if work.abstract else work.title
                 match_rationale = f"Matched via {', '.join(channels) or 'discovery pipeline'}."
+            return rank_score, work, channels, vec, relevance_score, tldr, match_rationale
 
+        if len(selected) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                scored_cards = list(pool.map(_score_one, selected))
+        else:
+            scored_cards = [_score_one(item) for item in selected]
+
+        candidates_added = 0
+        auto_declined_count = 0
+        for _rank_score, work, channels, vec, relevance_score, tldr, match_rationale in scored_cards:
             work_row, _created = repo.find_or_upsert_work(work, embedding=vec)
             work_id = str(work_row["id"])
             if work_id in existing_index["work_id"]:
                 continue
 
-            repo.upsert_area_candidate(
-                area_id=area_id,
-                work_id=work_id,
-                scan_run_id=run_id or None,
-                channels=channels,
-                relevance_score=relevance_score,
-                match_rationale=match_rationale,
-                tldr=tldr,
-                is_seed=False,
-                decision="pending",
+            is_auto_declined = (
+                effective_threshold is not None and relevance_score < effective_threshold
             )
+            if is_auto_declined:
+                repo.upsert_area_candidate(
+                    area_id=area_id,
+                    work_id=work_id,
+                    scan_run_id=run_id or None,
+                    channels=channels,
+                    relevance_score=relevance_score,
+                    match_rationale=match_rationale,
+                    tldr=tldr,
+                    is_seed=False,
+                    decision="excluded",
+                    exclude_reason=AUTO_DECLINE_EXCLUDE_REASON,
+                    decided_at=datetime.now(UTC).isoformat(),
+                )
+                auto_declined_count += 1
+            else:
+                repo.upsert_area_candidate(
+                    area_id=area_id,
+                    work_id=work_id,
+                    scan_run_id=run_id or None,
+                    channels=channels,
+                    relevance_score=relevance_score,
+                    match_rationale=match_rationale,
+                    tldr=tldr,
+                    is_seed=False,
+                    decision="pending",
+                )
+                candidates_added += 1
             existing_index["work_id"].add(work_id)
-            candidates_added += 1
 
         stats["selected_for_triage"] = len(selected)
+        stats["evaluated_count"] = candidates_added + auto_declined_count
+        stats["auto_declined"] = auto_declined_count
         repo.finish_scan_run(
             run_id=run_id,
             status="completed",
@@ -678,6 +864,7 @@ def run_area_discovery(
             "status": "completed",
             "candidates_found": candidates_found,
             "candidates_added": candidates_added,
+            "auto_declined": auto_declined_count,
             "stats": stats,
         }
     except Exception as exc:
@@ -699,6 +886,8 @@ def run_all_areas_discovery(
     settings: Settings,
     area_id: str | None = None,
     lookback_days: int | None = None,
+    max_candidates: int | None = None,
+    auto_decline_threshold: float | None = None,
 ) -> list[dict[str, Any]]:
     """Run independent discovery for each active scientific area."""
     areas = repo.list_active_areas(area_id=area_id)
@@ -711,6 +900,8 @@ def run_all_areas_discovery(
                 gemini=gemini,
                 settings=settings,
                 lookback_days=lookback_days,
+                max_candidates=max_candidates,
+                auto_decline_threshold=auto_decline_threshold,
             )
             results.append(result)
         except Exception as exc:

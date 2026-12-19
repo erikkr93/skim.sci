@@ -38,6 +38,18 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override default lookback window in days.",
     )
+    scan_parser.add_argument(
+        "--max-candidates",
+        type=int,
+        default=None,
+        help="Override max unseen candidates evaluated per area (clamped 1-100).",
+    )
+    scan_parser.add_argument(
+        "--auto-decline-threshold",
+        type=float,
+        default=None,
+        help="Auto-decline candidates below this relevance score (0.0-1.0; 0 disables).",
+    )
 
     analyze_parser = subparsers.add_parser(
         "analyze",
@@ -80,6 +92,18 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Override default lookback window in days.",
+    )
+    daily_parser.add_argument(
+        "--max-candidates",
+        type=int,
+        default=None,
+        help="Override max unseen candidates evaluated per area (clamped 1-100).",
+    )
+    daily_parser.add_argument(
+        "--auto-decline-threshold",
+        type=float,
+        default=None,
+        help="Auto-decline candidates below this relevance score (0.0-1.0; 0 disables).",
     )
     daily_parser.add_argument(
         "--limit",
@@ -137,6 +161,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 settings=settings,
                 area_id=args.area_id,
                 lookback_days=args.lookback_days,
+                max_candidates=args.max_candidates,
+                auto_decline_threshold=args.auto_decline_threshold,
             )
             output = {
                 "command": "scan",
@@ -216,6 +242,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 settings=settings,
                 area_id=args.area_id,
                 lookback_days=args.lookback_days,
+                max_candidates=args.max_candidates,
+                auto_decline_threshold=args.auto_decline_threshold,
             )
             results = run_pending_analyses(
                 repo=repo,

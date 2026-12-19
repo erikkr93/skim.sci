@@ -139,7 +139,59 @@ Deno.serve(async (req: Request): Promise<Response> => {
         400,
       );
     }
-    lookbackDays = Math.min(90, Math.max(1, parsedDays));
+    lookbackDays = Math.min(36500, Math.max(1, parsedDays));
+  }
+
+  let maxCandidates: number | null = null;
+  if (
+    payload.max_candidates !== undefined &&
+    payload.max_candidates !== null &&
+    payload.max_candidates !== ""
+  ) {
+    const raw = payload.max_candidates;
+    if (
+      typeof raw !== "number" &&
+      !(typeof raw === "string" && raw.trim().length > 0)
+    ) {
+      return jsonResponse(
+        { ok: false, error: "max_candidates must be an integer" },
+        400,
+      );
+    }
+    const parsedMax = Number(raw);
+    if (!Number.isFinite(parsedMax) || !Number.isInteger(parsedMax)) {
+      return jsonResponse(
+        { ok: false, error: "max_candidates must be an integer" },
+        400,
+      );
+    }
+    maxCandidates = Math.min(100, Math.max(1, parsedMax));
+  }
+
+  let autoDeclineThreshold: number | null = null;
+  if (
+    payload.auto_decline_threshold !== undefined &&
+    payload.auto_decline_threshold !== null &&
+    payload.auto_decline_threshold !== ""
+  ) {
+    const raw = payload.auto_decline_threshold;
+    if (
+      typeof raw !== "number" &&
+      !(typeof raw === "string" && raw.trim().length > 0)
+    ) {
+      return jsonResponse(
+        { ok: false, error: "auto_decline_threshold must be a finite number" },
+        400,
+      );
+    }
+    const parsedThreshold = Number(raw);
+    if (!Number.isFinite(parsedThreshold)) {
+      return jsonResponse(
+        { ok: false, error: "auto_decline_threshold must be a finite number" },
+        400,
+      );
+    }
+    autoDeclineThreshold = Math.min(1.0, Math.max(0.0, parsedThreshold));
   }
 
   const githubToken = Deno.env.get("GITHUB_ACTIONS_TOKEN")?.trim() ?? "";
@@ -168,6 +220,14 @@ Deno.serve(async (req: Request): Promise<Response> => {
     lookback_days:
       supportsLookback && lookbackDays !== null
         ? String(lookbackDays)
+        : "",
+    max_candidates:
+      supportsLookback && maxCandidates !== null
+        ? String(maxCandidates)
+        : "",
+    auto_decline_threshold:
+      supportsLookback && autoDeclineThreshold !== null
+        ? String(autoDeclineThreshold)
         : "",
   };
 
@@ -208,6 +268,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
     mode: modeRaw,
     area_id: areaId,
     lookback_days: supportsLookback ? lookbackDays : null,
+    max_candidates: supportsLookback ? maxCandidates : null,
+    auto_decline_threshold: supportsLookback ? autoDeclineThreshold : null,
     workflow_url: `https://github.com/${repo}/actions/workflows/${workflowFile}`,
   });
 });

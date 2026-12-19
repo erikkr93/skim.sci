@@ -1,15 +1,18 @@
 import math
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
 
+from app.cli import _build_parser
 from app.config import Settings
 from app.db import SkimRepository, parse_vector
 from app.models import AreaQueryPlan, Author, NormalizedWork, TriageCardOutput
 from app.pipelines.discovery import (
+    AUTO_DECLINE_EXCLUDE_REASON,
+    _score_candidate,
     compute_preference_embedding,
     run_all_areas_discovery,
     run_area_discovery,
@@ -25,6 +28,7 @@ from app.sources.dedup import (
 from app.sources.openalex import OpenAlexClient, normalize_openalex_work, reconstruct_abstract
 from app.sources.preprints import (
     ArxivClient,
+    EuropePMCClient,
     normalize_biorxiv_item,
     normalize_epmc_item,
     parse_arxiv_feed,
@@ -398,6 +402,8 @@ class _FakeRepo:
         tldr: str,
         is_seed: bool = False,
         decision: str = "pending",
+        exclude_reason: str | None = None,
+        decided_at: str | None = None,
     ) -> dict[str, Any]:
         row = {
             "area_id": area_id,
@@ -409,6 +415,8 @@ class _FakeRepo:
             "tldr": tldr,
             "is_seed": is_seed,
             "decision": decision,
+            "exclude_reason": exclude_reason,
+            "decided_at": decided_at,
         }
         self.upserted_candidates.append(row)
         return row
@@ -1064,4 +1072,600 @@ def test_run_area_discovery_orders_p1_seeds_first_and_weights_2x() -> None:
     pref = repo.updated_states["area-p1"]["preference_embedding"]
     assert pref is not None
     assert math.isclose(pref[0], 2.0 * pref[1], rel_tol=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_openalex_historical_pagination_sort_and_seen_skip() -> None:
+    settings = _make_settings(openalex_email="test@example.org")
+    search_calls: list[dict[str, Any]] = []
+
+    def _oa_item(idx: int) -> dict[str, Any]:
+        return {
+            "id": f"https://openalex.org/W{idx}",
+            "display_name": f"Paper {idx}",
+            "doi": f"https://doi.org/10.1000/oa-{idx}",
+            "publication_date": "2023-05-01",
+        }
+
+    async def fake_search_get(url: str, params: dict[str, Any], timeout: float) -> httpx.Response:
+        search_calls.append(dict(params))
+        page = params.get("page", 1)
+        if page == 1:
+            results = [_oa_item(1), _oa_item(2)]
+        elif page == 2:
+            results = [_oa_item(3), _oa_item(4)]
+        else:
+            results = [_oa_item(5)]
+        return httpx.Response(200, json={"results": results}, request=httpx.Request("GET", url))
+
+    mock_http = MagicMock()
+    mock_http.get = AsyncMock(side_effect=fake_search_get)
+    client = OpenAlexClient(settings, client=mock_http)
+
+    # Mark W1 and W2 as already seen -> page 1 yields 0 new, so page 2 is fetched.
+    # Page 2 yields 2 new (W3, W4) -> hits target_new=2 and stops before page 3!
+    found = await client.search_works(
+        "protein diffusion",
+        from_date=date(2020, 1, 1),
+        per_page=2,
+        sort="relevance_score:desc",
+        max_pages=4,
+        is_seen=lambda w: w.openalex_id in {"W1", "W2"},
+        target_new=2,
+    )
+    assert [w.openalex_id for w in found] == ["W1", "W2", "W3", "W4"]
+    assert len(search_calls) == 2
+    assert search_calls[0]["sort"] == "relevance_score:desc"
+    assert "page" not in search_calls[0]
+    assert search_calls[1]["page"] == 2
+
+    cite_calls: list[dict[str, Any]] = []
+
+    async def fake_cite_get(url: str, params: dict[str, Any], timeout: float) -> httpx.Response:
+        cite_calls.append(dict(params))
+        page = params.get("page", 1)
+        results = [_oa_item(10), _oa_item(11)] if page == 1 else [_oa_item(12)]
+        return httpx.Response(200, json={"results": results}, request=httpx.Request("GET", url))
+
+    mock_http.get = AsyncMock(side_effect=fake_cite_get)
+    citing = await client.get_citing_works(
+        ["W100"],
+        from_date=date(2020, 1, 1),
+        per_page=2,
+        sort="cited_by_count:desc",
+        max_pages=3,
+        is_seen=lambda w: w.openalex_id == "W10",
+        target_new=2,
+    )
+    assert [w.openalex_id for w in citing] == ["W10", "W11", "W12"]
+    assert len(cite_calls) == 2
+    assert cite_calls[0]["sort"] == "cited_by_count:desc"
+    assert cite_calls[1]["page"] == 2
+
+
+@pytest.mark.asyncio
+async def test_europe_pmc_cursor_pagination_and_relevance_sort() -> None:
+    epmc_calls: list[dict[str, Any]] = []
+
+    def _epmc_item(idx: int) -> dict[str, Any]:
+        return {
+            "title": f"EPMC Paper {idx}",
+            "doi": f"10.1000/epmc-{idx}",
+            "pmid": str(1000 + idx),
+            "firstPublicationDate": "2022-03-10",
+        }
+
+    async def fake_get(url: str, params: dict[str, Any], timeout: float) -> httpx.Response:
+        epmc_calls.append(dict(params))
+        cursor = params.get("cursorMark")
+        if cursor == "*":
+            payload = {
+                "nextCursorMark": "cursor-2",
+                "resultList": {"result": [_epmc_item(1), _epmc_item(2)]},
+            }
+        elif cursor == "cursor-2":
+            payload = {
+                "nextCursorMark": "cursor-3",
+                "resultList": {"result": [_epmc_item(3), _epmc_item(4)]},
+            }
+        else:
+            payload = {"nextCursorMark": "cursor-3", "resultList": {"result": []}}
+        return httpx.Response(200, json=payload, request=httpx.Request("GET", url))
+
+    mock_http = MagicMock()
+    mock_http.get = AsyncMock(side_effect=fake_get)
+    client = EuropePMCClient(client=mock_http)
+
+    works = await client.search(
+        "spatial transcriptomics",
+        from_date=date(2020, 1, 1),
+        page_size=2,
+        sort_by="relevance",
+        max_pages=4,
+        is_seen=lambda w: w.pmid == "1001",
+        target_new=3,
+    )
+    assert [w.pmid for w in works] == ["1001", "1002", "1003", "1004"]
+    assert len(epmc_calls) == 2
+    assert "sort" not in epmc_calls[0]
+    assert epmc_calls[0]["cursorMark"] == "*"
+    assert epmc_calls[1]["cursorMark"] == "cursor-2"
+
+
+@pytest.mark.asyncio
+async def test_arxiv_relevance_pagination_vs_submitted_date_early_stop() -> None:
+    def _feed(entries: list[tuple[str, str, str]]) -> str:
+        body = "".join(
+            f"""
+            <entry>
+              <id>http://arxiv.org/abs/{aid}</id>
+              <published>{pub}T00:00:00Z</published>
+              <title>{title}</title>
+              <summary>Summary for {title}.</summary>
+            </entry>"""
+            for aid, pub, title in entries
+        )
+        return f'<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom">{body}</feed>'
+
+    page_1_old = _feed(
+        [
+            ("1901.00001v1", "2019-01-01", "Old One"),
+            ("1901.00002v1", "2019-01-02", "Old Two"),
+        ]
+    )
+    page_2_recent = _feed(
+        [
+            ("2501.00003v1", "2025-01-03", "Recent One"),
+            ("2501.00004v1", "2025-01-04", "Recent Two"),
+        ]
+    )
+
+    rel_calls: list[dict[str, Any]] = []
+
+    async def fake_rel_get(url: str, params: dict[str, Any], timeout: float) -> httpx.Response:
+        rel_calls.append(dict(params))
+        text = page_1_old if params.get("start", 0) == 0 else page_2_recent
+        return httpx.Response(200, text=text, request=httpx.Request("GET", url))
+
+    mock_http = MagicMock()
+    mock_http.get = AsyncMock(side_effect=fake_rel_get)
+    client = ArxivClient(client=mock_http)
+
+    # sortBy=relevance must NOT stop early when page 1 entries are all older than from_date
+    rel_works = await client.search(
+        queries=["diffusion"],
+        from_date=date(2024, 1, 1),
+        max_results=2,
+        sort_by="relevance",
+        max_pages=2,
+    )
+    assert len(rel_calls) == 2
+    assert rel_calls[0]["sortBy"] == "relevance"
+    assert "start" not in rel_calls[0]
+    assert rel_calls[1]["start"] == 2
+    assert [w.arxiv_id for w in rel_works] == ["2501.00003", "2501.00004"]
+
+    # sortBy=submittedDate MUST stop early when page 1 yields zero entries >= from_date
+    date_calls: list[dict[str, Any]] = []
+
+    async def fake_date_get(url: str, params: dict[str, Any], timeout: float) -> httpx.Response:
+        date_calls.append(dict(params))
+        return httpx.Response(200, text=page_1_old, request=httpx.Request("GET", url))
+
+    mock_http.get = AsyncMock(side_effect=fake_date_get)
+    date_works = await client.search(
+        queries=["diffusion"],
+        from_date=date(2024, 1, 1),
+        max_results=2,
+        sort_by="submittedDate",
+        max_pages=3,
+    )
+    assert len(date_calls) == 1
+    assert date_works == []
+
+
+def test_list_area_candidates_paginates_past_1000_rows() -> None:
+    total_rows = 2350
+    all_rows = [{"id": f"c-{i:04d}", "area_id": "area-big", "decision": "pending"} for i in range(total_rows)]
+    ranges_seen: list[tuple[int, int]] = []
+
+    class _PagedQuery:
+        def __init__(self) -> None:
+            self._start: int | None = None
+            self._end: int | None = None
+
+        def select(self, _cols: str) -> "_PagedQuery":
+            return self
+
+        def eq(self, _col: str, _val: str) -> "_PagedQuery":
+            return self
+
+        def order(self, _col: str) -> "_PagedQuery":
+            return self
+
+        def range(self, start: int, end: int) -> "_PagedQuery":
+            self._start = start
+            self._end = end
+            ranges_seen.append((start, end))
+            return self
+
+        def execute(self) -> Any:
+            assert self._start is not None and self._end is not None
+            return MagicMock(data=all_rows[self._start : self._end + 1])
+
+    fake_sb = MagicMock()
+    fake_sb.table.return_value = _PagedQuery()
+    repo = SkimRepository(_make_settings(), client=fake_sb)
+
+    rows = repo.list_area_candidates("area-big")
+    assert len(rows) == total_rows
+    assert ranges_seen == [(0, 999), (1000, 1999), (2000, 2999)]
+
+
+def test_auto_decline_option_a_cap_and_threshold_disable() -> None:
+    settings = _make_settings(daily_triage_limit_per_area=25)
+    area = {
+        "id": "area-auto",
+        "name": "Cell Atlas",
+        "description": "Single-cell foundation models.",
+        "query_config": {
+            "search_queries": ["single-cell foundation model"],
+            "auto_decline_threshold": 0.6,
+        },
+    }
+    repo = _FakeRepo([area], {"area-auto": []})
+
+    gemini = MagicMock()
+    gemini.embed_text.return_value = [1.0, 0.0, 0.0]
+    gemini.embed_texts.side_effect = lambda texts: [[1.0, 0.0, 0.0] for _ in texts]
+
+    scores_by_title = {
+        "High Match": 0.85,
+        "Low Match": 0.35,
+        "Borderline Match": 0.60,
+        "Fourth Paper": 0.99,
+    }
+    gemini.generate_triage_card.side_effect = lambda **kw: TriageCardOutput(
+        relevance_score=scores_by_title[kw["work"].title],
+        tldr=f"TLDR {kw['work'].title}",
+        match_rationale="Scored.",
+    )
+
+    oa_client = MagicMock()
+    oa_client.search_works = AsyncMock(
+        return_value=[
+            NormalizedWork(
+                title="High Match",
+                doi="10.1000/high",
+                published_at=date.today(),
+                discovery_channel="openalex_search",
+            ),
+            NormalizedWork(
+                title="Low Match",
+                doi="10.1000/low",
+                published_at=date.today(),
+                discovery_channel="openalex_search",
+            ),
+            NormalizedWork(
+                title="Borderline Match",
+                doi="10.1000/border",
+                published_at=date.today(),
+                discovery_channel="openalex_search",
+            ),
+            NormalizedWork(
+                title="Fourth Paper",
+                doi="10.1000/fourth",
+                published_at=date.today(),
+                discovery_channel="openalex_search",
+            ),
+        ]
+    )
+    oa_client.get_citing_works = AsyncMock(return_value=[])
+    arxiv_client = MagicMock()
+    arxiv_client.search = AsyncMock(return_value=[])
+    biorxiv_client = MagicMock()
+    biorxiv_client.search = AsyncMock(return_value=[])
+    epmc_client = MagicMock()
+    epmc_client.search = AsyncMock(return_value=[])
+    s2_client = MagicMock()
+    s2_client.get_citations = AsyncMock(return_value=[])
+    s2_client.get_recommendations = AsyncMock(return_value=[])
+
+    # Option A cap = 3 -> evaluates 3 papers total (2 pending + 1 auto-declined).
+    result = run_area_discovery(
+        area=area,
+        repo=repo,  # type: ignore[arg-type]
+        gemini=gemini,
+        settings=settings,
+        lookback_days=7,
+        max_candidates=3,
+        openalex_client=oa_client,
+        arxiv_client=arxiv_client,
+        biorxiv_client=biorxiv_client,
+        epmc_client=epmc_client,
+        s2_client=s2_client,
+    )
+
+    assert result["status"] == "completed"
+    assert result["candidates_found"] == 4
+    assert result["candidates_added"] == 2
+    assert result["auto_declined"] == 1
+    assert result["stats"]["auto_declined"] == 1
+    assert result["stats"]["evaluated_count"] == 3
+    assert result["stats"]["selected_for_triage"] == 3
+    assert result["stats"]["max_candidates"] == 3
+    assert result["stats"]["auto_decline_threshold"] == 0.6
+
+    by_work_id = {c["work_id"]: c for c in repo.upserted_candidates}
+    declined = [c for c in by_work_id.values() if c["decision"] == "excluded"]
+    assert len(declined) == 1
+    assert declined[0]["exclude_reason"] == AUTO_DECLINE_EXCLUDE_REASON
+    assert declined[0]["decided_at"] is not None
+
+    # Explicit 0.0 disables the saved area threshold of 0.6.
+    repo2 = _FakeRepo([area], {"area-auto": []})
+    res_disabled = run_area_discovery(
+        area=area,
+        repo=repo2,  # type: ignore[arg-type]
+        gemini=gemini,
+        settings=settings,
+        lookback_days=7,
+        max_candidates=3,
+        auto_decline_threshold=0.0,
+        openalex_client=oa_client,
+        arxiv_client=arxiv_client,
+        biorxiv_client=biorxiv_client,
+        epmc_client=epmc_client,
+        s2_client=s2_client,
+    )
+    assert res_disabled["stats"]["auto_decline_threshold"] is None
+    assert res_disabled["candidates_added"] == 3
+    assert res_disabled["auto_declined"] == 0
+
+
+def test_auto_declined_skipped_on_rescan_and_isolated_from_negative_feedback() -> None:
+    settings = _make_settings(daily_triage_limit_per_area=10)
+    area = {
+        "id": "area-iso",
+        "name": "Structural Bio",
+        "description": "Cryo-EM and structure prediction.",
+        "query_config": {"search_queries": ["cryo-em"]},
+    }
+    existing_candidates = [
+        {
+            "work_id": "seed-1",
+            "decision": "included",
+            "priority": 1,
+            "is_seed": True,
+            "works": {
+                "id": "seed-1",
+                "title": "Seed Paper",
+                "doi": "10.1000/seed",
+                "embedding": [1.0, 0.0, 0.0],
+            },
+        },
+        {
+            "work_id": "human-exc",
+            "decision": "excluded",
+            "exclude_reason": "off_topic",
+            "is_seed": False,
+            "works": {
+                "id": "human-exc",
+                "title": "Human Excluded",
+                "doi": "10.1000/human-exc",
+                "embedding": [0.0, 1.0, 0.0],
+            },
+        },
+        {
+            "work_id": "auto-exc",
+            "decision": "excluded",
+            "exclude_reason": AUTO_DECLINE_EXCLUDE_REASON,
+            "is_seed": False,
+            "works": {
+                "id": "auto-exc",
+                "title": "Auto Declined Paper",
+                "doi": "10.1000/auto-exc",
+                "embedding": [0.0, 0.0, 1.0],
+            },
+        },
+    ]
+    repo = _FakeRepo([area], {"area-iso": existing_candidates})
+    gemini = MagicMock()
+    gemini.embed_text.return_value = [1.0, 0.0, 0.0]
+    gemini.embed_texts.side_effect = lambda texts: [[0.9, 0.1, 0.0] for _ in texts]
+    gemini.generate_triage_card.return_value = TriageCardOutput(
+        relevance_score=0.9,
+        tldr="Fresh match",
+        match_rationale="Good fit",
+    )
+
+    oa_client = MagicMock()
+    oa_client.search_works = AsyncMock(
+        return_value=[
+            NormalizedWork(
+                title="Auto Declined Paper",
+                doi="10.1000/auto-exc",
+                published_at=date.today(),
+                discovery_channel="openalex_search",
+            ),
+            NormalizedWork(
+                title="Brand New Cryo-EM",
+                doi="10.1000/fresh",
+                published_at=date.today(),
+                discovery_channel="openalex_search",
+            ),
+        ]
+    )
+    oa_client.get_citing_works = AsyncMock(return_value=[])
+    arxiv_client = MagicMock()
+    arxiv_client.search = AsyncMock(return_value=[])
+    biorxiv_client = MagicMock()
+    biorxiv_client.search = AsyncMock(return_value=[])
+    epmc_client = MagicMock()
+    epmc_client.search = AsyncMock(return_value=[])
+    s2_client = MagicMock()
+    s2_client.get_citations = AsyncMock(return_value=[])
+    s2_client.get_recommendations = AsyncMock(return_value=[])
+
+    result = run_area_discovery(
+        area=area,
+        repo=repo,  # type: ignore[arg-type]
+        gemini=gemini,
+        settings=settings,
+        lookback_days=7,
+        openalex_client=oa_client,
+        arxiv_client=arxiv_client,
+        biorxiv_client=biorxiv_client,
+        epmc_client=epmc_client,
+        s2_client=s2_client,
+    )
+
+    # Auto-declined paper is skipped on rescan
+    assert result["candidates_found"] == 1
+    assert result["candidates_added"] == 1
+    assert result["stats"]["skipped_existing"] == 1
+
+    # S2 negative_paper_ids contains ONLY the human-excluded paper
+    neg_ids = s2_client.get_recommendations.await_args.kwargs["negative_paper_ids"]
+    assert neg_ids == ["DOI:10.1000/human-exc"]
+
+    # Preference embedding has zero z-component (auto-declined [0,0,1] was ignored!)
+    pref = repo.updated_states["area-iso"]["preference_embedding"]
+    assert pref is not None
+    assert math.isclose(pref[2], 0.0, abs_tol=1e-6)
+    assert pref[1] < 0.0  # human-excluded [0,1,0] subtracted
+
+
+def test_historical_mode_skips_biorxiv_and_disables_recency_boost() -> None:
+    today = date.today()
+    recent = NormalizedWork(title="Recent", published_at=today)
+    old = NormalizedWork(title="Old", published_at=today - timedelta(days=1200))
+    vec = [1.0, 0.0, 0.0]
+
+    # Daily mode boosts recent papers over old papers
+    assert _score_candidate(recent, ["openalex_search"], vec, vec, today, is_historical=False) > (
+        _score_candidate(old, ["openalex_search"], vec, vec, today, is_historical=False)
+    )
+    # Historical mode disables the 30-day recency boost completely
+    assert math.isclose(
+        _score_candidate(recent, ["openalex_search"], vec, vec, today, is_historical=True),
+        _score_candidate(old, ["openalex_search"], vec, vec, today, is_historical=True),
+        rel_tol=1e-9,
+    )
+
+    settings = _make_settings(daily_triage_limit_per_area=25, historical_triage_limit_per_area=100)
+    area = {
+        "id": "area-hist",
+        "name": "Genomics",
+        "description": "Long-read sequencing.",
+        "query_config": {
+            "search_queries": ["q1", "q2", "q3", "q4", "q5"],
+            "biorxiv_categories": ["genomics"],
+            "arxiv_categories": ["q-bio.GN"],
+        },
+    }
+    repo = _FakeRepo(
+        [area],
+        {
+            "area-hist": [
+                {
+                    "work_id": "seed-1",
+                    "decision": "included",
+                    "is_seed": True,
+                    "works": {"id": "seed-1", "title": "Seed", "openalex_id": "W1", "doi": "10.1/s"},
+                }
+            ]
+        },
+    )
+    gemini = MagicMock()
+    gemini.embed_text.return_value = [1.0, 0.0, 0.0]
+    gemini.embed_texts.return_value = []
+
+    oa_client = MagicMock()
+    oa_client.search_works = AsyncMock(return_value=[])
+    oa_client.get_citing_works = AsyncMock(return_value=[])
+    arxiv_client = MagicMock()
+    arxiv_client.search = AsyncMock(return_value=[])
+    biorxiv_client = MagicMock()
+    biorxiv_client.search = AsyncMock(return_value=[])
+    epmc_client = MagicMock()
+    epmc_client.search = AsyncMock(return_value=[])
+    s2_client = MagicMock()
+    s2_client.get_citations = AsyncMock(return_value=[])
+    s2_client.get_recommendations = AsyncMock(return_value=[])
+
+    result = run_area_discovery(
+        area=area,
+        repo=repo,  # type: ignore[arg-type]
+        gemini=gemini,
+        settings=settings,
+        lookback_days=1095,
+        openalex_client=oa_client,
+        arxiv_client=arxiv_client,
+        biorxiv_client=biorxiv_client,
+        epmc_client=epmc_client,
+        s2_client=s2_client,
+    )
+
+    assert result["stats"]["historical_mode"] is True
+    assert result["stats"]["max_candidates"] == 100
+    assert result["stats"]["biorxiv_skipped_historical"] is True
+    assert result["stats"]["channels"]["biorxiv_search"] == 0
+    biorxiv_client.search.assert_not_awaited()
+
+    assert len(oa_client.search_works.await_args_list) == 4
+    assert oa_client.search_works.await_args.kwargs["sort"] == "relevance_score:desc"
+    assert oa_client.search_works.await_args.kwargs["per_page"] == 100
+    assert oa_client.search_works.await_args.kwargs["max_pages"] == 8
+    assert oa_client.get_citing_works.await_args.kwargs["sort"] == "cited_by_count:desc"
+    assert oa_client.get_citing_works.await_args.kwargs["per_page"] == 100
+    assert oa_client.get_citing_works.await_args.kwargs["max_pages"] == 5
+    assert len(epmc_client.search.await_args_list) == 3
+    assert epmc_client.search.await_args.kwargs["sort_by"] == "relevance"
+    assert epmc_client.search.await_args.kwargs["page_size"] == 100
+    assert epmc_client.search.await_args.kwargs["max_pages"] == 5
+    assert arxiv_client.search.await_args.kwargs["sort_by"] == "relevance"
+    assert arxiv_client.search.await_args.kwargs["max_results"] == 50
+    assert arxiv_client.search.await_args.kwargs["max_pages"] == 4
+    assert s2_client.get_citations.await_args.kwargs["limit"] == 50
+    assert s2_client.get_recommendations.await_args.kwargs["limit"] == 100
+
+
+def test_cli_parses_max_candidates_and_auto_decline_threshold() -> None:
+    parser = _build_parser()
+
+    scan_args = parser.parse_args(
+        [
+            "scan",
+            "--area-id",
+            "area-1",
+            "--lookback-days",
+            "1825",
+            "--max-candidates",
+            "100",
+            "--auto-decline-threshold",
+            "0.55",
+        ]
+    )
+    assert scan_args.command == "scan"
+    assert scan_args.lookback_days == 1825
+    assert scan_args.max_candidates == 100
+    assert math.isclose(scan_args.auto_decline_threshold, 0.55, rel_tol=1e-6)
+
+    daily_args = parser.parse_args(
+        [
+            "run-daily",
+            "--max-candidates",
+            "50",
+            "--auto-decline-threshold",
+            "0.4",
+        ]
+    )
+    assert daily_args.command == "run-daily"
+    assert daily_args.max_candidates == 50
+    assert math.isclose(daily_args.auto_decline_threshold, 0.4, rel_tol=1e-6)
+
+    defaults = parser.parse_args(["scan"])
+    assert defaults.max_candidates is None
+    assert defaults.auto_decline_threshold is None
 

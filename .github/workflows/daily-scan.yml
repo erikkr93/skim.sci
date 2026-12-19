@@ -23,6 +23,14 @@ on:
         description: Optional lookback window in days (scan / run-daily)
         required: false
         type: string
+      max_candidates:
+        description: Optional max unseen candidates evaluated per area (1-100, scan / run-daily)
+        required: false
+        type: string
+      auto_decline_threshold:
+        description: Optional relevance threshold (0.0-1.0) below which candidates are auto-declined
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -58,6 +66,8 @@ jobs:
           SCAN_MODE: ${{ inputs.mode || 'run-daily' }}
           INPUT_AREA_ID: ${{ inputs.area_id }}
           INPUT_LOOKBACK_DAYS: ${{ inputs.lookback_days }}
+          INPUT_MAX_CANDIDATES: ${{ inputs.max_candidates }}
+          INPUT_AUTO_DECLINE_THRESHOLD: ${{ inputs.auto_decline_threshold }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -93,6 +103,14 @@ jobs:
 
           if [ -n "${INPUT_LOOKBACK_DAYS:-}" ] && { [ "${SCAN_MODE}" = "scan" ] || [ "${SCAN_MODE}" = "run-daily" ]; }; then
             args+=(--lookback-days "${INPUT_LOOKBACK_DAYS}")
+          fi
+
+          if [ -n "${INPUT_MAX_CANDIDATES:-}" ] && { [ "${SCAN_MODE}" = "scan" ] || [ "${SCAN_MODE}" = "run-daily" ]; }; then
+            args+=(--max-candidates "${INPUT_MAX_CANDIDATES}")
+          fi
+
+          if [ -n "${INPUT_AUTO_DECLINE_THRESHOLD:-}" ] && { [ "${SCAN_MODE}" = "scan" ] || [ "${SCAN_MODE}" = "run-daily" ]; }; then
+            args+=(--auto-decline-threshold "${INPUT_AUTO_DECLINE_THRESHOLD}")
           fi
 
           python -m app.cli "${args[@]}"

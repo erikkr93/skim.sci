@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     bibsam_enabled: bool = False
     bibsam_proxy_url: str | None = None
     daily_triage_limit_per_area: int = 25
+    historical_triage_limit_per_area: int = 100
     lookback_days_default: int = 7
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")

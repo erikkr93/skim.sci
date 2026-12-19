@@ -250,6 +250,11 @@ class ScientificArea {
       _parseStringList(queryConfig['biorxiv_categories']);
   List<String> get searchQueries =>
       _parseStringList(queryConfig['search_queries']);
+  double? get autoDeclineThreshold {
+    final parsed = _parseDouble(queryConfig['auto_decline_threshold']);
+    if (parsed == null || parsed.isNaN || parsed <= 0.0) return null;
+    return parsed.clamp(0.0, 1.0);
+  }
 
   factory ScientificArea.fromJson(Map<String, dynamic> json) {
     final now = DateTime.now().toUtc();
@@ -324,6 +329,18 @@ class AreaScanRun {
   final int candidatesAdded;
   final String? errorMessage;
   final Map<String, dynamic> stats;
+
+  int get autoDeclinedCount => _parseInt(stats['auto_declined']);
+
+  int? get lookbackDays {
+    final raw = stats['lookback_days'];
+    if (raw == null) return null;
+    final parsed = _parseInt(raw);
+    return parsed > 0 ? parsed : null;
+  }
+
+  int get evaluatedCount =>
+      _parseInt(stats['evaluated_count'], candidatesAdded + autoDeclinedCount);
 
   factory AreaScanRun.fromJson(Map<String, dynamic> json) {
     return AreaScanRun(

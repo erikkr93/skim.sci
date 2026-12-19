@@ -49,6 +49,8 @@ class _AreaEditorDialogState extends State<AreaEditorDialog> {
   late final TextEditingController _biorxivCategoriesController;
   late final TextEditingController _searchQueriesController;
   late bool _scanEnabled;
+  late bool _autoDeclineEnabled;
+  late double _autoDeclineThreshold;
   bool _regenerateQueries = false;
 
   @override
@@ -69,6 +71,9 @@ class _AreaEditorDialogState extends State<AreaEditorDialog> {
     _searchQueriesController =
         TextEditingController(text: area?.searchQueries.join('\n') ?? '');
     _scanEnabled = area?.scanEnabled ?? true;
+    final savedThreshold = area?.autoDeclineThreshold;
+    _autoDeclineEnabled = savedThreshold != null;
+    _autoDeclineThreshold = (savedThreshold ?? 0.55).clamp(0.20, 0.90);
   }
 
   @override
@@ -132,6 +137,12 @@ class _AreaEditorDialogState extends State<AreaEditorDialog> {
       } else {
         existingConfig.remove('search_queries');
       }
+    }
+    if (_autoDeclineEnabled) {
+      existingConfig['auto_decline_threshold'] =
+          double.parse(_autoDeclineThreshold.toStringAsFixed(2));
+    } else {
+      existingConfig.remove('auto_decline_threshold');
     }
 
     Navigator.of(context).pop(
@@ -353,6 +364,52 @@ class _AreaEditorDialogState extends State<AreaEditorDialog> {
                           onChanged: (bool value) =>
                               setState(() => _scanEnabled = value),
                         ),
+                        Divider(height: 8, color: skimColors.border),
+                        SwitchListTile(
+                          contentPadding: EdgeInsets.zero,
+                          dense: true,
+                          title: const Text('Auto-decline low-match papers'),
+                          subtitle: Text(
+                            'Papers below this match % are recorded as auto-declined so they will not reappear on future scans.',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: skimColors.subtleText,
+                            ),
+                          ),
+                          value: _autoDeclineEnabled,
+                          onChanged: (bool value) =>
+                              setState(() => _autoDeclineEnabled = value),
+                        ),
+                        if (_autoDeclineEnabled)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 4),
+                            child: Row(
+                              children: <Widget>[
+                                Text(
+                                  'Auto-decline below ${(_autoDeclineThreshold * 100).round()}%',
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                    fontFeatures: const <FontFeature>[
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Slider(
+                                    value: _autoDeclineThreshold,
+                                    min: 0.20,
+                                    max: 0.90,
+                                    divisions: 14,
+                                    label:
+                                        '${(_autoDeclineThreshold * 100).round()}%',
+                                    onChanged: (double value) => setState(
+                                      () => _autoDeclineThreshold = value,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
                       ],
                     ),
                   ),
