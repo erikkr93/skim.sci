@@ -11,9 +11,10 @@ create extension if not exists vector with schema extensions;
 create or replace function public.set_updated_at()
 returns trigger
 language plpgsql
+set search_path = ''
 as $$
 begin
-  new.updated_at = now();
+  new.updated_at = pg_catalog.now();
   return new;
 end;
 $$;
@@ -206,6 +207,31 @@ create index idx_scientific_questions_area_status
 create index idx_question_events_area_time
   on public.question_events (area_id, created_at desc);
 
+-- Foreign-key covering indexes
+create index idx_scientific_areas_user_id
+  on public.scientific_areas (user_id);
+
+create index idx_area_candidates_work_id
+  on public.area_candidates (work_id);
+
+create index idx_area_candidates_scan_run_id
+  on public.area_candidates (scan_run_id);
+
+create index idx_paper_analyses_work_id
+  on public.paper_analyses (work_id);
+
+create index idx_paper_relations_source_work
+  on public.paper_relations (source_work_id);
+
+create index idx_paper_relations_target_work
+  on public.paper_relations (target_work_id);
+
+create index idx_question_events_question_id
+  on public.question_events (question_id);
+
+create index idx_question_events_work_id
+  on public.question_events (work_id);
+
 -- updated_at triggers
 create trigger set_scientific_areas_updated_at
   before update on public.scientific_areas
@@ -238,8 +264,8 @@ create policy "Users manage their own scientific areas"
   on public.scientific_areas
   for all
   to authenticated
-  using (auth.uid() = user_id)
-  with check (auth.uid() = user_id);
+  using ((select auth.uid()) = user_id)
+  with check ((select auth.uid()) = user_id);
 
 -- works: authenticated users can read canonical metadata; backend worker writes via service_role
 create policy "Authenticated users can read works"
@@ -257,14 +283,14 @@ create policy "Users manage scan runs for their areas"
     exists (
       select 1 from public.scientific_areas sa
       where sa.id = area_scan_runs.area_id
-        and sa.user_id = auth.uid()
+        and sa.user_id = (select auth.uid())
     )
   )
   with check (
     exists (
       select 1 from public.scientific_areas sa
       where sa.id = area_scan_runs.area_id
-        and sa.user_id = auth.uid()
+        and sa.user_id = (select auth.uid())
     )
   );
 
@@ -277,14 +303,14 @@ create policy "Users manage candidates for their areas"
     exists (
       select 1 from public.scientific_areas sa
       where sa.id = area_candidates.area_id
-        and sa.user_id = auth.uid()
+        and sa.user_id = (select auth.uid())
     )
   )
   with check (
     exists (
       select 1 from public.scientific_areas sa
       where sa.id = area_candidates.area_id
-        and sa.user_id = auth.uid()
+        and sa.user_id = (select auth.uid())
     )
   );
 
@@ -297,14 +323,14 @@ create policy "Users manage analyses for their areas"
     exists (
       select 1 from public.scientific_areas sa
       where sa.id = paper_analyses.area_id
-        and sa.user_id = auth.uid()
+        and sa.user_id = (select auth.uid())
     )
   )
   with check (
     exists (
       select 1 from public.scientific_areas sa
       where sa.id = paper_analyses.area_id
-        and sa.user_id = auth.uid()
+        and sa.user_id = (select auth.uid())
     )
   );
 
@@ -317,14 +343,14 @@ create policy "Users manage relations for their areas"
     exists (
       select 1 from public.scientific_areas sa
       where sa.id = paper_relations.area_id
-        and sa.user_id = auth.uid()
+        and sa.user_id = (select auth.uid())
     )
   )
   with check (
     exists (
       select 1 from public.scientific_areas sa
       where sa.id = paper_relations.area_id
-        and sa.user_id = auth.uid()
+        and sa.user_id = (select auth.uid())
     )
   );
 
@@ -337,14 +363,14 @@ create policy "Users manage questions for their areas"
     exists (
       select 1 from public.scientific_areas sa
       where sa.id = scientific_questions.area_id
-        and sa.user_id = auth.uid()
+        and sa.user_id = (select auth.uid())
     )
   )
   with check (
     exists (
       select 1 from public.scientific_areas sa
       where sa.id = scientific_questions.area_id
-        and sa.user_id = auth.uid()
+        and sa.user_id = (select auth.uid())
     )
   );
 
@@ -357,14 +383,14 @@ create policy "Users manage question events for their areas"
     exists (
       select 1 from public.scientific_areas sa
       where sa.id = question_events.area_id
-        and sa.user_id = auth.uid()
+        and sa.user_id = (select auth.uid())
     )
   )
   with check (
     exists (
       select 1 from public.scientific_areas sa
       where sa.id = question_events.area_id
-        and sa.user_id = auth.uid()
+        and sa.user_id = (select auth.uid())
     )
   );
 
