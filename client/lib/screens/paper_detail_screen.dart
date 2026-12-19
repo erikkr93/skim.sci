@@ -42,7 +42,7 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
     final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
     if (!ok && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not open ${uri.toString()}')),
+        SnackBar(content: Text('Could not open $uri')),
       );
     }
   }
@@ -112,9 +112,18 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
     final analysis = item.analysis;
     final structured = analysis?.findingsStructured ?? const FindingsStructured();
     final primaryUrl = work?.primaryUrl;
-    final published = work?.publishedAt != null
-        ? DateFormat.yMMMd().format(work!.publishedAt!)
-        : null;
+    final publishedAt = work?.publishedAt;
+    final published =
+        publishedAt != null ? DateFormat.yMMMd().format(publishedAt) : null;
+    final venue = work?.venue;
+    final abstractText = work?.abstractText;
+    final failedError =
+        analysis?.status == AnalysisStatus.failed ? analysis?.errorMessage : null;
+    final findingsSummary = analysis?.mainFindingsSummary;
+    final frontierSummary = analysis?.frontierMovementSummary;
+    final methodsTags = analysis?.methodsTags ?? const <String>[];
+    final datasetsTags = analysis?.datasetsTags ?? const <String>[];
+    final modelUsed = analysis?.modelUsed;
 
     final relationsAsync = ref.watch(
       paperRelationsProvider(
@@ -158,13 +167,12 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                   color: theme.colorScheme.onSurfaceVariant,
                 ),
               ),
-              if ((work?.venue != null && work!.venue!.isNotEmpty) ||
+              if ((venue != null && venue.isNotEmpty) ||
                   published != null) ...<Widget>[
                 const SizedBox(height: 4),
                 Text(
                   <String>[
-                    if (work?.venue != null && work!.venue!.isNotEmpty)
-                      work.venue!,
+                    if (venue != null && venue.isNotEmpty) venue,
                     if (published != null) published,
                   ].join('  ·  '),
                   style: theme.textTheme.bodySmall,
@@ -200,8 +208,7 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                   ),
                 ],
               ),
-              if (analysis?.status == AnalysisStatus.failed &&
-                  analysis?.errorMessage != null) ...<Widget>[
+              if (failedError != null) ...<Widget>[
                 const SizedBox(height: 18),
                 Container(
                   width: double.infinity,
@@ -211,7 +218,7 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: Text(
-                    'Analysis failed: ${analysis!.errorMessage}',
+                    'Analysis failed: $failedError',
                     style: TextStyle(color: theme.colorScheme.onErrorContainer),
                   ),
                 ),
@@ -240,14 +247,14 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                   ),
                 ),
               ],
-              if (analysis?.mainFindingsSummary != null &&
-                  analysis!.mainFindingsSummary!.trim().isNotEmpty) ...<Widget>[
+              if (findingsSummary != null &&
+                  findingsSummary.trim().isNotEmpty) ...<Widget>[
                 const SizedBox(height: 22),
                 _SectionCard(
                   title: 'Main findings',
                   icon: Icons.summarize_outlined,
                   child: Text(
-                    analysis.mainFindingsSummary!,
+                    findingsSummary,
                     style: theme.textTheme.bodyLarge,
                   ),
                 ),
@@ -341,8 +348,7 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                   ),
                 ),
               ],
-              if ((analysis?.methodsTags.isNotEmpty ?? false) ||
-                  (analysis?.datasetsTags.isNotEmpty ?? false)) ...<Widget>[
+              if (methodsTags.isNotEmpty || datasetsTags.isNotEmpty) ...<Widget>[
                 const SizedBox(height: 16),
                 _SectionCard(
                   title: 'Methods & datasets',
@@ -351,12 +357,12 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                     spacing: 8,
                     runSpacing: 8,
                     children: <Widget>[
-                      for (final tag in analysis!.methodsTags)
+                      for (final tag in methodsTags)
                         Chip(
                           avatar: const Icon(Icons.build_outlined, size: 14),
                           label: Text(tag),
                         ),
-                      for (final ds in analysis.datasetsTags)
+                      for (final ds in datasetsTags)
                         Chip(
                           avatar: const Icon(Icons.dataset_outlined, size: 14),
                           label: Text(ds),
@@ -365,16 +371,14 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                   ),
                 ),
               ],
-              if (analysis?.frontierMovementSummary != null &&
-                  analysis!.frontierMovementSummary!
-                      .trim()
-                      .isNotEmpty) ...<Widget>[
+              if (frontierSummary != null &&
+                  frontierSummary.trim().isNotEmpty) ...<Widget>[
                 const SizedBox(height: 16),
                 _SectionCard(
                   title: 'Frontier movement',
                   icon: Icons.explore_outlined,
                   child: Text(
-                    analysis.frontierMovementSummary!,
+                    frontierSummary,
                     style: theme.textTheme.bodyLarge,
                   ),
                 ),
@@ -416,24 +420,24 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                   },
                 ),
               ),
-              if (work?.abstractText != null &&
-                  work!.abstractText!.trim().isNotEmpty) ...<Widget>[
+              if (abstractText != null &&
+                  abstractText.trim().isNotEmpty) ...<Widget>[
                 const SizedBox(height: 16),
                 _SectionCard(
                   title: 'Abstract',
                   icon: Icons.article_outlined,
                   child: Text(
-                    work.abstractText!,
+                    abstractText,
                     style: theme.textTheme.bodyMedium?.copyWith(
                       color: theme.colorScheme.onSurfaceVariant,
                     ),
                   ),
                 ),
               ],
-              if (analysis?.modelUsed != null) ...<Widget>[
+              if (modelUsed != null) ...<Widget>[
                 const SizedBox(height: 12),
                 Text(
-                  'Analyzed with ${analysis!.modelUsed}',
+                  'Analyzed with $modelUsed',
                   style: theme.textTheme.bodySmall,
                 ),
               ],

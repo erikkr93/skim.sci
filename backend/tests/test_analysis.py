@@ -7,6 +7,7 @@ from typing import Any
 from unittest.mock import patch
 
 import httpx
+
 from app.cli import _build_parser
 from app.fulltext.base import MAX_PDF_BYTES, FullTextProvider
 from app.fulltext.cascade import FullTextCascade, build_default_cascade

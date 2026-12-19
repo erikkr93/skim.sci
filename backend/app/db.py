@@ -4,10 +4,11 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
+from supabase import create_client
+
 from app.config import Settings
 from app.models import NormalizedWork, PaperRelationOutput, QuestionMutation
 from app.sources.dedup import canonicalize_work, work_identity_keys
-from supabase import create_client
 
 logger = logging.getLogger(__name__)
 

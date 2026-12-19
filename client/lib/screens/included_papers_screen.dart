@@ -105,7 +105,7 @@ class IncludedPapersScreen extends ConsumerWidget {
                 const SizedBox(height: 10),
             itemBuilder: (BuildContext ctx, int index) {
               final item = items[index];
-              final isSelected = isSplitView && item.workId == selectedItem?.workId;
+              final isSelected = isSplitView && item.workId == selectedItem.workId;
               return _IncludedPaperCard(
                 item: item,
                 selected: isSelected,
@@ -163,9 +163,10 @@ class _IncludedPaperCard extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final work = item.work;
-    final published = work?.publishedAt != null
-        ? DateFormat.yMMMd().format(work!.publishedAt!)
-        : null;
+    final publishedAt = work?.publishedAt;
+    final published =
+        publishedAt != null ? DateFormat.yMMMd().format(publishedAt) : null;
+    final summary = item.analysis?.mainFindingsSummary;
 
     return Card(
       color: selected ? scheme.primaryContainer.withValues(alpha: 0.35) : null,
@@ -211,11 +212,10 @@ class _IncludedPaperCard extends StatelessWidget {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               ),
-              if (item.analysis?.mainFindingsSummary != null &&
-                  item.analysis!.mainFindingsSummary!.isNotEmpty) ...<Widget>[
+              if (summary != null && summary.isNotEmpty) ...<Widget>[
                 const SizedBox(height: 8),
                 Text(
-                  item.analysis!.mainFindingsSummary!,
+                  summary,
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: scheme.onSurfaceVariant,
                   ),

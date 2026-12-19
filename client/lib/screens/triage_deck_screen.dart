@@ -209,7 +209,7 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
     final launched = await launchUrl(uri, mode: LaunchMode.externalApplication);
     if (!launched && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not open ${uri.toString()}')),
+        SnackBar(content: Text('Could not open $uri')),
       );
     }
   }
@@ -479,9 +479,13 @@ class _TriageCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final work = candidate.work;
-    final published = work?.publishedAt != null
-        ? DateFormat.yMMMd().format(work!.publishedAt!)
-        : null;
+    final publishedAt = work?.publishedAt;
+    final published =
+        publishedAt != null ? DateFormat.yMMMd().format(publishedAt) : null;
+    final venue = work?.venue;
+    final abstractText = work?.abstractText;
+    final tldr = candidate.tldr;
+    final matchRationale = candidate.matchRationale;
     final primaryUrl = work?.primaryUrl;
 
     return Card(
@@ -523,20 +527,18 @@ class _TriageCard extends StatelessWidget {
                   color: theme.colorScheme.onSurfaceVariant,
                 ),
               ),
-              if ((work?.venue != null && work!.venue!.isNotEmpty) ||
+              if ((venue != null && venue.isNotEmpty) ||
                   published != null) ...<Widget>[
                 const SizedBox(height: 4),
                 Text(
                   <String>[
-                    if (work?.venue != null && work!.venue!.isNotEmpty)
-                      work.venue!,
+                    if (venue != null && venue.isNotEmpty) venue,
                     if (published != null) published,
                   ].join('  ·  '),
                   style: theme.textTheme.bodySmall,
                 ),
               ],
-              if (candidate.tldr != null &&
-                  candidate.tldr!.trim().isNotEmpty) ...<Widget>[
+              if (tldr != null && tldr.trim().isNotEmpty) ...<Widget>[
                 const SizedBox(height: 16),
                 Container(
                   width: double.infinity,
@@ -559,15 +561,15 @@ class _TriageCard extends StatelessWidget {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        candidate.tldr!,
+                        tldr,
                         style: theme.textTheme.bodyLarge,
                       ),
                     ],
                   ),
                 ),
               ],
-              if (candidate.matchRationale != null &&
-                  candidate.matchRationale!.trim().isNotEmpty) ...<Widget>[
+              if (matchRationale != null &&
+                  matchRationale.trim().isNotEmpty) ...<Widget>[
                 const SizedBox(height: 12),
                 Text(
                   'Why it matches',
@@ -578,15 +580,15 @@ class _TriageCard extends StatelessWidget {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  candidate.matchRationale!,
+                  matchRationale,
                   style: theme.textTheme.bodyMedium,
                 ),
               ],
               const SizedBox(height: 14),
               const Divider(),
               const SizedBox(height: 10),
-              if (work?.abstractText != null &&
-                  work!.abstractText!.trim().isNotEmpty) ...<Widget>[
+              if (abstractText != null &&
+                  abstractText.trim().isNotEmpty) ...<Widget>[
                 Row(
                   children: <Widget>[
                     Text(
@@ -608,7 +610,7 @@ class _TriageCard extends StatelessWidget {
                   ],
                 ),
                 Text(
-                  work.abstractText!,
+                  abstractText,
                   style: theme.textTheme.bodyMedium?.copyWith(
                     color: theme.colorScheme.onSurfaceVariant,
                   ),

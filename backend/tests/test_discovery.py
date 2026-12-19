@@ -4,6 +4,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+
 from app.config import Settings
 from app.db import parse_vector
 from app.models import AreaQueryPlan, Author, NormalizedWork, TriageCardOutput

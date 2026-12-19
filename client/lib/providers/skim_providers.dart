@@ -7,19 +7,19 @@ import '../repositories/skim_repository.dart';
 
 const String _selectedAreaPrefKey = 'skim_selected_area_id';
 
-final supabaseClientProvider = Provider<SupabaseClient>((Ref ref) {
+final supabaseClientProvider = Provider<SupabaseClient>((ref) {
   return Supabase.instance.client;
 });
 
-final skimRepositoryProvider = Provider<SkimRepository>((Ref ref) {
+final skimRepositoryProvider = Provider<SkimRepository>((ref) {
   return SkimRepository(ref.watch(supabaseClientProvider));
 });
 
-final authStateProvider = StreamProvider<AuthState>((Ref ref) {
+final authStateProvider = StreamProvider<AuthState>((ref) {
   return ref.watch(skimRepositoryProvider).authStateChanges;
 });
 
-final currentUserProvider = Provider<User?>((Ref ref) {
+final currentUserProvider = Provider<User?>((ref) {
   // Rebuild whenever auth state changes.
   ref.watch(authStateProvider);
   return ref.watch(skimRepositoryProvider).currentUser;
@@ -27,11 +27,11 @@ final currentUserProvider = Provider<User?>((Ref ref) {
 
 /// Active bottom-nav / rail tab index:
 /// 0 = Triage, 1 = Included, 2 = Questions, 3 = Areas.
-final activeTabIndexProvider = StateProvider<int>((Ref ref) => 0);
+final activeTabIndexProvider = StateProvider<int>((ref) => 0);
 
 /// Persisted selected scientific area ID.
 final selectedAreaIdProvider =
-    StateNotifierProvider<SelectedAreaIdNotifier, String?>((Ref ref) {
+    StateNotifierProvider<SelectedAreaIdNotifier, String?>((ref) {
   return SelectedAreaIdNotifier();
 });
 
@@ -59,14 +59,14 @@ class SelectedAreaIdNotifier extends StateNotifier<String?> {
   }
 }
 
-final areasProvider = FutureProvider<List<ScientificArea>>((Ref ref) async {
+final areasProvider = FutureProvider<List<ScientificArea>>((ref) async {
   final user = ref.watch(currentUserProvider);
   if (user == null) return const <ScientificArea>[];
   return ref.watch(skimRepositoryProvider).listAreas();
 });
 
 /// Resolves the currently active area, falling back to the first available area.
-final activeAreaProvider = Provider<ScientificArea?>((Ref ref) {
+final activeAreaProvider = Provider<ScientificArea?>((ref) {
   final areas = ref.watch(areasProvider).valueOrNull ?? const <ScientificArea>[];
   if (areas.isEmpty) return null;
   final selectedId = ref.watch(selectedAreaIdProvider);
@@ -80,21 +80,21 @@ final activeAreaProvider = Provider<ScientificArea?>((Ref ref) {
 
 final triageCandidatesProvider =
     FutureProvider.family<List<AreaCandidate>, String>(
-  (Ref ref, String areaId) async {
+  (ref, String areaId) async {
     return ref.watch(skimRepositoryProvider).listTriageCandidates(areaId);
   },
 );
 
 final includedPapersProvider =
     FutureProvider.family<List<IncludedPaperItem>, String>(
-  (Ref ref, String areaId) async {
+  (ref, String areaId) async {
     return ref.watch(skimRepositoryProvider).listIncludedPapers(areaId);
   },
 );
 
 final questionsProvider =
     FutureProvider.family<List<ScientificQuestion>, String>(
-  (Ref ref, String areaId) async {
+  (ref, String areaId) async {
     return ref.watch(skimRepositoryProvider).listQuestions(areaId);
   },
 );
@@ -118,7 +118,7 @@ class PaperRelationsQuery {
 
 final paperRelationsProvider =
     FutureProvider.family<List<PaperRelation>, PaperRelationsQuery>(
-  (Ref ref, PaperRelationsQuery query) async {
+  (ref, PaperRelationsQuery query) async {
     return ref.watch(skimRepositoryProvider).listRelationsForWork(
           areaId: query.areaId,
           workId: query.workId,
@@ -126,4 +126,4 @@ final paperRelationsProvider =
   },
 );
 
-final selectedPaperWorkIdProvider = StateProvider<String?>((Ref ref) => null);
+final selectedPaperWorkIdProvider = StateProvider<String?>((ref) => null);

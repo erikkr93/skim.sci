@@ -185,7 +185,7 @@ int _parseInt(Object? raw, [int fallback = 0]) {
 }
 
 List<String> _parseStringList(Object? raw) {
-  if (raw is List) {
+  if (raw is List<Object?>) {
     return raw
         .map((Object? e) => e?.toString().trim() ?? '')
         .where((String s) => s.isNotEmpty)
@@ -196,7 +196,7 @@ List<String> _parseStringList(Object? raw) {
 
 Map<String, dynamic> _parseMap(Object? raw) {
   if (raw is Map<String, dynamic>) return Map<String, dynamic>.from(raw);
-  if (raw is Map) {
+  if (raw is Map<Object?, Object?>) {
     return raw.map(
       (Object? k, Object? v) => MapEntry<String, dynamic>(k.toString(), v),
     );
@@ -455,9 +455,9 @@ class Work {
     final now = DateTime.now().toUtc();
     final rawAuthors = json['authors'];
     final authors = <Author>[];
-    if (rawAuthors is List) {
+    if (rawAuthors is List<Object?>) {
       for (final item in rawAuthors) {
-        if (item is Map) {
+        if (item is Map<Object?, Object?>) {
           authors.add(Author.fromJson(_parseMap(item)));
         } else if (item is String && item.trim().isNotEmpty) {
           authors.add(Author(name: item.trim()));
@@ -563,7 +563,9 @@ class AreaCandidate {
       decidedAt: _parseDateTime(json['decided_at']),
       discoveredAt:
           _parseDateTime(json['discovered_at']) ?? DateTime.now().toUtc(),
-      work: workRaw is Map ? Work.fromJson(_parseMap(workRaw)) : null,
+      work: workRaw is Map<Object?, Object?>
+          ? Work.fromJson(_parseMap(workRaw))
+          : null,
     );
   }
 
@@ -718,7 +720,9 @@ class PaperAnalysis {
       errorMessage: _parseNullableString(json['error_message']),
       createdAt: _parseDateTime(json['created_at']) ?? now,
       updatedAt: _parseDateTime(json['updated_at']) ?? now,
-      work: workRaw is Map ? Work.fromJson(_parseMap(workRaw)) : null,
+      work: workRaw is Map<Object?, Object?>
+          ? Work.fromJson(_parseMap(workRaw))
+          : null,
     );
   }
 
@@ -781,8 +785,12 @@ class PaperRelation {
       similarityScore: _parseDouble(json['similarity_score']),
       explanation: _parseString(json['explanation']),
       createdAt: _parseDateTime(json['created_at']) ?? DateTime.now().toUtc(),
-      targetWork: targetRaw is Map ? Work.fromJson(_parseMap(targetRaw)) : null,
-      sourceWork: sourceRaw is Map ? Work.fromJson(_parseMap(sourceRaw)) : null,
+      targetWork: targetRaw is Map<Object?, Object?>
+          ? Work.fromJson(_parseMap(targetRaw))
+          : null,
+      sourceWork: sourceRaw is Map<Object?, Object?>
+          ? Work.fromJson(_parseMap(sourceRaw))
+          : null,
     );
   }
 
@@ -842,9 +850,9 @@ class ScientificQuestion {
     final now = DateTime.now().toUtc();
     final eventsRaw = json['question_events'];
     final events = <QuestionEvent>[];
-    if (eventsRaw is List) {
+    if (eventsRaw is List<Object?>) {
       for (final item in eventsRaw) {
-        if (item is Map) {
+        if (item is Map<Object?, Object?>) {
           events.add(QuestionEvent.fromJson(_parseMap(item)));
         }
       }

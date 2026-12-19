@@ -289,7 +289,7 @@ class SkimRepository {
         );
 
     // Register manual upload metadata on works and queue re-analysis atomically.
-    await _client.rpc<void>(
+    await _client.rpc<Object?>(
       'attach_manual_fulltext',
       params: <String, dynamic>{
         'p_area_id': areaId,
