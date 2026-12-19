@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
 
 import '../models/skim_models.dart';
+import '../theme/skim_theme.dart';
 
 class AreaFormResult {
   const AreaFormResult({
@@ -144,132 +146,218 @@ class _AreaEditorDialogState extends State<AreaEditorDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final isEditing = widget.existing != null;
+    final existing = widget.existing;
+    final isEditing = existing != null;
     final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final skimColors = SkimColors.of(context);
+    final monoStyle = theme.textTheme.bodyMedium?.copyWith(
+      fontFamily: SkimTheme.monoFontFamily,
+    );
+
+    final shortId = existing != null
+        ? (existing.id.length > 8 ? existing.id.substring(0, 8) : existing.id)
+        : null;
+    final updatedLabel = existing != null
+        ? DateFormat.yMMMd().format(existing.updatedAt.toLocal())
+        : null;
 
     return AlertDialog(
-      title: Text(isEditing ? 'Edit scientific area' : 'New scientific area'),
+      title: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(
+                isEditing
+                    ? Icons.tune_rounded
+                    : Icons.add_circle_outline_rounded,
+                size: 22,
+                color: scheme.primary,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  isEditing ? 'Edit scientific area' : 'New scientific area',
+                ),
+              ),
+            ],
+          ),
+          if (shortId != null && updatedLabel != null) ...<Widget>[
+            const SizedBox(height: 6),
+            Text(
+              'ID $shortId · Updated $updatedLabel',
+              style: theme.textTheme.labelSmall?.copyWith(
+                fontFamily: SkimTheme.monoFontFamily,
+                color: skimColors.subtleText,
+                fontFeatures: const <FontFeature>[
+                  FontFeature.tabularFigures(),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
       content: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 520),
-        child: SingleChildScrollView(
-          child: Form(
-            key: _formKey,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                TextFormField(
-                  controller: _nameController,
-                  decoration: const InputDecoration(
-                    labelText: 'Area name',
-                    hintText: 'e.g. Protein diffusion & design',
-                  ),
-                  textInputAction: TextInputAction.next,
-                  validator: (String? value) {
-                    if (value == null || value.trim().isEmpty) {
-                      return 'Please enter an area name.';
-                    }
-                    return null;
-                  },
-                ),
-                const SizedBox(height: 14),
-                TextFormField(
-                  controller: _descriptionController,
-                  decoration: const InputDecoration(
-                    labelText: 'Research scope (natural language)',
-                    hintText:
-                        'Describe the questions, methods, and frontiers you want tracked daily.',
-                    alignLabelWithHint: true,
-                  ),
-                  minLines: 3,
-                  maxLines: 5,
-                  validator: (String? value) {
-                    if (value == null || value.trim().length < 10) {
-                      return 'Please write a brief description (at least 10 characters).';
-                    }
-                    return null;
-                  },
-                ),
-                const SizedBox(height: 14),
-                TextFormField(
-                  controller: _keywordsController,
-                  decoration: const InputDecoration(
-                    labelText: 'Keywords (comma-separated)',
-                    hintText: 'flow matching, de novo binders, SE(3)',
-                  ),
-                  textInputAction: TextInputAction.next,
-                ),
-                const SizedBox(height: 14),
-                TextFormField(
-                  controller: _excludeTermsController,
-                  decoration: const InputDecoration(
-                    labelText: 'Exclude terms (comma-separated)',
-                    hintText: 'survey, benchmark only, clinical trial',
-                  ),
-                  textInputAction: TextInputAction.next,
-                ),
-                const SizedBox(height: 14),
-                TextFormField(
-                  controller: _arxivCategoriesController,
-                  decoration: const InputDecoration(
-                    labelText: 'arXiv categories (optional, comma-separated)',
-                    hintText: 'q-bio.BM, cs.LG',
-                  ),
-                  textInputAction: TextInputAction.next,
-                ),
-                const SizedBox(height: 14),
-                TextFormField(
-                  controller: _biorxivCategoriesController,
-                  decoration: const InputDecoration(
-                    labelText: 'bioRxiv categories (optional, comma-separated)',
-                    hintText: 'bioinformatics, neuroscience, genomics',
-                  ),
-                  textInputAction: TextInputAction.next,
-                ),
-                const SizedBox(height: 14),
-                TextFormField(
-                  controller: _searchQueriesController,
-                  enabled: !_regenerateQueries,
-                  decoration: InputDecoration(
-                    labelText:
-                        'Search queries (one per line — leave empty for auto-generation)',
-                    hintText: 'protein diffusion design\nSE(3) flow matching binders',
-                    alignLabelWithHint: true,
-                    helperText: _regenerateQueries
-                        ? 'Saved queries will be cleared and regenerated on the next scan.'
-                        : null,
-                  ),
-                  minLines: 3,
-                  maxLines: 5,
-                ),
-                if (isEditing) ...<Widget>[
+        constraints: const BoxConstraints(maxWidth: 540),
+        child: SizedBox(
+          width: 520,
+          child: SingleChildScrollView(
+            child: Form(
+              key: _formKey,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  const _DialogSectionLabel(label: 'CORE IDENTITY'),
                   const SizedBox(height: 8),
-                  CheckboxListTile(
-                    contentPadding: EdgeInsets.zero,
-                    controlAffinity: ListTileControlAffinity.leading,
-                    title: const Text('Regenerate search queries on next scan'),
-                    subtitle: Text(
-                      'Clears saved search_queries so fresh queries are generated.',
-                      style: theme.textTheme.bodySmall,
+                  TextFormField(
+                    controller: _nameController,
+                    decoration: const InputDecoration(
+                      labelText: 'Area name',
+                      hintText: 'e.g. Protein diffusion & design',
                     ),
-                    value: _regenerateQueries,
-                    onChanged: (bool? value) =>
-                        setState(() => _regenerateQueries = value ?? false),
+                    textInputAction: TextInputAction.next,
+                    validator: (String? value) {
+                      if (value == null || value.trim().isEmpty) {
+                        return 'Please enter an area name.';
+                      }
+                      return null;
+                    },
+                  ),
+                  const SizedBox(height: 14),
+                  TextFormField(
+                    controller: _descriptionController,
+                    decoration: const InputDecoration(
+                      labelText: 'Research scope (natural language)',
+                      hintText:
+                          'Describe the questions, methods, and frontiers you want tracked daily.',
+                      alignLabelWithHint: true,
+                    ),
+                    minLines: 3,
+                    maxLines: 5,
+                    validator: (String? value) {
+                      if (value == null || value.trim().length < 10) {
+                        return 'Please write a brief description (at least 10 characters).';
+                      }
+                      return null;
+                    },
+                  ),
+                  const SizedBox(height: 18),
+                  const _DialogSectionLabel(label: 'DISCOVERY FILTERS'),
+                  const SizedBox(height: 8),
+                  TextFormField(
+                    controller: _keywordsController,
+                    decoration: const InputDecoration(
+                      labelText: 'Keywords (comma-separated)',
+                      hintText: 'flow matching, de novo binders, SE(3)',
+                    ),
+                    textInputAction: TextInputAction.next,
+                  ),
+                  const SizedBox(height: 14),
+                  TextFormField(
+                    controller: _excludeTermsController,
+                    decoration: const InputDecoration(
+                      labelText: 'Exclude terms (comma-separated)',
+                      hintText: 'survey, benchmark only, clinical trial',
+                    ),
+                    textInputAction: TextInputAction.next,
+                  ),
+                  const SizedBox(height: 14),
+                  TextFormField(
+                    controller: _arxivCategoriesController,
+                    style: monoStyle,
+                    decoration: const InputDecoration(
+                      labelText: 'arXiv categories (optional, comma-separated)',
+                      hintText: 'q-bio.BM, cs.LG',
+                    ),
+                    textInputAction: TextInputAction.next,
+                  ),
+                  const SizedBox(height: 14),
+                  TextFormField(
+                    controller: _biorxivCategoriesController,
+                    decoration: const InputDecoration(
+                      labelText:
+                          'bioRxiv categories (optional, comma-separated)',
+                      hintText: 'bioinformatics, neuroscience, genomics',
+                    ),
+                    textInputAction: TextInputAction.next,
+                  ),
+                  const SizedBox(height: 14),
+                  TextFormField(
+                    controller: _searchQueriesController,
+                    enabled: !_regenerateQueries,
+                    style: monoStyle,
+                    decoration: InputDecoration(
+                      labelText:
+                          'Search queries (one per line — leave empty for auto-generation)',
+                      hintText:
+                          'protein diffusion design\nSE(3) flow matching binders',
+                      alignLabelWithHint: true,
+                      helperText: _regenerateQueries
+                          ? 'Saved queries will be cleared and regenerated on the next scan.'
+                          : null,
+                    ),
+                    minLines: 3,
+                    maxLines: 5,
+                  ),
+                  const SizedBox(height: 18),
+                  const _DialogSectionLabel(label: 'PIPELINE AUTOMATION'),
+                  const SizedBox(height: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: skimColors.elevatedBg.withValues(alpha: 0.65),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: skimColors.border),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        if (isEditing) ...<Widget>[
+                          CheckboxListTile(
+                            contentPadding: EdgeInsets.zero,
+                            dense: true,
+                            controlAffinity: ListTileControlAffinity.leading,
+                            title: const Text(
+                              'Regenerate search queries on next scan',
+                            ),
+                            subtitle: Text(
+                              'Clears saved search_queries so fresh queries are synthesized.',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: skimColors.subtleText,
+                              ),
+                            ),
+                            value: _regenerateQueries,
+                            onChanged: (bool? value) => setState(
+                              () => _regenerateQueries = value ?? false,
+                            ),
+                          ),
+                          Divider(height: 8, color: skimColors.border),
+                        ],
+                        SwitchListTile(
+                          contentPadding: EdgeInsets.zero,
+                          dense: true,
+                          title: const Text('Daily discovery scan enabled'),
+                          subtitle: Text(
+                            'Each area is scanned and analyzed independently.',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: skimColors.subtleText,
+                            ),
+                          ),
+                          value: _scanEnabled,
+                          onChanged: (bool value) =>
+                              setState(() => _scanEnabled = value),
+                        ),
+                      ],
+                    ),
                   ),
                 ],
-                const SizedBox(height: 12),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Daily discovery scan enabled'),
-                  subtitle: Text(
-                    'Each area is scanned and analyzed independently.',
-                    style: theme.textTheme.bodySmall,
-                  ),
-                  value: _scanEnabled,
-                  onChanged: (bool value) =>
-                      setState(() => _scanEnabled = value),
-                ),
-              ],
+              ),
             ),
           ),
         ),
@@ -284,6 +372,26 @@ class _AreaEditorDialogState extends State<AreaEditorDialog> {
           child: Text(isEditing ? 'Save changes' : 'Create area'),
         ),
       ],
+    );
+  }
+}
+
+class _DialogSectionLabel extends StatelessWidget {
+  const _DialogSectionLabel({required this.label});
+
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final skimColors = SkimColors.of(context);
+    return Text(
+      label,
+      style: TextStyle(
+        fontSize: 11,
+        fontWeight: FontWeight.w700,
+        letterSpacing: 0.9,
+        color: skimColors.subtleText,
+      ),
     );
   }
 }

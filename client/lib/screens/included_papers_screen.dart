@@ -10,11 +10,44 @@ import '../utils/csv_export.dart';
 import '../widgets/status_badges.dart';
 import 'paper_detail_screen.dart';
 
-const Color _seedGold = Color(0xFFD97706);
-
 enum _IncludedViewMode { cards, table }
 
 enum _PriorityFilter { all, seeds, priority2 }
+
+({String value, String label})? _copyableIdentifier(Work? work) {
+  if (work == null) return null;
+  final rawDoi = work.doi?.trim();
+  if (rawDoi != null && rawDoi.isNotEmpty) {
+    final clean = rawDoi.replaceFirst(RegExp(r'^https?://doi\.org/'), '');
+    return (value: 'https://doi.org/$clean', label: 'DOI');
+  }
+  final rawArxiv = work.arxivId?.trim();
+  if (rawArxiv != null && rawArxiv.isNotEmpty) {
+    return (value: 'https://arxiv.org/abs/$rawArxiv', label: 'arXiv URL');
+  }
+  final url = work.primaryUrl;
+  if (url != null) {
+    return (value: url.toString(), label: 'paper URL');
+  }
+  return null;
+}
+
+Future<void> _copyToClipboard(
+  BuildContext context, {
+  required String value,
+  required String label,
+}) async {
+  await Clipboard.setData(ClipboardData(text: value));
+  if (!context.mounted) return;
+  ScaffoldMessenger.of(context)
+    ..clearSnackBars()
+    ..showSnackBar(
+      SnackBar(
+        duration: const Duration(seconds: 2),
+        content: Text('Copied $label: $value'),
+      ),
+    );
+}
 
 class IncludedPapersScreen extends ConsumerStatefulWidget {
   const IncludedPapersScreen({super.key, required this.area});
@@ -27,9 +60,30 @@ class IncludedPapersScreen extends ConsumerStatefulWidget {
 }
 
 class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
+  final TextEditingController _searchController = TextEditingController();
   _IncludedViewMode _viewMode = _IncludedViewMode.cards;
   _PriorityFilter _priorityFilter = _PriorityFilter.all;
+  String _searchQuery = '';
   final Set<String> _togglingCandidateIds = <String>{};
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  void _clearSearch() {
+    _searchController.clear();
+    setState(() => _searchQuery = '');
+  }
+
+  void _resetAllFilters() {
+    _searchController.clear();
+    setState(() {
+      _searchQuery = '';
+      _priorityFilter = _PriorityFilter.all;
+    });
+  }
 
   Future<void> _togglePriority(IncludedPaperItem item) async {
     final candidateId = item.candidate.id;
@@ -66,14 +120,44 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
     }
   }
 
+  bool _matchesQuery(IncludedPaperItem item, String needle) {
+    final work = item.work;
+    if (work != null) {
+      if (work.title.toLowerCase().contains(needle)) return true;
+      if (work.formattedAuthors.toLowerCase().contains(needle)) return true;
+      if ((work.venue?.toLowerCase() ?? '').contains(needle)) return true;
+      if ((work.doi?.toLowerCase() ?? '').contains(needle)) return true;
+      if ((work.arxivId?.toLowerCase() ?? '').contains(needle)) return true;
+    }
+    final analysis = item.analysis;
+    if (analysis != null) {
+      if ((analysis.mainFindingsSummary?.toLowerCase() ?? '')
+          .contains(needle)) {
+        return true;
+      }
+      for (final tag in analysis.methodsTags) {
+        if (tag.toLowerCase().contains(needle)) return true;
+      }
+      for (final ds in analysis.datasetsTags) {
+        if (ds.toLowerCase().contains(needle)) return true;
+      }
+    }
+    return false;
+  }
+
   List<IncludedPaperItem> _applyFilter(List<IncludedPaperItem> items) {
-    return switch (_priorityFilter) {
+    final byPriority = switch (_priorityFilter) {
       _PriorityFilter.all => items,
       _PriorityFilter.seeds =>
         items.where((IncludedPaperItem i) => i.isPriority1).toList(),
       _PriorityFilter.priority2 =>
         items.where((IncludedPaperItem i) => !i.isPriority1).toList(),
     };
+    final needle = _searchQuery.trim().toLowerCase();
+    if (needle.isEmpty) return byPriority;
+    return byPriority
+        .where((IncludedPaperItem item) => _matchesQuery(item, needle))
+        .toList();
   }
 
   @override
@@ -83,6 +167,7 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
     final selectedWorkId = ref.watch(selectedPaperWorkIdProvider);
     final isSplitView = MediaQuery.sizeOf(context).width >= 900;
     final theme = Theme.of(context);
+    final skimColors = SkimColors.of(context);
 
     return papersAsync.when(
       loading: () => const Center(child: CircularProgressIndicator()),
@@ -92,10 +177,10 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
-              const Icon(
+              Icon(
                 Icons.error_outline,
                 size: 42,
-                color: SkimTheme.excludeRed,
+                color: skimColors.exclude,
               ),
               const SizedBox(height: 12),
               Text('Could not load included papers: $error'),
@@ -134,7 +219,7 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
                       Text(
                         'Swipe right or press I on papers in the Triage deck to queue them for deep analysis.',
                         style: theme.textTheme.bodyMedium?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
+                          color: skimColors.subtleText,
                         ),
                         textAlign: TextAlign.center,
                       ),
@@ -156,15 +241,24 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
             )
             .length;
         final filteredItems = _applyFilter(items);
+        final hasActiveFilter = _searchQuery.trim().isNotEmpty ||
+            _priorityFilter != _PriorityFilter.all;
 
         final toolbar = _IncludedHeaderBar(
           area: area,
           totalCount: items.length,
+          filteredCount: filteredItems.length,
           seedCount: seedCount,
           priority2Count: p2Count,
           queuedCount: queuedCount,
           viewMode: _viewMode,
           priorityFilter: _priorityFilter,
+          searchController: _searchController,
+          searchQuery: _searchQuery,
+          onSearchChanged: (String value) {
+            setState(() => _searchQuery = value);
+          },
+          onClearSearch: _clearSearch,
           onViewModeChanged: (_IncludedViewMode mode) {
             setState(() => _viewMode = mode);
           },
@@ -182,6 +276,8 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
                 child: _ExtractionTableView(
                   area: area,
                   papers: filteredItems,
+                  hasActiveFilter: hasActiveFilter,
+                  onResetFilters: _resetAllFilters,
                   togglingCandidateIds: _togglingCandidateIds,
                   onTogglePriority: _togglePriority,
                   onOpenPaper: (IncludedPaperItem item) {
@@ -209,21 +305,38 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
             }
           }
         }
-        final activeItem =
-            filteredItems.isNotEmpty ? (selectedItem ?? filteredItems.first) : null;
+        final activeItem = filteredItems.isNotEmpty
+            ? (selectedItem ?? filteredItems.first)
+            : null;
 
         final listContent = filteredItems.isEmpty
             ? Center(
                 child: Padding(
                   padding: const EdgeInsets.all(24),
-                  child: Text(
-                    _priorityFilter == _PriorityFilter.seeds
-                        ? 'No Seed (Priority 1) papers yet. Star a paper to promote it.'
-                        : 'No Priority 2 papers in this area.',
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                    textAlign: TextAlign.center,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Text(
+                        _searchQuery.trim().isNotEmpty
+                            ? 'No papers match "${_searchQuery.trim()}".'
+                            : _priorityFilter == _PriorityFilter.seeds
+                                ? 'No Seed (Priority 1) papers yet. Star a paper to promote it.'
+                                : 'No Priority 2 papers in this area.',
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: skimColors.subtleText,
+                        ),
+                        textAlign: TextAlign.center,
+                      ),
+                      if (hasActiveFilter) ...<Widget>[
+                        const SizedBox(height: 12),
+                        OutlinedButton.icon(
+                          onPressed: _resetAllFilters,
+                          icon: const Icon(Icons.filter_alt_off_outlined,
+                              size: 16),
+                          label: const Text('Clear filters'),
+                        ),
+                      ],
+                    ],
                   ),
                 ),
               )
@@ -283,7 +396,7 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
               child: Row(
                 children: <Widget>[
                   SizedBox(
-                    width: 390,
+                    width: 400,
                     child: listContent,
                   ),
                   const VerticalDivider(width: 1),
@@ -294,7 +407,7 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
                             child: Text(
                               'Select a paper to view details.',
                               style: theme.textTheme.bodyMedium?.copyWith(
-                                color: theme.colorScheme.onSurfaceVariant,
+                                color: skimColors.subtleText,
                               ),
                             ),
                           ),
@@ -313,22 +426,32 @@ class _IncludedHeaderBar extends ConsumerStatefulWidget {
   const _IncludedHeaderBar({
     required this.area,
     required this.totalCount,
+    required this.filteredCount,
     required this.seedCount,
     required this.priority2Count,
     required this.queuedCount,
     required this.viewMode,
     required this.priorityFilter,
+    required this.searchController,
+    required this.searchQuery,
+    required this.onSearchChanged,
+    required this.onClearSearch,
     required this.onViewModeChanged,
     required this.onPriorityFilterChanged,
   });
 
   final ScientificArea area;
   final int totalCount;
+  final int filteredCount;
   final int seedCount;
   final int priority2Count;
   final int queuedCount;
   final _IncludedViewMode viewMode;
   final _PriorityFilter priorityFilter;
+  final TextEditingController searchController;
+  final String searchQuery;
+  final ValueChanged<String> onSearchChanged;
+  final VoidCallback onClearSearch;
   final ValueChanged<_IncludedViewMode> onViewModeChanged;
   final ValueChanged<_PriorityFilter> onPriorityFilterChanged;
 
@@ -371,6 +494,11 @@ class _IncludedHeaderBarState extends ConsumerState<_IncludedHeaderBar> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final skimColors = SkimColors.of(context);
+    final isFiltered = widget.filteredCount != widget.totalCount;
+    final countText = isFiltered
+        ? '${widget.filteredCount} of ${widget.totalCount}'
+        : '${widget.totalCount}';
     final label = widget.queuedCount > 0
         ? 'Analyze now (${widget.queuedCount} queued)'
         : 'Analyze now';
@@ -388,10 +516,85 @@ class _IncludedHeaderBarState extends ConsumerState<_IncludedHeaderBar> {
             runSpacing: 6,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: <Widget>[
-              Text(
-                '${widget.totalCount} included'
-                '${widget.queuedCount > 0 ? ' · ${widget.queuedCount} queued' : ''}',
-                style: theme.textTheme.labelLarge,
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 5,
+                ),
+                decoration: BoxDecoration(
+                  color: skimColors.elevatedBg,
+                  borderRadius: const BorderRadius.all(Radius.circular(999)),
+                  border: Border.all(color: skimColors.border),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Text(
+                      countText,
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        color: theme.colorScheme.onSurface,
+                        fontFamily: SkimTheme.monoFontFamily,
+                        fontFeatures: const <FontFeature>[
+                          FontFeature.tabularFigures(),
+                        ],
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      'papers',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: skimColors.subtleText,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (widget.queuedCount > 0)
+                StatusPill(
+                  label: '${widget.queuedCount} queued',
+                  color: skimColors.info,
+                  icon: Icons.schedule_rounded,
+                  compact: true,
+                ),
+              ConstrainedBox(
+                constraints: const BoxConstraints(minWidth: 210, maxWidth: 280),
+                child: SizedBox(
+                  height: 36,
+                  child: TextField(
+                    controller: widget.searchController,
+                    onChanged: widget.onSearchChanged,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurface,
+                    ),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      hintText: 'Filter title, author, DOI, tag…',
+                      prefixIcon: const Icon(Icons.search_rounded, size: 17),
+                      prefixIconConstraints: const BoxConstraints(
+                        minWidth: 34,
+                        minHeight: 34,
+                      ),
+                      suffixIcon: widget.searchQuery.isNotEmpty
+                          ? IconButton(
+                              tooltip: 'Clear search',
+                              visualDensity: VisualDensity.compact,
+                              padding: EdgeInsets.zero,
+                              onPressed: widget.onClearSearch,
+                              icon: const Icon(Icons.close_rounded, size: 16),
+                            )
+                          : null,
+                      suffixIconConstraints: const BoxConstraints(
+                        minWidth: 32,
+                        minHeight: 32,
+                      ),
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                    ),
+                  ),
+                ),
               ),
               ChoiceChip(
                 label: Text('All (${widget.totalCount})'),
@@ -401,10 +604,10 @@ class _IncludedHeaderBarState extends ConsumerState<_IncludedHeaderBar> {
                     widget.onPriorityFilterChanged(_PriorityFilter.all),
               ),
               ChoiceChip(
-                avatar: const Icon(
+                avatar: Icon(
                   Icons.star_rounded,
                   size: 16,
-                  color: _seedGold,
+                  color: skimColors.defer,
                 ),
                 label: Text('Seeds (P1) (${widget.seedCount})'),
                 selected: widget.priorityFilter == _PriorityFilter.seeds,
@@ -487,25 +690,35 @@ class _IncludedPaperCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
     final scheme = theme.colorScheme;
+    final skimColors = SkimColors.of(context);
     final work = item.work;
     final publishedAt = work?.publishedAt;
     final published =
         publishedAt != null ? DateFormat.yMMMd().format(publishedAt) : null;
     final summary = item.analysis?.mainFindingsSummary;
     final isSeed = item.isPriority1;
+    final copyInfo = _copyableIdentifier(work);
+
+    final cardColor = selected
+        ? Color.alphaBlend(
+            scheme.primary.withValues(alpha: isDark ? 0.14 : 0.08),
+            skimColors.cardBg,
+          )
+        : skimColors.cardBg;
 
     return Card(
-      color: selected ? scheme.primaryContainer.withValues(alpha: 0.35) : null,
+      color: cardColor,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: const BorderRadius.all(Radius.circular(14)),
         side: BorderSide(
-          color: selected ? scheme.primary : theme.dividerColor,
-          width: selected ? 1.5 : 1,
+          color: selected ? scheme.primary : skimColors.border,
+          width: selected ? 1.5 : 1.0,
         ),
       ),
       child: InkWell(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: const BorderRadius.all(Radius.circular(14)),
         onTap: onTap,
         child: Padding(
           padding: const EdgeInsets.all(14),
@@ -521,16 +734,16 @@ class _IncludedPaperCard extends StatelessWidget {
                       runSpacing: 4,
                       children: <Widget>[
                         if (isSeed)
-                          const StatusPill(
+                          StatusPill(
                             label: 'P1 Seed',
-                            color: _seedGold,
+                            color: skimColors.defer,
                             icon: Icons.star_rounded,
                             compact: true,
                           )
                         else
-                          const StatusPill(
+                          StatusPill(
                             label: 'P2',
-                            color: Color(0xFF64748B),
+                            color: skimColors.neutral,
                             compact: true,
                           ),
                         AnalysisStatusBadge(status: item.analysisStatus),
@@ -538,14 +751,34 @@ class _IncludedPaperCard extends StatelessWidget {
                       ],
                     ),
                   ),
+                  if (copyInfo != null)
+                    IconButton(
+                      tooltip: 'Copy ${copyInfo.label}',
+                      visualDensity: VisualDensity.compact,
+                      constraints: const BoxConstraints(
+                        minWidth: 30,
+                        minHeight: 30,
+                      ),
+                      padding: EdgeInsets.zero,
+                      onPressed: () => _copyToClipboard(
+                        context,
+                        value: copyInfo.value,
+                        label: copyInfo.label,
+                      ),
+                      icon: Icon(
+                        Icons.link_rounded,
+                        size: 18,
+                        color: skimColors.subtleText,
+                      ),
+                    ),
                   IconButton(
                     tooltip: isSeed
                         ? 'Seed (Priority 1) — click to move to Priority 2'
                         : 'Promote to Seed (Priority 1)',
                     visualDensity: VisualDensity.compact,
                     constraints: const BoxConstraints(
-                      minWidth: 32,
-                      minHeight: 32,
+                      minWidth: 30,
+                      minHeight: 30,
                     ),
                     padding: EdgeInsets.zero,
                     onPressed: isTogglingPriority ? null : onTogglePriority,
@@ -561,8 +794,8 @@ class _IncludedPaperCard extends StatelessWidget {
                                 : Icons.star_border_rounded,
                             size: 20,
                             color: isSeed
-                                ? _seedGold
-                                : scheme.onSurfaceVariant,
+                                ? skimColors.defer
+                                : skimColors.subtleText,
                           ),
                   ),
                 ],
@@ -591,7 +824,7 @@ class _IncludedPaperCard extends StatelessWidget {
                 Text(
                   summary,
                   style: theme.textTheme.bodySmall?.copyWith(
-                    color: scheme.onSurfaceVariant,
+                    color: skimColors.subtleText,
                   ),
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
@@ -609,6 +842,8 @@ class _ExtractionTableView extends ConsumerStatefulWidget {
   const _ExtractionTableView({
     required this.area,
     required this.papers,
+    required this.hasActiveFilter,
+    required this.onResetFilters,
     required this.togglingCandidateIds,
     required this.onTogglePriority,
     required this.onOpenPaper,
@@ -616,6 +851,8 @@ class _ExtractionTableView extends ConsumerStatefulWidget {
 
   final ScientificArea area;
   final List<IncludedPaperItem> papers;
+  final bool hasActiveFilter;
+  final VoidCallback onResetFilters;
   final Set<String> togglingCandidateIds;
   final ValueChanged<IncludedPaperItem> onTogglePriority;
   final ValueChanged<IncludedPaperItem> onOpenPaper;
@@ -701,8 +938,9 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
     required PaperQuestionAnswer answer,
   }) {
     final theme = Theme.of(context);
+    final skimColors = SkimColors.of(context);
     final evidenceQuote = answer.evidenceQuote;
-    final confidenceColor = _confidenceColor(answer.confidence);
+    final confidenceColor = _confidenceColor(answer.confidence, skimColors);
     final confidenceLabel = _confidenceLabel(answer.confidence);
 
     showDialog<void>(
@@ -749,27 +987,33 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
                       ),
                     ),
                     const SizedBox(height: 6),
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 10,
-                      ),
-                      decoration: BoxDecoration(
-                        color: theme.colorScheme.surfaceContainerHighest
-                            .withValues(alpha: 0.55),
-                        borderRadius: BorderRadius.circular(8),
-                        border: const Border(
-                          left: BorderSide(
-                            color: SkimTheme.seedTeal,
-                            width: 3,
+                    ClipRRect(
+                      borderRadius: const BorderRadius.all(Radius.circular(8)),
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: skimColors.elevatedBg,
+                          border: Border(
+                            left: BorderSide(
+                              color: theme.colorScheme.primary,
+                              width: 3,
+                            ),
                           ),
                         ),
-                      ),
-                      child: SelectableText(
-                        '"$evidenceQuote"',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          fontStyle: FontStyle.italic,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                          child: SizedBox(
+                            width: double.infinity,
+                            child: SelectableText(
+                              '"$evidenceQuote"',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: theme.colorScheme.onSurface,
+                                fontStyle: FontStyle.italic,
+                              ),
+                            ),
+                          ),
                         ),
                       ),
                     ),
@@ -802,6 +1046,8 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
     final questionsAsync = ref.watch(extractionQuestionsProvider(areaId));
     final answersAsync = ref.watch(paperQuestionAnswersProvider(areaId));
     final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final skimColors = SkimColors.of(context);
 
     if (questionsAsync.isLoading || answersAsync.isLoading) {
       return const Center(child: CircularProgressIndicator());
@@ -855,7 +1101,11 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
                   '${widget.papers.length} papers · '
                   '${activeQuestions.length} columns · '
                   '${answers.length} extracted cells',
-                  style: theme.textTheme.bodySmall,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    fontFeatures: const <FontFeature>[
+                      FontFeature.tabularFigures(),
+                    ],
+                  ),
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
@@ -875,10 +1125,7 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
                     ? const SizedBox(
                         width: 14,
                         height: 14,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: Colors.white,
-                        ),
+                        child: CircularProgressIndicator(strokeWidth: 2),
                       )
                     : const Icon(Icons.download_outlined, size: 16),
                 label: Text(_exporting ? 'Exporting...' : 'Export CSV'),
@@ -891,7 +1138,7 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
                   ref.invalidate(extractionQuestionsProvider(areaId));
                   ref.invalidate(paperQuestionAnswersProvider(areaId));
                 },
-                icon: const Icon(Icons.refresh),
+                icon: const Icon(Icons.refresh_rounded),
               ),
             ],
           ),
@@ -900,11 +1147,27 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
         Expanded(
           child: widget.papers.isEmpty
               ? Center(
-                  child: Text(
-                    'No papers match the current priority filter.',
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Text(
+                        'No papers match the current filter.',
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: skimColors.subtleText,
+                        ),
+                      ),
+                      if (widget.hasActiveFilter) ...<Widget>[
+                        const SizedBox(height: 12),
+                        OutlinedButton.icon(
+                          onPressed: widget.onResetFilters,
+                          icon: const Icon(
+                            Icons.filter_alt_off_outlined,
+                            size: 16,
+                          ),
+                          label: const Text('Clear filters'),
+                        ),
+                      ],
+                    ],
                   ),
                 )
               : activeQuestions.isEmpty
@@ -914,7 +1177,7 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
                         child: Text(
                           'No active extraction columns yet. Open Areas → Questions to add per-paper table columns.',
                           style: theme.textTheme.bodyMedium?.copyWith(
-                            color: theme.colorScheme.onSurfaceVariant,
+                            color: skimColors.subtleText,
                           ),
                           textAlign: TextAlign.center,
                         ),
@@ -932,12 +1195,24 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
                             controller: _horizontalController,
                             scrollDirection: Axis.horizontal,
                             child: DataTable(
-                              dataRowMinHeight: 56,
-                              dataRowMaxHeight: 92,
+                              dataRowMinHeight: 58,
+                              dataRowMaxHeight: 96,
                               columnSpacing: 20,
+                              dividerThickness: 1,
+                              border: TableBorder(
+                                horizontalInside: BorderSide(
+                                  color: skimColors.border,
+                                ),
+                                bottom: BorderSide(color: skimColors.border),
+                              ),
                               headingRowColor: WidgetStatePropertyAll<Color>(
-                                theme.colorScheme.surfaceContainerHighest
-                                    .withValues(alpha: 0.45),
+                                skimColors.elevatedBg,
+                              ),
+                              headingTextStyle:
+                                  theme.textTheme.labelMedium?.copyWith(
+                                color: theme.colorScheme.onSurface,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 0.3,
                               ),
                               columns: <DataColumn>[
                                 const DataColumn(label: Text('Priority')),
@@ -957,10 +1232,13 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
                                   ),
                               ],
                               rows: <DataRow>[
-                                for (final paper in widget.papers)
+                                for (int i = 0; i < widget.papers.length; i++)
                                   _buildRow(
                                     theme: theme,
-                                    paper: paper,
+                                    skimColors: skimColors,
+                                    isDark: isDark,
+                                    rowIndex: i,
+                                    paper: widget.papers[i],
                                     questions: activeQuestions,
                                     answerLookup: answerLookup,
                                   ),
@@ -977,24 +1255,47 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
 
   DataRow _buildRow({
     required ThemeData theme,
+    required SkimColors skimColors,
+    required bool isDark,
+    required int rowIndex,
     required IncludedPaperItem paper,
     required List<AreaExtractionQuestion> questions,
     required Map<String, PaperQuestionAnswer> answerLookup,
   }) {
     final work = paper.work;
     final publishedAt = work?.publishedAt;
-    final yearText =
-        publishedAt != null ? publishedAt.year.toString() : null;
+    final yearText = publishedAt != null ? publishedAt.year.toString() : null;
     final isSeed = paper.isPriority1;
     final isToggling =
         widget.togglingCandidateIds.contains(paper.candidate.id);
+    final copyInfo = _copyableIdentifier(work);
+
+    final baseRowColor = isSeed
+        ? Color.alphaBlend(
+            skimColors.defer.withValues(alpha: isDark ? 0.08 : 0.06),
+            skimColors.cardBg,
+          )
+        : rowIndex.isOdd
+            ? Color.alphaBlend(
+                skimColors.elevatedBg.withValues(alpha: isDark ? 0.45 : 0.55),
+                skimColors.cardBg,
+              )
+            : skimColors.cardBg;
+
+    final hoverRowColor = Color.alphaBlend(
+      theme.colorScheme.primary.withValues(alpha: isDark ? 0.10 : 0.06),
+      skimColors.cardBg,
+    );
 
     return DataRow(
-      color: isSeed
-          ? WidgetStatePropertyAll<Color>(
-              _seedGold.withValues(alpha: 0.06),
-            )
-          : null,
+      color: WidgetStateProperty.resolveWith<Color?>(
+        (Set<WidgetState> states) {
+          if (states.contains(WidgetState.hovered)) {
+            return hoverRowColor;
+          }
+          return baseRowColor;
+        },
+      ),
       cells: <DataCell>[
         DataCell(
           Row(
@@ -1018,16 +1319,16 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
                         isSeed
                             ? Icons.star_rounded
                             : Icons.star_border_rounded,
-                        color: isSeed
-                            ? _seedGold
-                            : theme.colorScheme.onSurfaceVariant,
+                        color:
+                            isSeed ? skimColors.defer : skimColors.subtleText,
                         size: 20,
                       ),
               ),
               Text(
                 isSeed ? 'P1' : 'P2',
                 style: theme.textTheme.labelMedium?.copyWith(
-                  color: isSeed ? _seedGold : theme.colorScheme.onSurfaceVariant,
+                  color: isSeed ? skimColors.defer : skimColors.subtleText,
+                  fontFamily: SkimTheme.monoFontFamily,
                   fontWeight: FontWeight.w700,
                 ),
               ),
@@ -1035,44 +1336,73 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
           ),
         ),
         DataCell(
-          InkWell(
-            onTap: () => widget.onOpenPaper(paper),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 280),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 6),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      work?.title ?? 'Untitled paper',
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                        color: theme.colorScheme.primary,
-                        fontWeight: FontWeight.w600,
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 300),
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: InkWell(
+                    borderRadius: const BorderRadius.all(Radius.circular(6)),
+                    onTap: () => widget.onOpenPaper(paper),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 6),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            work?.title ?? 'Untitled paper',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              color: theme.colorScheme.primary,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            <String>[
+                              work?.formattedAuthors ?? 'Unknown authors',
+                              if (yearText != null) yearText,
+                            ].join(' · '),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodySmall,
+                          ),
+                        ],
                       ),
                     ),
-                    const SizedBox(height: 2),
-                    Text(
-                      <String>[
-                        work?.formattedAuthors ?? 'Unknown authors',
-                        if (yearText != null) yearText,
-                      ].join(' · '),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodySmall,
-                    ),
-                  ],
+                  ),
                 ),
-              ),
+                if (copyInfo != null)
+                  IconButton(
+                    tooltip: 'Copy ${copyInfo.label}',
+                    visualDensity: VisualDensity.compact,
+                    constraints: const BoxConstraints(
+                      minWidth: 28,
+                      minHeight: 28,
+                    ),
+                    padding: EdgeInsets.zero,
+                    onPressed: () => _copyToClipboard(
+                      context,
+                      value: copyInfo.value,
+                      label: copyInfo.label,
+                    ),
+                    icon: Icon(
+                      Icons.link_rounded,
+                      size: 16,
+                      color: skimColors.subtleText,
+                    ),
+                  ),
+              ],
             ),
           ),
         ),
         for (final question in questions)
           _buildAnswerCell(
             theme: theme,
+            skimColors: skimColors,
+            isDark: isDark,
             paper: paper,
             question: question,
             answer: answerLookup['${paper.workId}::${question.id}'],
@@ -1083,6 +1413,8 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
 
   DataCell _buildAnswerCell({
     required ThemeData theme,
+    required SkimColors skimColors,
+    required bool isDark,
     required IncludedPaperItem paper,
     required AreaExtractionQuestion question,
     required PaperQuestionAnswer? answer,
@@ -1094,45 +1426,61 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
           child: Text(
             '—',
             style: theme.textTheme.bodySmall?.copyWith(
-              color: theme.colorScheme.onSurfaceVariant,
+              color: skimColors.subtleText,
             ),
           ),
         ),
       );
     }
 
-    final confidenceColor = _confidenceColor(answer.confidence);
+    final confidenceColor = _confidenceColor(answer.confidence, skimColors);
+    final shortConf = _confidenceShortBadge(answer.confidence);
+    final isNotStated = answer.confidence.toLowerCase() == 'not_stated';
+
     return DataCell(
       ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 250),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Padding(
-              padding: const EdgeInsets.only(top: 5, right: 6),
-              child: Container(
-                width: 7,
-                height: 7,
+        constraints: const BoxConstraints(maxWidth: 255),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
                 decoration: BoxDecoration(
-                  color: confidenceColor,
-                  shape: BoxShape.circle,
+                  color: confidenceColor.withValues(alpha: isDark ? 0.18 : 0.12),
+                  borderRadius: const BorderRadius.all(Radius.circular(4)),
+                  border: Border.all(
+                    color: confidenceColor.withValues(
+                      alpha: isDark ? 0.38 : 0.28,
+                    ),
+                  ),
+                ),
+                child: Text(
+                  shortConf,
+                  style: TextStyle(
+                    color: confidenceColor,
+                    fontFamily: SkimTheme.monoFontFamily,
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.4,
+                  ),
                 ),
               ),
-            ),
-            Flexible(
-              child: Text(
+              const SizedBox(height: 4),
+              Text(
                 answer.answerText,
-                maxLines: 3,
+                maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: theme.textTheme.bodySmall?.copyWith(
-                  color: answer.confidence == 'not_stated'
-                      ? theme.colorScheme.onSurfaceVariant
+                  color: isNotStated
+                      ? skimColors.subtleText
                       : theme.colorScheme.onSurface,
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
       onTap: () => _showAnswerDialog(
@@ -1143,19 +1491,30 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
     );
   }
 
-  Color _confidenceColor(String confidence) {
+  Color _confidenceColor(String confidence, SkimColors skimColors) {
     return switch (confidence.toLowerCase()) {
-      'high' => SkimTheme.includeGreen,
-      'not_stated' => const Color(0xFF94A3B8),
-      _ => SkimTheme.seedTeal,
+      'high' => skimColors.include,
+      'low' => skimColors.defer,
+      'not_stated' => skimColors.neutral,
+      _ => skimColors.info,
     };
   }
 
   String _confidenceLabel(String confidence) {
     return switch (confidence.toLowerCase()) {
       'high' => 'High',
+      'low' => 'Low',
       'not_stated' => 'Not stated',
       _ => 'Medium',
+    };
+  }
+
+  String _confidenceShortBadge(String confidence) {
+    return switch (confidence.toLowerCase()) {
+      'high' => 'HIGH',
+      'low' => 'LOW',
+      'not_stated' => 'NOT STATED',
+      _ => 'MED',
     };
   }
 }

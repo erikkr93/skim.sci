@@ -1,5 +1,6 @@
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -10,36 +11,121 @@ import '../providers/skim_providers.dart';
 import '../theme/skim_theme.dart';
 import '../widgets/status_badges.dart';
 
-/// Full-page route wrapper for mobile viewports.
+String _formatAcademicCitation(Work? work) {
+  if (work == null) return 'Untitled paper';
+  final parts = <String>[];
+  final year = work.publishedAt?.year;
+  final authorPart = year != null
+      ? '${work.formattedAuthors} ($year).'
+      : '${work.formattedAuthors}.';
+  parts.add(authorPart);
+  parts.add('${work.title.trim()}.');
+  final venue = work.venue?.trim();
+  if (venue != null && venue.isNotEmpty) {
+    parts.add('$venue.');
+  }
+  final rawDoi = work.doi?.trim();
+  if (rawDoi != null && rawDoi.isNotEmpty) {
+    final clean = rawDoi.replaceFirst(RegExp(r'^https?://doi\.org/'), '');
+    parts.add('https://doi.org/$clean');
+  } else if (work.arxivId != null && work.arxivId!.trim().isNotEmpty) {
+    parts.add('arXiv:${work.arxivId!.trim()}');
+  } else if (work.primaryUrl != null) {
+    parts.add(work.primaryUrl.toString());
+  }
+  return parts.join(' ');
+}
+
+({String value, String buttonLabel, String toastLabel})? _copyableDoiOrUrl(
+  Work? work,
+) {
+  if (work == null) return null;
+  final rawDoi = work.doi?.trim();
+  if (rawDoi != null && rawDoi.isNotEmpty) {
+    final clean = rawDoi.replaceFirst(RegExp(r'^https?://doi\.org/'), '');
+    return (
+      value: 'https://doi.org/$clean',
+      buttonLabel: 'Copy DOI',
+      toastLabel: 'DOI',
+    );
+  }
+  final rawArxiv = work.arxivId?.trim();
+  if (rawArxiv != null && rawArxiv.isNotEmpty) {
+    return (
+      value: 'https://arxiv.org/abs/$rawArxiv',
+      buttonLabel: 'Copy arXiv',
+      toastLabel: 'arXiv URL',
+    );
+  }
+  final primary = work.primaryUrl;
+  if (primary != null) {
+    return (
+      value: primary.toString(),
+      buttonLabel: 'Copy URL',
+      toastLabel: 'URL',
+    );
+  }
+  return null;
+}
+
+/// Full-page route wrapper for mobile viewports and table row drill-downs.
 class PaperDetailScreen extends StatelessWidget {
   const PaperDetailScreen({super.key, required this.item});
 
   final IncludedPaperItem item;
 
+  Future<void> _copyCitation(BuildContext context) async {
+    final citation = _formatAcademicCitation(item.work);
+    await Clipboard.setData(ClipboardData(text: citation));
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(
+        const SnackBar(
+          duration: Duration(seconds: 2),
+          content: Text('Citation copied to clipboard.'),
+        ),
+      );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Paper analysis')),
-      body: PaperDetailPane(item: item),
+      appBar: AppBar(
+        title: const Text('Paper analysis'),
+        actions: <Widget>[
+          IconButton(
+            tooltip: 'Copy citation',
+            onPressed: () => _copyCitation(context),
+            icon: const Icon(Icons.format_quote_rounded),
+          ),
+          const SizedBox(width: 4),
+        ],
+      ),
+      body: PaperDetailPane(item: item, isPushedRoute: true),
     );
   }
 }
 
 /// Reusable detail panel rendered inline on desktop split-view and pushed on mobile.
 class PaperDetailPane extends ConsumerStatefulWidget {
-  const PaperDetailPane({super.key, required this.item});
+  const PaperDetailPane({
+    super.key,
+    required this.item,
+    this.isPushedRoute = false,
+  });
 
   final IncludedPaperItem item;
+  final bool isPushedRoute;
 
   @override
   ConsumerState<PaperDetailPane> createState() => _PaperDetailPaneState();
 }
 
-const Color _seedGold = Color(0xFFD97706);
-
 class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
   bool _uploadingPdf = false;
   bool _togglingPriority = false;
+  bool _returningToTriage = false;
   int? _priorityOverride;
 
   @override
@@ -89,6 +175,59 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
         setState(() => _togglingPriority = false);
       }
     }
+  }
+
+  Future<void> _returnToTriage() async {
+    if (_returningToTriage) return;
+    setState(() => _returningToTriage = true);
+    try {
+      await ref.read(skimRepositoryProvider).updateCandidateDecision(
+            candidateId: widget.item.candidate.id,
+            decision: CandidateDecision.pending,
+          );
+      ref.invalidate(includedPapersProvider(widget.item.areaId));
+      ref.invalidate(triageCandidatesProvider(widget.item.areaId));
+      if (_isPriority1) {
+        ref.invalidate(seedPapersProvider(widget.item.areaId));
+      }
+      if (ref.read(selectedPaperWorkIdProvider) == widget.item.workId) {
+        ref.read(selectedPaperWorkIdProvider.notifier).state = null;
+      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(
+          const SnackBar(
+            duration: Duration(seconds: 2),
+            content: Text('Moved paper back to Triage queue.'),
+          ),
+        );
+      if (widget.isPushedRoute && Navigator.of(context).canPop()) {
+        Navigator.of(context).pop();
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not move paper to triage: $e')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _returningToTriage = false);
+      }
+    }
+  }
+
+  Future<void> _copyText(String text, String message) async {
+    await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 2),
+          content: Text(message),
+        ),
+      );
   }
 
   Future<void> _openUrl(Uri uri) async {
@@ -157,21 +296,59 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
     }
   }
 
+  void _handleSelectRelatedWork(String targetId) {
+    final includedItems =
+        ref.read(includedPapersProvider(widget.item.areaId)).valueOrNull ??
+            const <IncludedPaperItem>[];
+    IncludedPaperItem? matched;
+    for (final candidate in includedItems) {
+      if (candidate.workId == targetId) {
+        matched = candidate;
+        break;
+      }
+    }
+
+    if (matched == null) {
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(
+          const SnackBar(
+            duration: Duration(seconds: 2),
+            content: Text('Related paper is not in your Included list yet.'),
+          ),
+        );
+      return;
+    }
+
+    ref.read(selectedPaperWorkIdProvider.notifier).state = targetId;
+    if (widget.isPushedRoute) {
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (BuildContext _) => PaperDetailScreen(item: matched!),
+        ),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final skimColors = SkimColors.of(context);
     final item = widget.item;
     final work = item.work;
     final analysis = item.analysis;
-    final structured = analysis?.findingsStructured ?? const FindingsStructured();
+    final structured =
+        analysis?.findingsStructured ?? const FindingsStructured();
     final primaryUrl = work?.primaryUrl;
+    final copyableId = _copyableDoiOrUrl(work);
     final publishedAt = work?.publishedAt;
     final published =
         publishedAt != null ? DateFormat.yMMMd().format(publishedAt) : null;
     final venue = work?.venue;
     final abstractText = work?.abstractText;
-    final failedError =
-        analysis?.status == AnalysisStatus.failed ? analysis?.errorMessage : null;
+    final failedError = analysis?.status == AnalysisStatus.failed
+        ? analysis?.errorMessage
+        : null;
     final findingsSummary = analysis?.mainFindingsSummary;
     final frontierSummary = analysis?.frontierMovementSummary;
     final methodsTags = analysis?.methodsTags ?? const <String>[];
@@ -189,140 +366,221 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
         ref.watch(paperQuestionAnswersProvider(item.areaId));
     final isSeed = _isPriority1;
 
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(24),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 820),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Wrap(
-                spacing: 8,
-                runSpacing: 6,
-                children: <Widget>[
-                  StatusPill(
-                    label: isSeed ? 'P1 Seed' : 'Priority 2',
-                    color: isSeed ? _seedGold : const Color(0xFF64748B),
-                    icon: isSeed ? Icons.star_rounded : Icons.label_outline,
-                    compact: false,
-                  ),
-                  AnalysisStatusBadge(status: item.analysisStatus, compact: false),
-                  AnalysisDepthBadge(depth: item.analysisDepth, compact: false),
-                  if (analysis?.noveltyScore != null)
-                    ScoreBadge(label: 'Novelty', score: analysis!.noveltyScore!),
-                  if (work != null)
+    final identifierTokens = <String>[
+      if (work?.doi != null && work!.doi!.trim().isNotEmpty)
+        'DOI: ${work.doi!.trim().replaceFirst(RegExp(r'^https?://doi\.org/'), '')}',
+      if (work?.arxivId != null && work!.arxivId!.trim().isNotEmpty)
+        'arXiv: ${work.arxivId!.trim()}',
+      if (work?.pmid != null && work!.pmid!.trim().isNotEmpty)
+        'PMID: ${work.pmid!.trim()}',
+    ];
+
+    return SelectionArea(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(24),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 820),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: <Widget>[
                     StatusPill(
-                      label: work.fulltextSource.label,
-                      color: const Color(0xFF475569),
+                      label: isSeed ? 'P1 Seed' : 'Priority 2',
+                      color: isSeed ? skimColors.defer : skimColors.neutral,
+                      icon: isSeed ? Icons.star_rounded : Icons.label_outline,
                       compact: false,
                     ),
-                ],
-              ),
-              const SizedBox(height: 14),
-              Text(
-                work?.title ?? 'Untitled paper',
-                style: theme.textTheme.headlineSmall,
-              ),
-              const SizedBox(height: 8),
-              Text(
-                work?.formattedAuthors ?? 'Unknown authors',
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
+                    AnalysisStatusBadge(
+                      status: item.analysisStatus,
+                      compact: false,
+                    ),
+                    AnalysisDepthBadge(
+                      depth: item.analysisDepth,
+                      compact: false,
+                    ),
+                    if (analysis?.noveltyScore != null)
+                      ScoreBadge(
+                        label: 'Novelty',
+                        score: analysis!.noveltyScore!,
+                      ),
+                    if (work != null)
+                      StatusPill(
+                        label: work.fulltextSource.label,
+                        color: work.fulltextSource == FulltextSource.none
+                            ? skimColors.neutral
+                            : skimColors.info,
+                        compact: false,
+                      ),
+                  ],
                 ),
-              ),
-              if ((venue != null && venue.isNotEmpty) ||
-                  published != null) ...<Widget>[
-                const SizedBox(height: 4),
+                const SizedBox(height: 14),
                 Text(
-                  <String>[
-                    if (venue != null && venue.isNotEmpty) venue,
-                    if (published != null) published,
-                  ].join('  ·  '),
-                  style: theme.textTheme.bodySmall,
+                  work?.title ?? 'Untitled paper',
+                  style: theme.textTheme.headlineSmall,
                 ),
-              ],
-              const SizedBox(height: 16),
-              Wrap(
-                spacing: 10,
-                runSpacing: 8,
-                children: <Widget>[
-                  OutlinedButton.icon(
-                    onPressed: _togglingPriority ? null : _togglePriority,
-                    style: isSeed
-                        ? OutlinedButton.styleFrom(
-                            foregroundColor: _seedGold,
-                            side: BorderSide(
-                              color: _seedGold.withValues(alpha: 0.6),
-                            ),
-                          )
-                        : null,
-                    icon: _togglingPriority
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : Icon(
-                            isSeed
-                                ? Icons.star_rounded
-                                : Icons.star_border_rounded,
-                            size: 18,
-                          ),
-                    label: Text(
-                      isSeed ? 'Seed (P1) · Demote to P2' : 'Promote to Seed (P1)',
+                const SizedBox(height: 8),
+                Text(
+                  work?.formattedAuthors ?? 'Unknown authors',
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: skimColors.subtleText,
+                  ),
+                ),
+                if ((venue != null && venue.isNotEmpty) ||
+                    published != null) ...<Widget>[
+                  const SizedBox(height: 4),
+                  Text(
+                    <String>[
+                      if (venue != null && venue.isNotEmpty) venue,
+                      if (published != null) published,
+                    ].join('  ·  '),
+                    style: theme.textTheme.bodySmall,
+                  ),
+                ],
+                if (identifierTokens.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 6),
+                  Text(
+                    identifierTokens.join('   ·   '),
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      fontFamily: SkimTheme.monoFontFamily,
+                      color: skimColors.subtleText,
                     ),
                   ),
-                  if (primaryUrl != null)
-                    FilledButton.tonalIcon(
-                      onPressed: () => _openUrl(primaryUrl),
-                      icon: const Icon(Icons.open_in_new, size: 18),
+                ],
+                const SizedBox(height: 16),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: <Widget>[
+                    OutlinedButton.icon(
+                      onPressed: _togglingPriority ? null : _togglePriority,
+                      style: isSeed
+                          ? OutlinedButton.styleFrom(
+                              foregroundColor: skimColors.defer,
+                              side: BorderSide(
+                                color:
+                                    skimColors.defer.withValues(alpha: 0.55),
+                              ),
+                            )
+                          : null,
+                      icon: _togglingPriority
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : Icon(
+                              isSeed
+                                  ? Icons.star_rounded
+                                  : Icons.star_border_rounded,
+                              size: 18,
+                            ),
                       label: Text(
-                        work?.doi != null
-                            ? 'Open DOI'
-                            : work?.arxivId != null
-                                ? 'Open arXiv'
-                                : 'Open OA URL',
+                        isSeed
+                            ? 'Seed (P1) · Demote to P2'
+                            : 'Promote to Seed (P1)',
                       ),
                     ),
-                  OutlinedButton.icon(
-                    onPressed: _uploadingPdf ? null : _attachPdf,
-                    icon: _uploadingPdf
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.upload_file_outlined, size: 18),
-                    label: Text(_uploadingPdf ? 'Uploading...' : 'Attach PDF'),
+                    if (primaryUrl != null)
+                      FilledButton.tonalIcon(
+                        onPressed: () => _openUrl(primaryUrl),
+                        icon: const Icon(Icons.open_in_new_rounded, size: 18),
+                        label: Text(
+                          work?.doi != null
+                              ? 'Open DOI'
+                              : work?.arxivId != null
+                                  ? 'Open arXiv'
+                                  : 'Open OA URL',
+                        ),
+                      ),
+                    OutlinedButton.icon(
+                      onPressed: () => _copyText(
+                        _formatAcademicCitation(work),
+                        'Citation copied to clipboard.',
+                      ),
+                      icon: const Icon(Icons.format_quote_rounded, size: 18),
+                      label: const Text('Copy citation'),
+                    ),
+                    if (copyableId != null)
+                      OutlinedButton.icon(
+                        onPressed: () => _copyText(
+                          copyableId.value,
+                          'Copied ${copyableId.toastLabel}: ${copyableId.value}',
+                        ),
+                        icon: const Icon(Icons.link_rounded, size: 18),
+                        label: Text(copyableId.buttonLabel),
+                      ),
+                    OutlinedButton.icon(
+                      onPressed: _uploadingPdf ? null : _attachPdf,
+                      icon: _uploadingPdf
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.upload_file_outlined, size: 18),
+                      label:
+                          Text(_uploadingPdf ? 'Uploading...' : 'Attach PDF'),
+                    ),
+                    TextButton.icon(
+                      onPressed: _returningToTriage ? null : _returnToTriage,
+                      style: TextButton.styleFrom(
+                        foregroundColor: skimColors.subtleText,
+                      ),
+                      icon: _returningToTriage
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.replay_rounded, size: 16),
+                      label: const Text('Return to triage'),
+                    ),
+                  ],
+                ),
+                if (failedError != null) ...<Widget>[
+                  const SizedBox(height: 18),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: theme.colorScheme.errorContainer,
+                      borderRadius: const BorderRadius.all(
+                        Radius.circular(12),
+                      ),
+                      border: Border.all(
+                        color: skimColors.exclude.withValues(alpha: 0.4),
+                      ),
+                    ),
+                    child: Text(
+                      'Analysis failed: $failedError',
+                      style: TextStyle(
+                        color: theme.colorScheme.onErrorContainer,
+                      ),
+                    ),
                   ),
                 ],
-              ),
-              if (failedError != null) ...<Widget>[
-                const SizedBox(height: 18),
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: theme.colorScheme.errorContainer,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Text(
-                    'Analysis failed: $failedError',
-                    style: TextStyle(color: theme.colorScheme.onErrorContainer),
-                  ),
-                ),
-              ],
-              if (analysis?.status == AnalysisStatus.queued ||
-                  analysis?.status == AnalysisStatus.processing ||
-                  analysis == null) ...<Widget>[
-                const SizedBox(height: 18),
-                Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(18),
+                if (analysis?.status == AnalysisStatus.queued ||
+                    analysis?.status == AnalysisStatus.processing ||
+                    analysis == null) ...<Widget>[
+                  const SizedBox(height: 18),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: skimColors.elevatedBg,
+                      borderRadius: const BorderRadius.all(
+                        Radius.circular(14),
+                      ),
+                      border: Border.all(color: skimColors.border),
+                    ),
                     child: Row(
                       children: <Widget>[
-                        const Icon(Icons.schedule, color: SkimTheme.seedTeal),
+                        Icon(Icons.schedule_rounded, color: skimColors.info),
                         const SizedBox(width: 12),
                         Expanded(
                           child: Text(
@@ -335,214 +593,248 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                       ],
                     ),
                   ),
-                ),
-              ],
-              if (findingsSummary != null &&
-                  findingsSummary.trim().isNotEmpty) ...<Widget>[
-                const SizedBox(height: 22),
-                _SectionCard(
-                  title: 'Main findings',
-                  icon: Icons.summarize_outlined,
-                  child: Text(
-                    findingsSummary,
-                    style: theme.textTheme.bodyLarge,
+                ],
+                if (findingsSummary != null &&
+                    findingsSummary.trim().isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 22),
+                  _SectionCard(
+                    title: 'Main findings',
+                    icon: Icons.summarize_outlined,
+                    trailing: IconButton(
+                      tooltip: 'Copy main findings',
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () => _copyText(
+                        findingsSummary,
+                        'Main findings copied to clipboard.',
+                      ),
+                      icon: Icon(
+                        Icons.content_copy_rounded,
+                        size: 16,
+                        color: skimColors.subtleText,
+                      ),
+                    ),
+                    child: Text(
+                      findingsSummary,
+                      style: theme.textTheme.bodyLarge,
+                    ),
                   ),
-                ),
-              ],
-              if (!structured.isEmpty) ...<Widget>[
-                const SizedBox(height: 16),
-                _SectionCard(
-                  title: 'Structured synthesis',
-                  icon: Icons.science_outlined,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      if (structured.evidenceStrength != null) ...<Widget>[
-                        Row(
-                          children: <Widget>[
-                            Text(
-                              'Evidence strength: ',
-                              style: theme.textTheme.labelLarge,
+                ],
+                if (!structured.isEmpty) ...<Widget>[
+                  const SizedBox(height: 16),
+                  _SectionCard(
+                    title: 'Structured synthesis',
+                    icon: Icons.science_outlined,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        if (structured.evidenceStrength != null) ...<Widget>[
+                          Row(
+                            children: <Widget>[
+                              Text(
+                                'Evidence strength: ',
+                                style: theme.textTheme.labelLarge,
+                              ),
+                              StatusPill(
+                                label: structured.evidenceStrength!,
+                                color: _evidenceColor(
+                                  structured.evidenceStrength!,
+                                  skimColors,
+                                ),
+                                compact: true,
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 14),
+                        ],
+                        if (structured.coreClaim != null) ...<Widget>[
+                          _LabeledParagraph(
+                            label: 'CORE CLAIM',
+                            text: structured.coreClaim!,
+                            highlighted: true,
+                          ),
+                          const SizedBox(height: 14),
+                        ],
+                        if (structured.methodology != null) ...<Widget>[
+                          _LabeledParagraph(
+                            label: 'METHODOLOGY',
+                            text: structured.methodology!,
+                          ),
+                          const SizedBox(height: 14),
+                        ],
+                        if (structured.keyResults.isNotEmpty) ...<Widget>[
+                          _BulletList(
+                            label: 'KEY RESULTS',
+                            items: structured.keyResults,
+                            bulletColor: theme.colorScheme.primary,
+                          ),
+                          const SizedBox(height: 14),
+                        ],
+                        if (structured.limitations.isNotEmpty) ...<Widget>[
+                          _BulletList(
+                            label: 'LIMITATIONS',
+                            items: structured.limitations,
+                            bulletColor: skimColors.defer,
+                          ),
+                          const SizedBox(height: 14),
+                        ],
+                        if (structured.groundingQuotes.isNotEmpty) ...<Widget>[
+                          Text(
+                            'GROUNDING QUOTES',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              fontFamily: SkimTheme.monoFontFamily,
+                              color: skimColors.subtleText,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 0.8,
                             ),
-                            StatusPill(
-                              label: structured.evidenceStrength!,
-                              color: _evidenceColor(structured.evidenceStrength!),
-                              compact: true,
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 12),
-                      ],
-                      if (structured.coreClaim != null) ...<Widget>[
-                        _LabeledParagraph(
-                          label: 'Core claim',
-                          text: structured.coreClaim!,
-                        ),
-                        const SizedBox(height: 12),
-                      ],
-                      if (structured.methodology != null) ...<Widget>[
-                        _LabeledParagraph(
-                          label: 'Methodology',
-                          text: structured.methodology!,
-                        ),
-                        const SizedBox(height: 12),
-                      ],
-                      if (structured.keyResults.isNotEmpty) ...<Widget>[
-                        _BulletList(
-                          label: 'Key results',
-                          items: structured.keyResults,
-                        ),
-                        const SizedBox(height: 12),
-                      ],
-                      if (structured.limitations.isNotEmpty) ...<Widget>[
-                        _BulletList(
-                          label: 'Limitations',
-                          items: structured.limitations,
-                        ),
-                        const SizedBox(height: 12),
-                      ],
-                      if (structured.groundingQuotes.isNotEmpty) ...<Widget>[
-                        Text(
-                          'Grounding quotes',
-                          style: theme.textTheme.labelLarge,
-                        ),
-                        const SizedBox(height: 6),
-                        for (final quote in structured.groundingQuotes)
-                          Container(
-                            width: double.infinity,
-                            margin: const EdgeInsets.only(bottom: 8),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 10,
-                            ),
-                            decoration: BoxDecoration(
-                              color: theme.colorScheme.surfaceContainerHighest
-                                  .withValues(alpha: 0.55),
-                              borderRadius: BorderRadius.circular(8),
-                              border: const Border(
-                                left: BorderSide(
-                                  color: SkimTheme.seedTeal,
-                                  width: 3,
+                          ),
+                          const SizedBox(height: 8),
+                          for (final quote in structured.groundingQuotes)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 8),
+                              child: _QuoteCallout(
+                                quote: quote,
+                                accentColor: theme.colorScheme.primary,
+                                onCopy: () => _copyText(
+                                  '"$quote"',
+                                  'Quote copied to clipboard.',
                                 ),
                               ),
                             ),
-                            child: Text(
-                              '"$quote"',
-                              style: theme.textTheme.bodyMedium?.copyWith(
-                                fontStyle: FontStyle.italic,
-                              ),
-                            ),
-                          ),
+                        ],
                       ],
-                    ],
-                  ),
-                ),
-              ],
-              if (methodsTags.isNotEmpty || datasetsTags.isNotEmpty) ...<Widget>[
-                const SizedBox(height: 16),
-                _SectionCard(
-                  title: 'Methods & datasets',
-                  icon: Icons.label_outline,
-                  child: Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: <Widget>[
-                      for (final tag in methodsTags)
-                        Chip(
-                          avatar: const Icon(Icons.build_outlined, size: 14),
-                          label: Text(tag),
-                        ),
-                      for (final ds in datasetsTags)
-                        Chip(
-                          avatar: const Icon(Icons.dataset_outlined, size: 14),
-                          label: Text(ds),
-                        ),
-                    ],
-                  ),
-                ),
-              ],
-              if (frontierSummary != null &&
-                  frontierSummary.trim().isNotEmpty) ...<Widget>[
-                const SizedBox(height: 16),
-                _SectionCard(
-                  title: 'Frontier movement',
-                  icon: Icons.explore_outlined,
-                  child: Text(
-                    frontierSummary,
-                    style: theme.textTheme.bodyLarge,
-                  ),
-                ),
-              ],
-              const SizedBox(height: 16),
-              _SectionCard(
-                title: 'Extracted table answers',
-                icon: Icons.table_chart_outlined,
-                child: _buildExtractedAnswersSection(
-                  theme: theme,
-                  workId: item.workId,
-                  questionsAsync: extractionQuestionsAsync,
-                  answersAsync: questionAnswersAsync,
-                ),
-              ),
-              const SizedBox(height: 16),
-              _SectionCard(
-                title: 'Related papers in this area',
-                icon: Icons.hub_outlined,
-                child: relationsAsync.when(
-                  loading: () => const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 12),
-                    child: Center(child: CircularProgressIndicator()),
-                  ),
-                  error: (Object e, StackTrace _) => Text(
-                    'Could not load relations: $e',
-                    style: theme.textTheme.bodySmall,
-                  ),
-                  data: (List<PaperRelation> relations) {
-                    if (relations.isEmpty) {
-                      return Text(
-                        'No lineage edges recorded for this paper yet.',
-                        style: theme.textTheme.bodySmall,
-                      );
-                    }
-                    return Column(
-                      children: <Widget>[
-                        for (final rel in relations)
-                          _RelationTile(
-                            relation: rel,
-                            currentWorkId: item.workId,
-                            onSelectWork: (String targetId) {
-                              ref
-                                  .read(selectedPaperWorkIdProvider.notifier)
-                                  .state = targetId;
-                            },
-                          ),
-                      ],
-                    );
-                  },
-                ),
-              ),
-              if (abstractText != null &&
-                  abstractText.trim().isNotEmpty) ...<Widget>[
-                const SizedBox(height: 16),
-                _SectionCard(
-                  title: 'Abstract',
-                  icon: Icons.article_outlined,
-                  child: Text(
-                    abstractText,
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
                     ),
                   ),
+                ],
+                if (methodsTags.isNotEmpty ||
+                    datasetsTags.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 16),
+                  _SectionCard(
+                    title: 'Methods & datasets',
+                    icon: Icons.label_outline,
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: <Widget>[
+                        for (final tag in methodsTags)
+                          Chip(
+                            backgroundColor: skimColors.elevatedBg,
+                            side: BorderSide(color: skimColors.border),
+                            avatar: Icon(
+                              Icons.build_outlined,
+                              size: 14,
+                              color: theme.colorScheme.primary,
+                            ),
+                            label: Text(tag),
+                          ),
+                        for (final ds in datasetsTags)
+                          Chip(
+                            backgroundColor: skimColors.elevatedBg,
+                            side: BorderSide(color: skimColors.border),
+                            avatar: Icon(
+                              Icons.dataset_outlined,
+                              size: 14,
+                              color: skimColors.frontier,
+                            ),
+                            label: Text(ds),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+                if (frontierSummary != null &&
+                    frontierSummary.trim().isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 16),
+                  _SectionCard(
+                    title: 'Frontier movement',
+                    icon: Icons.explore_outlined,
+                    accentColor: skimColors.frontier,
+                    child: Text(
+                      frontierSummary,
+                      style: theme.textTheme.bodyLarge,
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 16),
+                _SectionCard(
+                  title: 'Extracted table answers',
+                  icon: Icons.table_chart_outlined,
+                  child: _buildExtractedAnswersSection(
+                    theme: theme,
+                    skimColors: skimColors,
+                    workId: item.workId,
+                    questionsAsync: extractionQuestionsAsync,
+                    answersAsync: questionAnswersAsync,
+                  ),
                 ),
-              ],
-              if (modelUsed != null) ...<Widget>[
-                const SizedBox(height: 12),
-                Text(
-                  'Analyzed with $modelUsed',
-                  style: theme.textTheme.bodySmall,
+                const SizedBox(height: 16),
+                _SectionCard(
+                  title: 'Related papers in this area',
+                  icon: Icons.hub_outlined,
+                  child: relationsAsync.when(
+                    loading: () => const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 12),
+                      child: Center(child: CircularProgressIndicator()),
+                    ),
+                    error: (Object e, StackTrace _) => Text(
+                      'Could not load relations: $e',
+                      style: theme.textTheme.bodySmall,
+                    ),
+                    data: (List<PaperRelation> relations) {
+                      if (relations.isEmpty) {
+                        return Text(
+                          'No lineage edges recorded for this paper yet.',
+                          style: theme.textTheme.bodySmall,
+                        );
+                      }
+                      return Column(
+                        children: <Widget>[
+                          for (final rel in relations)
+                            _RelationTile(
+                              relation: rel,
+                              currentWorkId: item.workId,
+                              onSelectWork: _handleSelectRelatedWork,
+                            ),
+                        ],
+                      );
+                    },
+                  ),
                 ),
+                if (abstractText != null &&
+                    abstractText.trim().isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 16),
+                  _SectionCard(
+                    title: 'Abstract',
+                    icon: Icons.article_outlined,
+                    child: Text(
+                      abstractText,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        color: skimColors.subtleText,
+                      ),
+                    ),
+                  ),
+                ],
+                if (modelUsed != null) ...<Widget>[
+                  const SizedBox(height: 14),
+                  Row(
+                    children: <Widget>[
+                      Icon(
+                        Icons.memory_rounded,
+                        size: 14,
+                        color: skimColors.subtleText,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        'Analyzed with $modelUsed',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          fontFamily: SkimTheme.monoFontFamily,
+                          color: skimColors.subtleText,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
       ),
@@ -551,6 +843,7 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
 
   Widget _buildExtractedAnswersSection({
     required ThemeData theme,
+    required SkimColors skimColors,
     required String workId,
     required AsyncValue<List<AreaExtractionQuestion>> questionsAsync,
     required AsyncValue<List<PaperQuestionAnswer>> answersAsync,
@@ -599,12 +892,14 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
       if (ans == null) continue;
       final evidenceQuote = ans.evidenceQuote;
       final confidenceColor = switch (ans.confidence.toLowerCase()) {
-        'high' => SkimTheme.includeGreen,
-        'not_stated' => const Color(0xFF64748B),
-        _ => SkimTheme.seedTeal,
+        'high' => skimColors.include,
+        'low' => skimColors.defer,
+        'not_stated' => skimColors.neutral,
+        _ => skimColors.info,
       };
       final confidenceLabel = switch (ans.confidence.toLowerCase()) {
         'high' => 'High',
+        'low' => 'Low',
         'not_stated' => 'Not stated',
         _ => 'Medium',
       };
@@ -639,29 +934,10 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
               if (evidenceQuote != null &&
                   evidenceQuote.trim().isNotEmpty) ...<Widget>[
                 const SizedBox(height: 6),
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 8,
-                  ),
-                  decoration: BoxDecoration(
-                    color: theme.colorScheme.surfaceContainerHighest
-                        .withValues(alpha: 0.5),
-                    borderRadius: BorderRadius.circular(8),
-                    border: const Border(
-                      left: BorderSide(
-                        color: SkimTheme.seedTeal,
-                        width: 3,
-                      ),
-                    ),
-                  ),
-                  child: Text(
-                    '"$evidenceQuote"',
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      fontStyle: FontStyle.italic,
-                    ),
-                  ),
+                _QuoteCallout(
+                  quote: evidenceQuote,
+                  accentColor: skimColors.info,
+                  dense: true,
                 ),
               ],
             ],
@@ -683,11 +959,11 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
     );
   }
 
-  Color _evidenceColor(String strength) {
+  Color _evidenceColor(String strength, SkimColors skimColors) {
     return switch (strength.toLowerCase()) {
-      'strong' => SkimTheme.includeGreen,
-      'moderate' => SkimTheme.seedTeal,
-      _ => SkimTheme.deferAmber,
+      'strong' => skimColors.include,
+      'moderate' => skimColors.info,
+      _ => skimColors.defer,
     };
   }
 }
@@ -697,16 +973,28 @@ class _SectionCard extends StatelessWidget {
     required this.title,
     required this.icon,
     required this.child,
+    this.accentColor,
+    this.trailing,
   });
 
   final String title;
   final IconData icon;
   final Widget child;
+  final Color? accentColor;
+  final Widget? trailing;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final skimColors = SkimColors.of(context);
+    final effectiveAccent = accentColor ?? theme.colorScheme.primary;
+
     return Card(
+      color: skimColors.cardBg,
+      shape: RoundedRectangleBorder(
+        borderRadius: const BorderRadius.all(Radius.circular(14)),
+        side: BorderSide(color: skimColors.border),
+      ),
       child: Padding(
         padding: const EdgeInsets.all(18),
         child: Column(
@@ -714,12 +1002,26 @@ class _SectionCard extends StatelessWidget {
           children: <Widget>[
             Row(
               children: <Widget>[
-                Icon(icon, size: 18, color: theme.colorScheme.primary),
-                const SizedBox(width: 8),
-                Text(title, style: theme.textTheme.titleMedium),
+                Container(
+                  width: 28,
+                  height: 28,
+                  decoration: BoxDecoration(
+                    color: effectiveAccent.withValues(alpha: 0.12),
+                    borderRadius: const BorderRadius.all(Radius.circular(8)),
+                    border: Border.all(
+                      color: effectiveAccent.withValues(alpha: 0.25),
+                    ),
+                  ),
+                  child: Icon(icon, size: 16, color: effectiveAccent),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(title, style: theme.textTheme.titleMedium),
+                ),
+                if (trailing != null) trailing!,
               ],
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 14),
             child,
           ],
         ),
@@ -729,48 +1031,107 @@ class _SectionCard extends StatelessWidget {
 }
 
 class _LabeledParagraph extends StatelessWidget {
-  const _LabeledParagraph({required this.label, required this.text});
+  const _LabeledParagraph({
+    required this.label,
+    required this.text,
+    this.highlighted = false,
+  });
 
   final String label;
   final String text;
+  final bool highlighted;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Column(
+    final isDark = theme.brightness == Brightness.dark;
+    final skimColors = SkimColors.of(context);
+
+    final content = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
-        Text(label, style: theme.textTheme.labelLarge),
-        const SizedBox(height: 4),
+        Text(
+          label,
+          style: theme.textTheme.labelSmall?.copyWith(
+            fontFamily: SkimTheme.monoFontFamily,
+            color: highlighted
+                ? theme.colorScheme.primary
+                : skimColors.subtleText,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.8,
+          ),
+        ),
+        const SizedBox(height: 5),
         Text(text, style: theme.textTheme.bodyMedium),
       ],
+    );
+
+    if (!highlighted) return content;
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Color.alphaBlend(
+          theme.colorScheme.primary.withValues(alpha: isDark ? 0.10 : 0.06),
+          skimColors.elevatedBg,
+        ),
+        borderRadius: const BorderRadius.all(Radius.circular(10)),
+        border: Border.all(
+          color: theme.colorScheme.primary.withValues(
+            alpha: isDark ? 0.28 : 0.18,
+          ),
+        ),
+      ),
+      child: content,
     );
   }
 }
 
 class _BulletList extends StatelessWidget {
-  const _BulletList({required this.label, required this.items});
+  const _BulletList({
+    required this.label,
+    required this.items,
+    required this.bulletColor,
+  });
 
   final String label;
   final List<String> items;
+  final Color bulletColor;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final skimColors = SkimColors.of(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
-        Text(label, style: theme.textTheme.labelLarge),
+        Text(
+          label,
+          style: theme.textTheme.labelSmall?.copyWith(
+            fontFamily: SkimTheme.monoFontFamily,
+            color: skimColors.subtleText,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.8,
+          ),
+        ),
         const SizedBox(height: 6),
         for (final entry in items)
           Padding(
-            padding: const EdgeInsets.only(bottom: 4),
+            padding: const EdgeInsets.only(bottom: 5),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                const Padding(
-                  padding: EdgeInsets.only(top: 6, right: 8),
-                  child: Icon(Icons.circle, size: 6),
+                Padding(
+                  padding: const EdgeInsets.only(top: 7, right: 9),
+                  child: Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      color: bulletColor,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
                 ),
                 Expanded(
                   child: Text(entry, style: theme.textTheme.bodyMedium),
@@ -779,6 +1140,79 @@ class _BulletList extends StatelessWidget {
             ),
           ),
       ],
+    );
+  }
+}
+
+class _QuoteCallout extends StatelessWidget {
+  const _QuoteCallout({
+    required this.quote,
+    required this.accentColor,
+    this.dense = false,
+    this.onCopy,
+  });
+
+  final String quote;
+  final Color accentColor;
+  final bool dense;
+  final VoidCallback? onCopy;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final skimColors = SkimColors.of(context);
+
+    return ClipRRect(
+      borderRadius: const BorderRadius.all(Radius.circular(10)),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: skimColors.elevatedBg,
+          border: Border(
+            left: BorderSide(color: accentColor, width: 3),
+          ),
+        ),
+        child: Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: dense ? 10 : 12,
+            vertical: dense ? 8 : 10,
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  '"$quote"',
+                  style: (dense
+                          ? theme.textTheme.bodySmall
+                          : theme.textTheme.bodyMedium)
+                      ?.copyWith(
+                    color: theme.colorScheme.onSurface,
+                    fontStyle: FontStyle.italic,
+                  ),
+                ),
+              ),
+              if (onCopy != null) ...<Widget>[
+                const SizedBox(width: 6),
+                IconButton(
+                  tooltip: 'Copy quote',
+                  visualDensity: VisualDensity.compact,
+                  constraints: const BoxConstraints(
+                    minWidth: 26,
+                    minHeight: 26,
+                  ),
+                  padding: EdgeInsets.zero,
+                  onPressed: onCopy,
+                  icon: Icon(
+                    Icons.content_copy_rounded,
+                    size: 14,
+                    color: skimColors.subtleText,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
@@ -797,6 +1231,7 @@ class _RelationTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final skimColors = SkimColors.of(context);
     final isOutgoing = relation.sourceWorkId == currentWorkId;
     final linkedWork = isOutgoing ? relation.targetWork : relation.sourceWork;
     final linkedId =
@@ -805,10 +1240,11 @@ class _RelationTile extends StatelessWidget {
     return Container(
       width: double.infinity,
       margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.all(13),
       decoration: BoxDecoration(
-        color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.45),
-        borderRadius: BorderRadius.circular(12),
+        color: skimColors.elevatedBg,
+        borderRadius: const BorderRadius.all(Radius.circular(12)),
+        border: Border.all(color: skimColors.border),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -821,22 +1257,56 @@ class _RelationTile extends StatelessWidget {
               RelationTypeBadge(type: relation.relationType),
               Text(
                 isOutgoing ? '→ prior work' : '← cited by newer work',
-                style: theme.textTheme.bodySmall,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: skimColors.subtleText,
+                ),
               ),
               if (relation.similarityScore != null)
-                Text(
-                  '${(relation.similarityScore!.clamp(0.0, 1.0) * 100).round()}% similar',
-                  style: theme.textTheme.bodySmall,
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: skimColors.cardBg,
+                    borderRadius: const BorderRadius.all(Radius.circular(999)),
+                    border: Border.all(color: skimColors.border),
+                  ),
+                  child: Text(
+                    '${(relation.similarityScore!.clamp(0.0, 1.0) * 100).round()}% sim',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      fontFamily: SkimTheme.monoFontFamily,
+                      fontFeatures: const <FontFeature>[
+                        FontFeature.tabularFigures(),
+                      ],
+                      color: skimColors.subtleText,
+                    ),
+                  ),
                 ),
             ],
           ),
-          const SizedBox(height: 6),
+          const SizedBox(height: 8),
           InkWell(
+            borderRadius: const BorderRadius.all(Radius.circular(6)),
             onTap: () => onSelectWork(linkedId),
-            child: Text(
-              linkedWork?.title ?? 'Paper $linkedId',
-              style: theme.textTheme.titleSmall?.copyWith(
-                color: theme.colorScheme.primary,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      linkedWork?.title ?? 'Paper $linkedId',
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        color: theme.colorScheme.primary,
+                      ),
+                    ),
+                  ),
+                  Icon(
+                    Icons.arrow_forward_rounded,
+                    size: 16,
+                    color: theme.colorScheme.primary,
+                  ),
+                ],
               ),
             ),
           ),

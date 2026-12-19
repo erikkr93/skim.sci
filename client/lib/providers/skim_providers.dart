@@ -1,3 +1,4 @@
+import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -6,6 +7,59 @@ import '../models/skim_models.dart';
 import '../repositories/skim_repository.dart';
 
 const String _selectedAreaPrefKey = 'skim_selected_area_id';
+const String themeModePrefKey = 'skim_theme_mode';
+
+/// Persisted application theme mode (`system`, `light`, `dark`).
+final themeModeProvider =
+    StateNotifierProvider<ThemeModeNotifier, ThemeMode>((ref) {
+  return ThemeModeNotifier();
+});
+
+class ThemeModeNotifier extends StateNotifier<ThemeMode> {
+  ThemeModeNotifier() : super(ThemeMode.system) {
+    _restore();
+  }
+
+  bool _explicitlySet = false;
+
+  static String toStorageValue(ThemeMode mode) {
+    return switch (mode) {
+      ThemeMode.light => 'light',
+      ThemeMode.dark => 'dark',
+      ThemeMode.system => 'system',
+    };
+  }
+
+  static ThemeMode fromStorageValue(String? raw) {
+    return switch (raw?.trim().toLowerCase()) {
+      'light' => ThemeMode.light,
+      'dark' => ThemeMode.dark,
+      _ => ThemeMode.system,
+    };
+  }
+
+  Future<void> _restore() async {
+    final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getString(themeModePrefKey);
+    if (saved != null && !_explicitlySet && mounted) {
+      state = fromStorageValue(saved);
+    }
+  }
+
+  Future<void> setThemeMode(ThemeMode mode) async {
+    _explicitlySet = true;
+    state = mode;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(themeModePrefKey, toStorageValue(mode));
+  }
+
+  Future<void> toggleBrightness(Brightness currentBrightness) async {
+    final nextMode = currentBrightness == Brightness.dark
+        ? ThemeMode.light
+        : ThemeMode.dark;
+    await setThemeMode(nextMode);
+  }
+}
 
 final supabaseClientProvider = Provider<SupabaseClient>((ref) {
   return Supabase.instance.client;
@@ -26,7 +80,7 @@ final currentUserProvider = Provider<User?>((ref) {
 });
 
 /// Active bottom-nav / rail tab index:
-/// 0 = Triage, 1 = Included, 2 = Questions, 3 = Areas.
+/// 0 = Triage, 1 = Included, 2 = Insights, 3 = Frontier, 4 = Areas.
 final activeTabIndexProvider = StateProvider<int>((ref) => 0);
 
 /// Persisted selected scientific area ID.

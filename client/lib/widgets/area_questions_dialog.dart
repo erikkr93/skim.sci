@@ -57,17 +57,21 @@ class AreaQuestionsDialog extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final skimColors = SkimColors.of(context);
 
     return Dialog(
       insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+      backgroundColor: skimColors.cardBg,
+      surfaceTintColor: Colors.transparent,
       clipBehavior: Clip.antiAlias,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(20),
+        borderRadius: BorderRadius.circular(18),
+        side: BorderSide(color: skimColors.border),
       ),
       child: ConstrainedBox(
         constraints: const BoxConstraints(
           maxWidth: 680,
-          maxHeight: 620,
+          maxHeight: 640,
         ),
         child: Column(
           children: <Widget>[
@@ -75,8 +79,24 @@ class AreaQuestionsDialog extends StatelessWidget {
               padding: const EdgeInsets.fromLTRB(20, 16, 12, 8),
               child: Row(
                 children: <Widget>[
-                  Icon(Icons.quiz_outlined, color: scheme.primary),
-                  const SizedBox(width: 10),
+                  Container(
+                    width: 34,
+                    height: 34,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: scheme.primary.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: scheme.primary.withValues(alpha: 0.28),
+                      ),
+                    ),
+                    child: Icon(
+                      Icons.quiz_outlined,
+                      size: 18,
+                      color: scheme.primary,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -87,7 +107,9 @@ class AreaQuestionsDialog extends StatelessWidget {
                         ),
                         Text(
                           area.name,
-                          style: theme.textTheme.bodySmall,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: skimColors.subtleText,
+                          ),
                           overflow: TextOverflow.ellipsis,
                         ),
                       ],
@@ -113,10 +135,10 @@ class AreaQuestionsDialog extends StatelessWidget {
                 ),
               ],
               labelColor: scheme.primary,
-              unselectedLabelColor: scheme.onSurfaceVariant,
+              unselectedLabelColor: skimColors.subtleText,
               indicatorColor: scheme.primary,
             ),
-            const Divider(height: 1),
+            Divider(height: 1, color: skimColors.border),
             Expanded(
               child: TabBarView(
                 children: <Widget>[
@@ -190,25 +212,29 @@ class _ExtractionQuestionsTabState
     if (question.isDefault || _busyIds.contains(question.id)) return;
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (BuildContext ctx) => AlertDialog(
-        title: const Text('Delete extraction question?'),
-        content: Text(
-          'Remove the "${question.label}" column from future paper extractions?',
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Cancel'),
+      builder: (BuildContext ctx) {
+        final errScheme = Theme.of(ctx).colorScheme;
+        return AlertDialog(
+          title: const Text('Delete extraction question?'),
+          content: Text(
+            'Remove the "${question.label}" column from future paper extractions?',
           ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: SkimTheme.excludeRed,
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
             ),
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Delete'),
-          ),
-        ],
-      ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: errScheme.error,
+                foregroundColor: errScheme.onError,
+              ),
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Delete'),
+            ),
+          ],
+        );
+      },
     );
     if (confirmed != true || !mounted) return;
 
@@ -282,6 +308,8 @@ class _ExtractionQuestionsTabState
     final questionsAsync =
         ref.watch(extractionQuestionsProvider(widget.area.id));
     final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final skimColors = SkimColors.of(context);
 
     return questionsAsync.when(
       loading: () => const Center(child: CircularProgressIndicator()),
@@ -291,12 +319,29 @@ class _ExtractionQuestionsTabState
             ref.invalidate(extractionQuestionsProvider(widget.area.id)),
       ),
       data: (List<AreaExtractionQuestion> questions) {
+        final activeCount =
+            questions.where((AreaExtractionQuestion q) => q.isActive).length;
+
         return ListView(
           padding: const EdgeInsets.all(16),
           children: <Widget>[
-            Text(
-              'Active questions become structured columns extracted for every included paper.',
-              style: theme.textTheme.bodySmall,
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    'Active questions become structured columns extracted for every included paper.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: skimColors.subtleText,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                StatusPill(
+                  label: '$activeCount/${questions.length} active',
+                  color: scheme.primary,
+                  compact: true,
+                ),
+              ],
             ),
             const SizedBox(height: 12),
             if (questions.isEmpty)
@@ -305,7 +350,7 @@ class _ExtractionQuestionsTabState
                 child: Text(
                   'No extraction questions configured yet. Add one below.',
                   style: theme.textTheme.bodyMedium?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
+                    color: skimColors.subtleText,
                   ),
                 ),
               )
@@ -313,6 +358,7 @@ class _ExtractionQuestionsTabState
               for (final q in questions) ...<Widget>[
                 _QuestionTile(
                   title: q.label,
+                  keySlug: q.key,
                   subtitle: q.questionText,
                   isDefault: q.isDefault,
                   isActive: q.isActive,
@@ -323,23 +369,22 @@ class _ExtractionQuestionsTabState
                 const SizedBox(height: 8),
               ],
             const SizedBox(height: 12),
-            const Divider(),
+            Divider(color: skimColors.border),
             const SizedBox(height: 12),
             Form(
               key: _formKey,
               child: Container(
                 padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
-                  color: theme.colorScheme.surfaceContainerHighest
-                      .withValues(alpha: 0.4),
+                  color: skimColors.elevatedBg.withValues(alpha: 0.6),
                   borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: theme.dividerColor),
+                  border: Border.all(color: skimColors.border),
                 ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: <Widget>[
                     Text(
-                      'Add question',
+                      'Add extraction column',
                       style: theme.textTheme.titleSmall,
                     ),
                     const SizedBox(height: 10),
@@ -347,7 +392,7 @@ class _ExtractionQuestionsTabState
                       controller: _labelController,
                       textInputAction: TextInputAction.next,
                       decoration: const InputDecoration(
-                        labelText: 'Label',
+                        labelText: 'Column label',
                         hintText: 'e.g. Dataset, Effect size, Model family',
                         isDense: true,
                       ),
@@ -459,25 +504,29 @@ class _SynthesisQuestionsTabState
     if (question.isDefault || _busyIds.contains(question.id)) return;
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (BuildContext ctx) => AlertDialog(
-        title: const Text('Delete synthesis question?'),
-        content: const Text(
-          'Remove this macro question and stop synthesizing answers for it?',
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Cancel'),
+      builder: (BuildContext ctx) {
+        final errScheme = Theme.of(ctx).colorScheme;
+        return AlertDialog(
+          title: const Text('Delete synthesis question?'),
+          content: const Text(
+            'Remove this macro question and stop synthesizing answers for it?',
           ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: SkimTheme.excludeRed,
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
             ),
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Delete'),
-          ),
-        ],
-      ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: errScheme.error,
+                foregroundColor: errScheme.onError,
+              ),
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Delete'),
+            ),
+          ],
+        );
+      },
     );
     if (confirmed != true || !mounted) return;
 
@@ -548,6 +597,7 @@ class _SynthesisQuestionsTabState
     final questionsAsync =
         ref.watch(synthesisQuestionsProvider(widget.area.id));
     final theme = Theme.of(context);
+    final skimColors = SkimColors.of(context);
 
     return questionsAsync.when(
       loading: () => const Center(child: CircularProgressIndicator()),
@@ -557,12 +607,29 @@ class _SynthesisQuestionsTabState
             ref.invalidate(synthesisQuestionsProvider(widget.area.id)),
       ),
       data: (List<AreaSynthesisQuestion> questions) {
+        final activeCount =
+            questions.where((AreaSynthesisQuestion q) => q.isActive).length;
+
         return ListView(
           padding: const EdgeInsets.all(16),
           children: <Widget>[
-            Text(
-              'Active macro questions are answered across your seed (P1) and included (P2) papers in the Insights tab.',
-              style: theme.textTheme.bodySmall,
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    'Active macro questions are answered across your seed (P1) and included (P2) papers in the Insights tab.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: skimColors.subtleText,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                StatusPill(
+                  label: '$activeCount/${questions.length} active',
+                  color: skimColors.frontier,
+                  compact: true,
+                ),
+              ],
             ),
             const SizedBox(height: 12),
             if (questions.isEmpty)
@@ -571,7 +638,7 @@ class _SynthesisQuestionsTabState
                 child: Text(
                   'No synthesis questions configured yet. Add one below.',
                   style: theme.textTheme.bodyMedium?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
+                    color: skimColors.subtleText,
                   ),
                 ),
               )
@@ -579,6 +646,7 @@ class _SynthesisQuestionsTabState
               for (final q in questions) ...<Widget>[
                 _QuestionTile(
                   title: q.questionText,
+                  keySlug: q.key,
                   isDefault: q.isDefault,
                   isActive: q.isActive,
                   isBusy: _busyIds.contains(q.id),
@@ -588,23 +656,22 @@ class _SynthesisQuestionsTabState
                 const SizedBox(height: 8),
               ],
             const SizedBox(height: 12),
-            const Divider(),
+            Divider(color: skimColors.border),
             const SizedBox(height: 12),
             Form(
               key: _formKey,
               child: Container(
                 padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
-                  color: theme.colorScheme.surfaceContainerHighest
-                      .withValues(alpha: 0.4),
+                  color: skimColors.elevatedBg.withValues(alpha: 0.6),
                   borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: theme.dividerColor),
+                  border: Border.all(color: skimColors.border),
                 ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: <Widget>[
                     Text(
-                      'Add question',
+                      'Add synthesis question',
                       style: theme.textTheme.titleSmall,
                     ),
                     const SizedBox(height: 10),
@@ -656,6 +723,7 @@ class _SynthesisQuestionsTabState
 class _QuestionTile extends StatelessWidget {
   const _QuestionTile({
     required this.title,
+    required this.keySlug,
     this.subtitle,
     required this.isDefault,
     required this.isActive,
@@ -665,6 +733,7 @@ class _QuestionTile extends StatelessWidget {
   });
 
   final String title;
+  final String keySlug;
   final String? subtitle;
   final bool isDefault;
   final bool isActive;
@@ -676,6 +745,7 @@ class _QuestionTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final skimColors = SkimColors.of(context);
     final description = subtitle;
     final deleteCallback = onDelete;
 
@@ -683,10 +753,14 @@ class _QuestionTile extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
       decoration: BoxDecoration(
         color: isActive
-            ? scheme.surface
-            : scheme.surfaceContainerHighest.withValues(alpha: 0.35),
+            ? skimColors.cardBg
+            : skimColors.elevatedBg.withValues(alpha: 0.45),
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: theme.dividerColor),
+        border: Border.all(
+          color: isActive
+              ? scheme.primary.withValues(alpha: 0.35)
+              : skimColors.border,
+        ),
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.center,
@@ -708,10 +782,29 @@ class _QuestionTile extends StatelessWidget {
                           fontWeight: FontWeight.w600,
                         ),
                       ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: skimColors.elevatedBg,
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: skimColors.border),
+                        ),
+                        child: Text(
+                          keySlug,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            fontFamily: SkimTheme.monoFontFamily,
+                            fontSize: 10.5,
+                            color: skimColors.subtleText,
+                          ),
+                        ),
+                      ),
                       if (isDefault)
-                        const StatusPill(
+                        StatusPill(
                           label: 'Default',
-                          color: SkimTheme.infoSlate,
+                          color: skimColors.neutral,
                           compact: true,
                         ),
                     ],
@@ -720,7 +813,9 @@ class _QuestionTile extends StatelessWidget {
                     const SizedBox(height: 4),
                     Text(
                       description,
-                      style: theme.textTheme.bodySmall,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: skimColors.subtleText,
+                      ),
                     ),
                   ],
                 ],
@@ -732,10 +827,10 @@ class _QuestionTile extends StatelessWidget {
             IconButton(
               tooltip: 'Delete question',
               onPressed: isBusy ? null : deleteCallback,
-              icon: const Icon(
+              icon: Icon(
                 Icons.delete_outline,
                 size: 20,
-                color: SkimTheme.excludeRed,
+                color: skimColors.exclude,
               ),
             ),
           Switch(
@@ -759,16 +854,17 @@ class _QuestionsErrorState extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final skimColors = SkimColors.of(context);
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(24),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            const Icon(
+            Icon(
               Icons.error_outline,
               size: 36,
-              color: SkimTheme.excludeRed,
+              color: skimColors.exclude,
             ),
             const SizedBox(height: 10),
             Text(message, textAlign: TextAlign.center),

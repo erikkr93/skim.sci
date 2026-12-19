@@ -178,11 +178,61 @@ class _SwipeCardDeckState<T> extends State<SwipeCardDeck<T>>
     return null;
   }
 
+  ({
+    String label,
+    IconData icon,
+    Color color,
+    double strength,
+    Alignment alignment,
+  }) _resolveDragVisuals(SkimColors skimColors) {
+    final dx = _dragOffset.dx;
+    final dy = _dragOffset.dy;
+
+    final includeStrength = (dx / 120.0).clamp(0.0, 1.0);
+    final excludeStrength = (-dx / 120.0).clamp(0.0, 1.0);
+    final deferStrength = (dy < 0 && dy.abs() > dx.abs() * 0.8)
+        ? (-dy / 105.0).clamp(0.0, 1.0)
+        : 0.0;
+
+    if (deferStrength >= includeStrength && deferStrength >= excludeStrength) {
+      return (
+        label: 'DEFER',
+        icon: Icons.schedule_rounded,
+        color: skimColors.defer,
+        strength: deferStrength,
+        alignment: const Alignment(0, 0.72),
+      );
+    }
+    if (includeStrength >= excludeStrength) {
+      return (
+        label: 'INCLUDE',
+        icon: Icons.check_rounded,
+        color: skimColors.include,
+        strength: includeStrength,
+        alignment: const Alignment(-0.78, -0.78),
+      );
+    }
+    return (
+      label: 'EXCLUDE',
+      icon: Icons.close_rounded,
+      color: skimColors.exclude,
+      strength: excludeStrength,
+      alignment: const Alignment(0.78, -0.78),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     if (widget.items.isEmpty) {
       return const SizedBox.shrink();
     }
+
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final skimColors = SkimColors.of(context);
+    final dragVisuals = _resolveDragVisuals(skimColors);
+    final activeStrength = dragVisuals.strength;
+    final activeColor = dragVisuals.color;
 
     final visibleCount = math.min(widget.maxVisibleCards, widget.items.length);
     final stackChildren = <Widget>[];
@@ -218,6 +268,8 @@ class _SwipeCardDeckState<T> extends State<SwipeCardDeck<T>>
         );
       } else {
         final angle = (_dragOffset.dx / 900.0).clamp(-0.22, 0.22);
+        final isActivelyDragging = activeStrength > 0.04;
+
         stackChildren.add(
           Positioned.fill(
             key: ValueKey<String>('card_$id'),
@@ -248,13 +300,55 @@ class _SwipeCardDeckState<T> extends State<SwipeCardDeck<T>>
                 offset: _dragOffset,
                 child: Transform.rotate(
                   angle: angle,
-                  child: Stack(
-                    children: <Widget>[
-                      Positioned.fill(
-                        child: widget.cardBuilder(context, item, true),
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      borderRadius: const BorderRadius.all(
+                        Radius.circular(14),
                       ),
-                      _buildSwipeStamp(),
-                    ],
+                      boxShadow: isActivelyDragging
+                          ? <BoxShadow>[
+                              BoxShadow(
+                                color: activeColor.withValues(
+                                  alpha: activeStrength *
+                                      (isDark ? 0.28 : 0.16),
+                                ),
+                                blurRadius: 24,
+                                spreadRadius: 1,
+                                offset: const Offset(0, 8),
+                              ),
+                            ]
+                          : const <BoxShadow>[],
+                    ),
+                    child: Stack(
+                      children: <Widget>[
+                        Positioned.fill(
+                          child: widget.cardBuilder(context, item, true),
+                        ),
+                        if (isActivelyDragging)
+                          Positioned.fill(
+                            child: IgnorePointer(
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  borderRadius: const BorderRadius.all(
+                                    Radius.circular(14),
+                                  ),
+                                  border: Border.all(
+                                    color: activeColor.withValues(
+                                      alpha: activeStrength * 0.72,
+                                    ),
+                                    width: 1.6,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        _buildSwipeStamp(
+                          skimColors: skimColors,
+                          isDark: isDark,
+                          visuals: dragVisuals,
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -270,64 +364,64 @@ class _SwipeCardDeckState<T> extends State<SwipeCardDeck<T>>
     );
   }
 
-  Widget _buildSwipeStamp() {
-    final dx = _dragOffset.dx;
-    final dy = _dragOffset.dy;
-
-    final includeStrength = (dx / 120.0).clamp(0.0, 1.0);
-    final excludeStrength = (-dx / 120.0).clamp(0.0, 1.0);
-    final deferStrength =
-        (dy < 0 && dy.abs() > dx.abs() * 0.8) ? (-dy / 105.0).clamp(0.0, 1.0) : 0.0;
-
-    if (includeStrength < 0.08 &&
-        excludeStrength < 0.08 &&
-        deferStrength < 0.08) {
+  Widget _buildSwipeStamp({
+    required SkimColors skimColors,
+    required bool isDark,
+    required ({
+      String label,
+      IconData icon,
+      Color color,
+      double strength,
+      Alignment alignment,
+    }) visuals,
+  }) {
+    if (visuals.strength < 0.08) {
       return const SizedBox.shrink();
     }
 
-    final String label;
-    final Color color;
-    final double opacity;
-    final Alignment alignment;
-
-    if (deferStrength >= includeStrength && deferStrength >= excludeStrength) {
-      label = 'DEFER';
-      color = SkimTheme.deferAmber;
-      opacity = deferStrength;
-      alignment = const Alignment(0, 0.72);
-    } else if (includeStrength >= excludeStrength) {
-      label = 'INCLUDE';
-      color = SkimTheme.includeGreen;
-      opacity = includeStrength;
-      alignment = const Alignment(-0.78, -0.78);
-    } else {
-      label = 'EXCLUDE';
-      color = SkimTheme.excludeRed;
-      opacity = excludeStrength;
-      alignment = const Alignment(0.78, -0.78);
-    }
+    final color = visuals.color;
+    final backdropColor = Color.alphaBlend(
+      color.withValues(alpha: isDark ? 0.20 : 0.14),
+      skimColors.cardBg.withValues(alpha: 0.94),
+    );
 
     return Positioned.fill(
       child: IgnorePointer(
         child: Align(
-          alignment: alignment,
+          alignment: visuals.alignment,
           child: Opacity(
-            opacity: opacity,
+            opacity: visuals.strength,
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+              margin: const EdgeInsets.all(18),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
               decoration: BoxDecoration(
-                color: color.withValues(alpha: 0.14),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: color, width: 2.5),
+                color: backdropColor,
+                borderRadius: const BorderRadius.all(Radius.circular(10)),
+                border: Border.all(color: color, width: 2.2),
+                boxShadow: <BoxShadow>[
+                  BoxShadow(
+                    color: color.withValues(alpha: isDark ? 0.30 : 0.16),
+                    blurRadius: 16,
+                    offset: const Offset(0, 4),
+                  ),
+                ],
               ),
-              child: Text(
-                label,
-                style: TextStyle(
-                  color: color,
-                  fontWeight: FontWeight.w800,
-                  fontSize: 18,
-                  letterSpacing: 1.4,
-                ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Icon(visuals.icon, size: 18, color: color),
+                  const SizedBox(width: 6),
+                  Text(
+                    visuals.label,
+                    style: TextStyle(
+                      color: color,
+                      fontFamily: SkimTheme.monoFontFamily,
+                      fontWeight: FontWeight.w800,
+                      fontSize: 16,
+                      letterSpacing: 1.8,
+                    ),
+                  ),
+                ],
               ),
             ),
           ),

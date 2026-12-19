@@ -17,18 +17,36 @@ const List<String> _excludeReasons = <String>[
   'already read',
 ];
 
-const Color _seedGold = Color(0xFFD97706);
-
 class _UndoEntry {
   const _UndoEntry({
     required this.candidate,
     required this.previousIndex,
+    required this.decision,
     required this.assignedPriority,
   });
 
   final AreaCandidate candidate;
   final int previousIndex;
+  final CandidateDecision decision;
   final int? assignedPriority;
+}
+
+({String value, String shortLabel})? _copyableWorkIdentifier(Work? work) {
+  if (work == null) return null;
+  final rawDoi = work.doi?.trim();
+  if (rawDoi != null && rawDoi.isNotEmpty) {
+    final clean = rawDoi.replaceFirst(RegExp(r'^https?://doi\.org/'), '');
+    return (value: 'https://doi.org/$clean', shortLabel: 'DOI');
+  }
+  final rawArxiv = work.arxivId?.trim();
+  if (rawArxiv != null && rawArxiv.isNotEmpty) {
+    return (value: 'https://arxiv.org/abs/$rawArxiv', shortLabel: 'arXiv');
+  }
+  final primary = work.primaryUrl;
+  if (primary != null) {
+    return (value: primary.toString(), shortLabel: 'URL');
+  }
+  return null;
 }
 
 class TriageDeckScreen extends ConsumerStatefulWidget {
@@ -42,7 +60,7 @@ class TriageDeckScreen extends ConsumerStatefulWidget {
 
 class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
   final SwipeCardController _deckController = SwipeCardController();
-  final FocusNode _focusNode = FocusNode();
+  final FocusNode _focusNode = FocusNode(debugLabel: 'TriageDeckKeyboardFocus');
 
   List<AreaCandidate> _localDeck = <AreaCandidate>[];
   String? _loadedAreaId;
@@ -61,6 +79,9 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
 
   void _syncDeck(List<AreaCandidate> fresh) {
     final areaChanged = _loadedAreaId != widget.area.id;
+    if (!areaChanged && _isMutating) {
+      return;
+    }
     if (areaChanged || !identical(_lastSnapshotIdentity, fresh)) {
       _loadedAreaId = widget.area.id;
       _lastSnapshotIdentity = fresh;
@@ -74,10 +95,32 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
     }
   }
 
+  bool _isEditableTextFocused() {
+    final focusContext = FocusManager.instance.primaryFocus?.context;
+    if (focusContext == null) return false;
+    return focusContext.widget is EditableText ||
+        focusContext.findAncestorWidgetOfExactType<EditableText>() != null;
+  }
+
+  void _restoreKeyboardFocusIfSafe() {
+    if (!mounted) return;
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    if (_isEditableTextFocused()) return;
+    if (!_focusNode.hasFocus) {
+      _focusNode.requestFocus();
+    }
+  }
+
   void _includeAsSeedTopCard() {
     if (_localDeck.isEmpty || _isMutating) return;
     _pendingPriorityOverride = 1;
     _deckController.swipe(SwipeDirection.include);
+  }
+
+  String _truncateTitle(String raw, [int maxChars = 46]) {
+    final trimmed = raw.trim();
+    if (trimmed.length <= maxChars) return trimmed;
+    return '${trimmed.substring(0, maxChars - 1).trimRight()}…';
   }
 
   Future<void> _handleDecision(
@@ -98,7 +141,8 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
         ? (priorityOverride ?? (candidate.isPriority1 ? 1 : 2))
         : null;
 
-    final idx = _localDeck.indexWhere((AreaCandidate c) => c.id == candidate.id);
+    final idx =
+        _localDeck.indexWhere((AreaCandidate c) => c.id == candidate.id);
     if (idx < 0) return;
 
     setState(() {
@@ -107,6 +151,7 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
         _UndoEntry(
           candidate: candidate,
           previousIndex: idx,
+          decision: decision,
           assignedPriority: assignedPriority,
         ),
       );
@@ -135,18 +180,49 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
           ref.invalidate(seedPapersProvider(candidate.areaId));
         }
       }
+      ref.invalidate(triageCandidatesProvider(candidate.areaId));
+      if (!mounted) return;
+      setState(() => _isMutating = false);
+
+      final actionLabel = switch (decision) {
+        CandidateDecision.included =>
+          assignedPriority == 1 ? 'Included as Seed (P1)' : 'Included',
+        CandidateDecision.excluded => excludeReason != null
+            ? 'Excluded ($excludeReason)'
+            : 'Excluded',
+        CandidateDecision.deferred => 'Deferred',
+        CandidateDecision.pending => 'Updated',
+      };
+      final paperTitle =
+          _truncateTitle(candidate.work?.title ?? 'Untitled paper');
+
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(
+          SnackBar(
+            duration: const Duration(seconds: 4),
+            content: Text('$actionLabel · "$paperTitle"'),
+            action: SnackBarAction(
+              label: 'Undo',
+              onPressed: _undoLast,
+            ),
+          ),
+        );
     } catch (e) {
       if (!mounted) return;
       setState(() {
         final restoreAt = idx.clamp(0, _localDeck.length);
         _localDeck.insert(restoreAt, candidate);
-        _undoStack.removeWhere((_UndoEntry u) => u.candidate.id == candidate.id);
+        _undoStack.removeWhere(
+          (_UndoEntry u) => u.candidate.id == candidate.id,
+        );
+        _isMutating = false;
       });
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Failed to save triage decision: $e')),
       );
     } finally {
-      if (mounted) {
+      if (mounted && _isMutating) {
         setState(() => _isMutating = false);
       }
     }
@@ -154,6 +230,7 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
 
   Future<void> _undoLast() async {
     if (_undoStack.isEmpty || _isMutating) return;
+    ScaffoldMessenger.of(context).clearSnackBars();
     final last = _undoStack.removeLast();
 
     setState(() {
@@ -168,14 +245,28 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
             decision: CandidateDecision.pending,
             priority: last.candidate.priority,
           );
-      ref.invalidate(includedPapersProvider(last.candidate.areaId));
+      if (last.decision == CandidateDecision.included) {
+        ref.invalidate(includedPapersProvider(last.candidate.areaId));
+      }
       if (last.assignedPriority == 1 || last.candidate.isPriority1) {
         ref.invalidate(seedPapersProvider(last.candidate.areaId));
       }
+      ref.invalidate(triageCandidatesProvider(last.candidate.areaId));
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 2),
+          content: Text(
+            'Restored "${_truncateTitle(last.candidate.work?.title ?? 'paper', 38)}" to queue.',
+          ),
+        ),
+      );
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _localDeck.removeWhere((AreaCandidate c) => c.id == last.candidate.id);
+        _localDeck.removeWhere(
+          (AreaCandidate c) => c.id == last.candidate.id,
+        );
       });
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Undo failed: $e')),
@@ -204,6 +295,9 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
     if (ModalRoute.of(context)?.isCurrent != true) {
       return KeyEventResult.ignored;
     }
+    if (_isEditableTextFocused()) {
+      return KeyEventResult.ignored;
+    }
 
     final keyboard = HardwareKeyboard.instance;
     if (keyboard.isControlPressed ||
@@ -213,16 +307,28 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
     }
 
     final key = event.logicalKey;
-    if (key == LogicalKeyboardKey.arrowRight || key == LogicalKeyboardKey.keyI) {
-      _deckController.swipe(SwipeDirection.include);
+    if (key == LogicalKeyboardKey.arrowRight ||
+        key == LogicalKeyboardKey.keyI) {
+      if (!_isMutating && _localDeck.isNotEmpty) {
+        _deckController.swipe(SwipeDirection.include);
+      }
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.keyE) {
-      _deckController.swipe(SwipeDirection.exclude);
+    if (key == LogicalKeyboardKey.arrowLeft ||
+        key == LogicalKeyboardKey.keyE) {
+      if (!_isMutating && _localDeck.isNotEmpty) {
+        _deckController.swipe(SwipeDirection.exclude);
+      }
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.arrowUp || key == LogicalKeyboardKey.keyS) {
-      _deckController.swipe(SwipeDirection.defer);
+      if (!_isMutating && _localDeck.isNotEmpty) {
+        _deckController.swipe(SwipeDirection.defer);
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.keyP || key == LogicalKeyboardKey.digit1) {
+      _includeAsSeedTopCard();
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.keyZ) {
@@ -245,111 +351,202 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
     }
   }
 
+  Future<void> _copyIdentifier(String value, String shortLabel) async {
+    await Clipboard.setData(ClipboardData(text: value));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 2),
+          content: Text('Copied $shortLabel: $value'),
+        ),
+      );
+  }
+
   @override
   Widget build(BuildContext context) {
     final candidatesAsync = ref.watch(triageCandidatesProvider(widget.area.id));
     final theme = Theme.of(context);
+    final skimColors = SkimColors.of(context);
     final isWide = MediaQuery.sizeOf(context).width >= 840;
 
-    return Focus(
-      focusNode: _focusNode,
-      autofocus: true,
-      onKeyEvent: _handleKeyEvent,
-      child: candidatesAsync.when(
-        loading: () => const Center(child: CircularProgressIndicator()),
-        error: (Object error, StackTrace stack) => _ErrorView(
-          message: 'Could not load triage queue: $error',
-          onRetry: () =>
-              ref.invalidate(triageCandidatesProvider(widget.area.id)),
-        ),
-        data: (List<AreaCandidate> fresh) {
-          _syncDeck(fresh);
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerUp: (_) {
+        WidgetsBinding.instance.addPostFrameCallback(
+          (_) => _restoreKeyboardFocusIfSafe(),
+        );
+      },
+      child: Focus(
+        focusNode: _focusNode,
+        autofocus: true,
+        onKeyEvent: _handleKeyEvent,
+        child: candidatesAsync.when(
+          loading: () => const Center(child: CircularProgressIndicator()),
+          error: (Object error, StackTrace stack) => _ErrorView(
+            message: 'Could not load triage queue: $error',
+            onRetry: () =>
+                ref.invalidate(triageCandidatesProvider(widget.area.id)),
+          ),
+          data: (List<AreaCandidate> fresh) {
+            _syncDeck(fresh);
 
-          return RefreshIndicator(
-            onRefresh: () async {
-              _lastSnapshotIdentity = null;
-              ref.invalidate(triageCandidatesProvider(widget.area.id));
-              await ref.read(triageCandidatesProvider(widget.area.id).future);
-            },
-            child: LayoutBuilder(
-              builder: (BuildContext context, BoxConstraints constraints) {
-                return Padding(
-                  padding: EdgeInsets.symmetric(
-                    horizontal: isWide ? 32 : 16,
-                    vertical: 16,
-                  ),
-                  child: Center(
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 680),
-                      child: Column(
-                        children: <Widget>[
-                          _buildHeaderBar(theme),
-                          const SizedBox(height: 12),
-                          Expanded(
-                            child: _localDeck.isEmpty
-                                ? _buildEmptyState(theme)
-                                : SwipeCardDeck<AreaCandidate>(
-                                    items: _localDeck,
-                                    itemId: (AreaCandidate c) => c.id,
-                                    onSwiped: _handleDecision,
-                                    controller: _deckController,
-                                    cardBuilder: (
-                                      BuildContext ctx,
-                                      AreaCandidate candidate,
-                                      bool isTopCard,
-                                    ) {
-                                      return _TriageCard(
-                                        candidate: candidate,
-                                        isExpanded: _expandedCardIds
-                                            .contains(candidate.id),
-                                        onToggleExpand: isTopCard
-                                            ? _toggleExpandTopCard
-                                            : null,
-                                        onOpenUrl: _openUrl,
-                                      );
-                                    },
-                                  ),
-                          ),
-                          const SizedBox(height: 12),
-                          if (_localDeck.isNotEmpty) ...<Widget>[
-                            _buildExcludeReasonChips(theme),
+            return RefreshIndicator(
+              onRefresh: () async {
+                _lastSnapshotIdentity = null;
+                ref.invalidate(triageCandidatesProvider(widget.area.id));
+                await ref.read(triageCandidatesProvider(widget.area.id).future);
+              },
+              child: LayoutBuilder(
+                builder: (BuildContext context, BoxConstraints constraints) {
+                  return Padding(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: isWide ? 32 : 16,
+                      vertical: 16,
+                    ),
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 680),
+                        child: Column(
+                          children: <Widget>[
+                            _buildHeaderBar(theme, skimColors, isWide),
                             const SizedBox(height: 12),
+                            Expanded(
+                              child: _localDeck.isEmpty
+                                  ? _buildEmptyState(theme, skimColors)
+                                  : SwipeCardDeck<AreaCandidate>(
+                                      items: _localDeck,
+                                      itemId: (AreaCandidate c) => c.id,
+                                      onSwiped: _handleDecision,
+                                      controller: _deckController,
+                                      cardBuilder: (
+                                        BuildContext ctx,
+                                        AreaCandidate candidate,
+                                        bool isTopCard,
+                                      ) {
+                                        return _TriageCard(
+                                          candidate: candidate,
+                                          isTopCard: isTopCard,
+                                          isExpanded: _expandedCardIds
+                                              .contains(candidate.id),
+                                          onToggleExpand: isTopCard
+                                              ? _toggleExpandTopCard
+                                              : null,
+                                          onOpenUrl: _openUrl,
+                                          onCopyIdentifier: _copyIdentifier,
+                                        );
+                                      },
+                                    ),
+                            ),
+                            const SizedBox(height: 12),
+                            if (_localDeck.isNotEmpty) ...<Widget>[
+                              _buildExcludeReasonChips(theme),
+                              const SizedBox(height: 12),
+                            ],
+                            _buildActionBar(theme, skimColors, isWide),
                           ],
-                          _buildActionBar(theme, isWide),
-                        ],
+                        ),
                       ),
                     ),
-                  ),
-                );
-              },
-            ),
-          );
-        },
+                  );
+                },
+              ),
+            );
+          },
+        ),
       ),
     );
   }
 
-  Widget _buildHeaderBar(ThemeData theme) {
+  Widget _buildHeaderBar(
+    ThemeData theme,
+    SkimColors skimColors,
+    bool isWide,
+  ) {
+    final count = _localDeck.length;
+    final canUndo = _undoStack.isNotEmpty && !_isMutating;
+    final dotColor =
+        count > 0 ? theme.colorScheme.primary : skimColors.include;
+
     return Row(
       children: <Widget>[
-        Text(
-          '${_localDeck.length} to review',
-          style: theme.textTheme.titleMedium,
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          decoration: BoxDecoration(
+            color: skimColors.elevatedBg,
+            borderRadius: const BorderRadius.all(Radius.circular(999)),
+            border: Border.all(color: skimColors.border),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Container(
+                width: 7,
+                height: 7,
+                decoration: BoxDecoration(
+                  color: dotColor,
+                  shape: BoxShape.circle,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                '$count',
+                style: theme.textTheme.labelLarge?.copyWith(
+                  fontFamily: SkimTheme.monoFontFamily,
+                  fontFeatures: const <FontFeature>[
+                    FontFeature.tabularFigures(),
+                  ],
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(width: 5),
+              Text(
+                'to review',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: skimColors.subtleText,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
         ),
         const Spacer(),
-        if (_undoStack.isNotEmpty)
-          TextButton.icon(
-            onPressed: _isMutating ? null : _undoLast,
-            icon: const Icon(Icons.undo, size: 18),
-            label: const Text('Undo (Z)'),
+        OutlinedButton.icon(
+          onPressed: canUndo ? _undoLast : null,
+          style: OutlinedButton.styleFrom(
+            visualDensity: VisualDensity.compact,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            side: BorderSide(
+              color: canUndo
+                  ? theme.colorScheme.primary.withValues(alpha: 0.45)
+                  : skimColors.border,
+            ),
           ),
+          icon: const Icon(Icons.undo_rounded, size: 17),
+          label: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              const Text('Undo'),
+              if (isWide) ...<Widget>[
+                const SizedBox(width: 6),
+                _KbdBadge(
+                  keyLabel: 'Z',
+                  skimColors: skimColors,
+                  enabled: canUndo,
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(width: 4),
         IconButton(
           tooltip: 'Refresh queue',
           onPressed: () {
             _lastSnapshotIdentity = null;
             ref.invalidate(triageCandidatesProvider(widget.area.id));
           },
-          icon: const Icon(Icons.refresh),
+          icon: const Icon(Icons.refresh_rounded),
         ),
       ],
     );
@@ -383,8 +580,12 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
     );
   }
 
-  Widget _buildActionBar(ThemeData theme, bool isWide) {
-    final disabled = _localDeck.isEmpty;
+  Widget _buildActionBar(
+    ThemeData theme,
+    SkimColors skimColors,
+    bool isWide,
+  ) {
+    final disabled = _localDeck.isEmpty || _isMutating;
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
@@ -395,24 +596,30 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
           children: <Widget>[
             _DeckActionButton(
               icon: Icons.close_rounded,
-              label: isWide ? 'Exclude (E)' : 'Exclude',
-              color: SkimTheme.excludeRed,
+              label: 'Exclude',
+              shortcutKey: isWide ? '←' : null,
+              color: skimColors.exclude,
+              skimColors: skimColors,
               onPressed: disabled
                   ? null
                   : () => _deckController.swipe(SwipeDirection.exclude),
             ),
             _DeckActionButton(
-              icon: Icons.watch_later_outlined,
-              label: isWide ? 'Defer (S)' : 'Defer',
-              color: SkimTheme.deferAmber,
+              icon: Icons.schedule_rounded,
+              label: 'Defer',
+              shortcutKey: isWide ? '↑' : null,
+              color: skimColors.defer,
+              skimColors: skimColors,
               onPressed: disabled
                   ? null
                   : () => _deckController.swipe(SwipeDirection.defer),
             ),
             _DeckActionButton(
               icon: Icons.check_rounded,
-              label: isWide ? 'Include (I)' : 'Include',
-              color: SkimTheme.includeGreen,
+              label: 'Include',
+              shortcutKey: isWide ? '→' : null,
+              color: skimColors.include,
+              skimColors: skimColors,
               onPressed: disabled
                   ? null
                   : () => _deckController.swipe(SwipeDirection.include),
@@ -420,24 +627,58 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
             _DeckActionButton(
               icon: Icons.star_rounded,
               label: 'Seed (P1)',
-              color: _seedGold,
+              shortcutKey: isWide ? 'P' : null,
+              color: skimColors.defer,
+              skimColors: skimColors,
               onPressed: disabled ? null : _includeAsSeedTopCard,
             ),
           ],
         ),
         if (isWide) ...<Widget>[
-          const SizedBox(height: 8),
-          Text(
-            'Shortcuts: ←/E Exclude  ·  ↑/S Defer  ·  →/I Include  ·  Space Abstract  ·  Z Undo',
-            style: theme.textTheme.bodySmall,
-            textAlign: TextAlign.center,
+          const SizedBox(height: 10),
+          Wrap(
+            alignment: WrapAlignment.center,
+            spacing: 12,
+            runSpacing: 6,
+            children: <Widget>[
+              _ShortcutHint(
+                keyLabel: '←',
+                actionLabel: 'Exclude',
+                skimColors: skimColors,
+              ),
+              _ShortcutHint(
+                keyLabel: '↑',
+                actionLabel: 'Defer',
+                skimColors: skimColors,
+              ),
+              _ShortcutHint(
+                keyLabel: '→',
+                actionLabel: 'Include',
+                skimColors: skimColors,
+              ),
+              _ShortcutHint(
+                keyLabel: 'P',
+                actionLabel: 'Seed P1',
+                skimColors: skimColors,
+              ),
+              _ShortcutHint(
+                keyLabel: 'Space',
+                actionLabel: 'Abstract',
+                skimColors: skimColors,
+              ),
+              _ShortcutHint(
+                keyLabel: 'Z',
+                actionLabel: 'Undo',
+                skimColors: skimColors,
+              ),
+            ],
           ),
         ],
       ],
     );
   }
 
-  Widget _buildEmptyState(ThemeData theme) {
+  Widget _buildEmptyState(ThemeData theme, SkimColors skimColors) {
     return ListView(
       physics: const AlwaysScrollableScrollPhysics(),
       children: <Widget>[
@@ -452,7 +693,7 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
                   Icon(
                     Icons.task_alt_rounded,
                     size: 52,
-                    color: SkimTheme.includeGreen.withValues(alpha: 0.9),
+                    color: skimColors.include,
                   ),
                   const SizedBox(height: 16),
                   Text(
@@ -464,7 +705,7 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
                     'No pending papers remain in "${widget.area.name}". '
                     'Check back after the next daily scan or pull to refresh.',
                     style: theme.textTheme.bodyMedium?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
+                      color: skimColors.subtleText,
                     ),
                     textAlign: TextAlign.center,
                   ),
@@ -476,8 +717,8 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
                     children: <Widget>[
                       if (_undoStack.isNotEmpty)
                         OutlinedButton.icon(
-                          onPressed: _undoLast,
-                          icon: const Icon(Icons.undo),
+                          onPressed: _isMutating ? null : _undoLast,
+                          icon: const Icon(Icons.undo_rounded),
                           label: const Text('Undo last'),
                         ),
                       FilledButton.tonalIcon(
@@ -502,19 +743,25 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
 class _TriageCard extends StatelessWidget {
   const _TriageCard({
     required this.candidate,
+    required this.isTopCard,
     required this.isExpanded,
     this.onToggleExpand,
     required this.onOpenUrl,
+    required this.onCopyIdentifier,
   });
 
   final AreaCandidate candidate;
+  final bool isTopCard;
   final bool isExpanded;
   final VoidCallback? onToggleExpand;
   final void Function(Uri uri) onOpenUrl;
+  final void Function(String value, String shortLabel) onCopyIdentifier;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final skimColors = SkimColors.of(context);
     final work = candidate.work;
     final publishedAt = work?.publishedAt;
     final published =
@@ -524,8 +771,22 @@ class _TriageCard extends StatelessWidget {
     final tldr = candidate.tldr;
     final matchRationale = candidate.matchRationale;
     final primaryUrl = work?.primaryUrl;
+    final copyableId = _copyableWorkIdentifier(work);
+
+    final tldrSurface = Color.alphaBlend(
+      theme.colorScheme.primary.withValues(alpha: isDark ? 0.13 : 0.07),
+      skimColors.elevatedBg,
+    );
 
     return Card(
+      color: skimColors.cardBg,
+      shape: RoundedRectangleBorder(
+        borderRadius: const BorderRadius.all(Radius.circular(14)),
+        side: BorderSide(
+          color: isTopCard ? skimColors.glowBorder : skimColors.border,
+          width: isTopCard ? 1.4 : 1.0,
+        ),
+      ),
       child: Padding(
         padding: const EdgeInsets.all(22),
         child: SingleChildScrollView(
@@ -543,9 +804,9 @@ class _TriageCard extends StatelessWidget {
                       score: candidate.relevanceScore!,
                     ),
                   if (candidate.isPriority1)
-                    const StatusPill(
+                    StatusPill(
                       label: 'P1 Seed',
-                      color: _seedGold,
+                      color: skimColors.defer,
                       icon: Icons.star_rounded,
                       compact: true,
                     ),
@@ -562,7 +823,7 @@ class _TriageCard extends StatelessWidget {
               Text(
                 work?.formattedAuthors ?? 'Unknown authors',
                 style: theme.textTheme.bodyMedium?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
+                  color: skimColors.subtleText,
                 ),
               ),
               if ((venue != null && venue.isNotEmpty) ||
@@ -573,7 +834,9 @@ class _TriageCard extends StatelessWidget {
                     if (venue != null && venue.isNotEmpty) venue,
                     if (published != null) published,
                   ].join('  ·  '),
-                  style: theme.textTheme.bodySmall,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: skimColors.subtleText,
+                  ),
                 ),
               ],
               if (tldr != null && tldr.trim().isNotEmpty) ...<Widget>[
@@ -582,25 +845,42 @@ class _TriageCard extends StatelessWidget {
                   width: double.infinity,
                   padding: const EdgeInsets.all(14),
                   decoration: BoxDecoration(
-                    color: theme.colorScheme.primaryContainer
-                        .withValues(alpha: 0.45),
-                    borderRadius: BorderRadius.circular(12),
+                    color: tldrSurface,
+                    borderRadius: const BorderRadius.all(Radius.circular(12)),
+                    border: Border.all(
+                      color: theme.colorScheme.primary.withValues(
+                        alpha: isDark ? 0.32 : 0.20,
+                      ),
+                    ),
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: <Widget>[
-                      Text(
-                        'TL;DR',
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: theme.colorScheme.primary,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 0.8,
-                        ),
+                      Row(
+                        children: <Widget>[
+                          Icon(
+                            Icons.bolt_rounded,
+                            size: 14,
+                            color: theme.colorScheme.primary,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            'TL;DR',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: theme.colorScheme.primary,
+                              fontFamily: SkimTheme.monoFontFamily,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 1.0,
+                            ),
+                          ),
+                        ],
                       ),
-                      const SizedBox(height: 4),
+                      const SizedBox(height: 6),
                       Text(
                         tldr,
-                        style: theme.textTheme.bodyLarge,
+                        style: theme.textTheme.bodyLarge?.copyWith(
+                          color: theme.colorScheme.onSurface,
+                        ),
                       ),
                     ],
                   ),
@@ -609,17 +889,45 @@ class _TriageCard extends StatelessWidget {
               if (matchRationale != null &&
                   matchRationale.trim().isNotEmpty) ...<Widget>[
                 const SizedBox(height: 12),
-                Text(
-                  'Why it matches',
-                  style: theme.textTheme.labelMedium?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                    fontWeight: FontWeight.w700,
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: skimColors.elevatedBg,
+                    borderRadius: const BorderRadius.all(Radius.circular(12)),
+                    border: Border.all(color: skimColors.border),
                   ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  matchRationale,
-                  style: theme.textTheme.bodyMedium,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Row(
+                        children: <Widget>[
+                          Icon(
+                            Icons.auto_awesome_outlined,
+                            size: 14,
+                            color: skimColors.frontier,
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            'WHY IT MATCHES',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: skimColors.frontier,
+                              fontFamily: SkimTheme.monoFontFamily,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 0.9,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        matchRationale,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: theme.colorScheme.onSurface,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ],
               const SizedBox(height: 14),
@@ -650,7 +958,7 @@ class _TriageCard extends StatelessWidget {
                 Text(
                   abstractText,
                   style: theme.textTheme.bodyMedium?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
+                    color: skimColors.subtleText,
                   ),
                   maxLines: isExpanded ? null : 5,
                   overflow:
@@ -661,18 +969,34 @@ class _TriageCard extends StatelessWidget {
                   'No abstract available.',
                   style: theme.textTheme.bodySmall,
                 ),
-              if (primaryUrl != null) ...<Widget>[
+              if (primaryUrl != null || copyableId != null) ...<Widget>[
                 const SizedBox(height: 14),
-                OutlinedButton.icon(
-                  onPressed: () => onOpenUrl(primaryUrl),
-                  icon: const Icon(Icons.open_in_new, size: 16),
-                  label: Text(
-                    work?.doi != null
-                        ? 'Open DOI'
-                        : work?.arxivId != null
-                            ? 'Open arXiv'
-                            : 'Open paper',
-                  ),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: <Widget>[
+                    if (primaryUrl != null)
+                      OutlinedButton.icon(
+                        onPressed: () => onOpenUrl(primaryUrl),
+                        icon: const Icon(Icons.open_in_new_rounded, size: 16),
+                        label: Text(
+                          work?.doi != null
+                              ? 'Open DOI'
+                              : work?.arxivId != null
+                                  ? 'Open arXiv'
+                                  : 'Open paper',
+                        ),
+                      ),
+                    if (copyableId != null)
+                      OutlinedButton.icon(
+                        onPressed: () => onCopyIdentifier(
+                          copyableId.value,
+                          copyableId.shortLabel,
+                        ),
+                        icon: const Icon(Icons.content_copy_rounded, size: 15),
+                        label: Text('Copy ${copyableId.shortLabel}'),
+                      ),
+                  ],
                 ),
               ],
             ],
@@ -688,12 +1012,16 @@ class _DeckActionButton extends StatelessWidget {
     required this.icon,
     required this.label,
     required this.color,
+    required this.skimColors,
     required this.onPressed,
+    this.shortcutKey,
   });
 
   final IconData icon;
   final String label;
+  final String? shortcutKey;
   final Color color;
+  final SkimColors skimColors;
   final VoidCallback? onPressed;
 
   @override
@@ -706,11 +1034,103 @@ class _DeckActionButton extends StatelessWidget {
       style: OutlinedButton.styleFrom(
         foregroundColor: effectiveColor,
         side: BorderSide(color: effectiveColor.withValues(alpha: 0.55)),
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 11),
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.all(Radius.circular(14)),
+        ),
       ),
-      icon: Icon(icon, size: 20),
-      label: Text(label),
+      icon: Icon(icon, size: 19),
+      label: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Text(label),
+          if (shortcutKey != null) ...<Widget>[
+            const SizedBox(width: 7),
+            _KbdBadge(
+              keyLabel: shortcutKey!,
+              skimColors: skimColors,
+              accentColor: effectiveColor,
+              enabled: enabled,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _KbdBadge extends StatelessWidget {
+  const _KbdBadge({
+    required this.keyLabel,
+    required this.skimColors,
+    this.accentColor,
+    this.enabled = true,
+  });
+
+  final String keyLabel;
+  final SkimColors skimColors;
+  final Color? accentColor;
+  final bool enabled;
+
+  @override
+  Widget build(BuildContext context) {
+    final textColor = accentColor ??
+        (enabled
+            ? skimColors.subtleText
+            : skimColors.subtleText.withValues(alpha: 0.45));
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: skimColors.elevatedBg.withValues(alpha: enabled ? 0.9 : 0.45),
+        borderRadius: const BorderRadius.all(Radius.circular(5)),
+        border: Border.all(
+          color: accentColor != null
+              ? accentColor!.withValues(alpha: 0.35)
+              : skimColors.border,
+        ),
+      ),
+      child: Text(
+        keyLabel,
+        style: TextStyle(
+          fontFamily: SkimTheme.monoFontFamily,
+          fontSize: 10.5,
+          fontWeight: FontWeight.w700,
+          height: 1.1,
+          color: textColor,
+        ),
+      ),
+    );
+  }
+}
+
+class _ShortcutHint extends StatelessWidget {
+  const _ShortcutHint({
+    required this.keyLabel,
+    required this.actionLabel,
+    required this.skimColors,
+  });
+
+  final String keyLabel;
+  final String actionLabel;
+  final SkimColors skimColors;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        _KbdBadge(keyLabel: keyLabel, skimColors: skimColors),
+        const SizedBox(width: 4),
+        Text(
+          actionLabel,
+          style: TextStyle(
+            fontSize: 11.5,
+            color: skimColors.subtleText,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+      ],
     );
   }
 }
@@ -723,13 +1143,14 @@ class _ErrorView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final skimColors = SkimColors.of(context);
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(24),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            const Icon(Icons.error_outline, size: 42, color: SkimTheme.excludeRed),
+            Icon(Icons.error_outline, size: 42, color: skimColors.exclude),
             const SizedBox(height: 12),
             Text(message, textAlign: TextAlign.center),
             const SizedBox(height: 14),

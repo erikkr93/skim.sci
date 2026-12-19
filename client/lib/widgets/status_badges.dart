@@ -10,24 +10,30 @@ class StatusPill extends StatelessWidget {
     required this.color,
     this.icon,
     this.compact = false,
+    this.tabularFigures = false,
   });
 
   final String label;
   final Color color;
   final IconData? icon;
   final bool compact;
+  final bool tabularFigures;
 
   @override
   Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final fillAlpha = isDark ? 0.16 : 0.11;
+    final borderAlpha = isDark ? 0.36 : 0.28;
+
     return Container(
       padding: EdgeInsets.symmetric(
         horizontal: compact ? 8 : 10,
-        vertical: compact ? 3 : 5,
+        vertical: compact ? 3.5 : 5,
       ),
       decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.12),
+        color: color.withValues(alpha: fillAlpha),
         borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: color.withValues(alpha: 0.28)),
+        border: Border.all(color: color.withValues(alpha: borderAlpha)),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -42,7 +48,11 @@ class StatusPill extends StatelessWidget {
               color: color,
               fontSize: compact ? 11 : 12,
               fontWeight: FontWeight.w600,
+              letterSpacing: 0.1,
               height: 1.1,
+              fontFeatures: tabularFigures
+                  ? const <FontFeature>[FontFeature.tabularFigures()]
+                  : null,
             ),
           ),
         ],
@@ -63,17 +73,15 @@ class AnalysisStatusBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final skimColors = SkimColors.of(context);
     final (Color color, IconData icon) = switch (status) {
-      AnalysisStatus.queued => (const Color(0xFF64748B), Icons.schedule),
-      AnalysisStatus.processing => (
-          const Color(0xFF0284C7),
-          Icons.autorenew,
-        ),
+      AnalysisStatus.queued => (skimColors.neutral, Icons.schedule),
+      AnalysisStatus.processing => (skimColors.info, Icons.autorenew),
       AnalysisStatus.completed => (
-          SkimTheme.includeGreen,
+          skimColors.include,
           Icons.check_circle_outline,
         ),
-      AnalysisStatus.failed => (SkimTheme.excludeRed, Icons.error_outline),
+      AnalysisStatus.failed => (skimColors.exclude, Icons.error_outline),
     };
     return StatusPill(
       label: status.label,
@@ -96,10 +104,15 @@ class AnalysisDepthBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final skimColors = SkimColors.of(context);
     final (Color color, IconData icon) = switch (depth) {
-      AnalysisDepth.fullText => (SkimTheme.seedTeal, Icons.description_outlined),
+      AnalysisDepth.fullText => (
+          theme.colorScheme.primary,
+          Icons.description_outlined,
+        ),
       AnalysisDepth.abstractOnly => (
-          SkimTheme.deferAmber,
+          skimColors.defer,
           Icons.short_text_rounded,
         ),
     };
@@ -124,14 +137,25 @@ class RelationTypeBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final skimColors = SkimColors.of(context);
     final (Color color, IconData icon) = switch (type) {
-      RelationType.extendsWork => (SkimTheme.seedTeal, Icons.trending_up),
-      RelationType.contradicts => (SkimTheme.excludeRed, Icons.call_split),
-      RelationType.replicates => (SkimTheme.includeGreen, Icons.verified_outlined),
-      RelationType.borrowsMethod => (const Color(0xFF4F46E5), Icons.build_outlined),
-      RelationType.opensNewBranch => (const Color(0xFF7C3AED), Icons.alt_route),
-      RelationType.supersedes => (SkimTheme.deferAmber, Icons.upgrade),
-      RelationType.related => (const Color(0xFF64748B), Icons.link),
+      RelationType.extendsWork => (
+          theme.colorScheme.primary,
+          Icons.trending_up,
+        ),
+      RelationType.contradicts => (skimColors.exclude, Icons.call_split),
+      RelationType.replicates => (
+          skimColors.include,
+          Icons.verified_outlined,
+        ),
+      RelationType.borrowsMethod => (
+          skimColors.frontier,
+          Icons.build_outlined,
+        ),
+      RelationType.opensNewBranch => (skimColors.info, Icons.alt_route),
+      RelationType.supersedes => (skimColors.defer, Icons.upgrade),
+      RelationType.related => (skimColors.neutral, Icons.link),
     };
     return StatusPill(
       label: type.label,
@@ -154,12 +178,14 @@ class QuestionStatusBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final skimColors = SkimColors.of(context);
     final Color color = switch (status) {
-      QuestionStatus.open => const Color(0xFF475569),
-      QuestionStatus.active => SkimTheme.seedTeal,
-      QuestionStatus.partiallyAddressed => SkimTheme.deferAmber,
-      QuestionStatus.resolved => SkimTheme.includeGreen,
-      QuestionStatus.archived => const Color(0xFF64748B),
+      QuestionStatus.open => skimColors.frontier,
+      QuestionStatus.active => theme.colorScheme.primary,
+      QuestionStatus.partiallyAddressed => skimColors.defer,
+      QuestionStatus.resolved => skimColors.include,
+      QuestionStatus.archived => skimColors.neutral,
     };
     return StatusPill(
       label: status.label,
@@ -177,18 +203,21 @@ class ChannelBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final skimColors = SkimColors.of(context);
     final label = _friendlyChannelName(channel);
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       decoration: BoxDecoration(
-        color: theme.colorScheme.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(8),
+        color: skimColors.elevatedBg,
+        borderRadius: BorderRadius.circular(7),
+        border: Border.all(color: skimColors.border),
       ),
       child: Text(
         label,
         style: theme.textTheme.labelSmall?.copyWith(
-          color: theme.colorScheme.onSurfaceVariant,
-          fontWeight: FontWeight.w500,
+          color: skimColors.subtleText,
+          fontWeight: FontWeight.w600,
+          letterSpacing: 0.15,
         ),
       ),
     );
@@ -221,20 +250,23 @@ class ScoreBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final skimColors = SkimColors.of(context);
     final clamped = score.clamp(0.0, 1.0);
     final pct = (clamped * 100).round();
     final Color color;
     if (clamped >= 0.75) {
-      color = SkimTheme.includeGreen;
+      color = skimColors.include;
     } else if (clamped >= 0.5) {
-      color = SkimTheme.seedTeal;
+      color = theme.colorScheme.primary;
     } else {
-      color = const Color(0xFF64748B);
+      color = skimColors.neutral;
     }
     return StatusPill(
       label: '$label $pct%',
       color: color,
       compact: true,
+      tabularFigures: true,
     );
   }
 }

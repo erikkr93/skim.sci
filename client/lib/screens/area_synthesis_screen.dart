@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
@@ -6,13 +7,31 @@ import '../models/skim_models.dart';
 import '../providers/skim_providers.dart';
 import '../theme/skim_theme.dart';
 import '../widgets/area_questions_dialog.dart';
-import '../widgets/status_badges.dart';
 
 const List<String> _kStarterPrompts = <String>[
   'What are the biggest breakthroughs in our seed papers?',
   'Where do our papers agree or contradict each other?',
   'What high-impact experiment or question should we explore next?',
 ];
+
+Future<void> _copyMarkdownToClipboard(
+  BuildContext context, {
+  required String text,
+  required String confirmationMessage,
+}) async {
+  final trimmed = text.trim();
+  if (trimmed.isEmpty) return;
+  final messenger = ScaffoldMessenger.of(context);
+  await Clipboard.setData(ClipboardData(text: trimmed));
+  messenger
+    ..hideCurrentSnackBar()
+    ..showSnackBar(
+      SnackBar(
+        content: Text(confirmationMessage),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+}
 
 /// Combined Area-Wide Synthesis overview and interactive grounded Area Chat.
 class AreaSynthesisScreen extends StatelessWidget {
@@ -23,6 +42,7 @@ class AreaSynthesisScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isWide = MediaQuery.sizeOf(context).width >= 960;
+    final skimColors = SkimColors.of(context);
     final synthesisPane = _SynthesisOverviewPane(
       key: ValueKey<String>('synthesis_${area.id}'),
       area: area,
@@ -37,7 +57,7 @@ class AreaSynthesisScreen extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
           Expanded(flex: 5, child: synthesisPane),
-          const VerticalDivider(width: 1),
+          VerticalDivider(width: 1, color: skimColors.border),
           Expanded(flex: 5, child: chatPane),
         ],
       );
@@ -50,10 +70,10 @@ class AreaSynthesisScreen extends StatelessWidget {
       child: Column(
         children: <Widget>[
           Material(
-            color: theme.appBarTheme.backgroundColor ?? scheme.surface,
+            color: skimColors.cardBg,
             child: TabBar(
               labelColor: scheme.primary,
-              unselectedLabelColor: scheme.onSurfaceVariant,
+              unselectedLabelColor: skimColors.subtleText,
               indicatorColor: scheme.primary,
               tabs: const <Tab>[
                 Tab(
@@ -67,7 +87,7 @@ class AreaSynthesisScreen extends StatelessWidget {
               ],
             ),
           ),
-          const Divider(height: 1),
+          Divider(height: 1, color: skimColors.border),
           Expanded(
             child: TabBarView(
               children: <Widget>[synthesisPane, chatPane],
@@ -140,6 +160,7 @@ class _SynthesisOverviewPaneState
     final papersAsync = ref.watch(includedPapersProvider(widget.area.id));
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final skimColors = SkimColors.of(context);
 
     final paperById = <String, IncludedPaperItem>{
       for (final item in papersAsync.valueOrNull ?? const <IncludedPaperItem>[])
@@ -153,7 +174,7 @@ class _SynthesisOverviewPaneState
       children: <Widget>[
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-          color: scheme.surface,
+          color: skimColors.cardBg,
           child: Wrap(
             spacing: 8,
             runSpacing: 8,
@@ -167,7 +188,9 @@ class _SynthesisOverviewPaneState
                   Text('Synthesis overview', style: theme.textTheme.titleMedium),
                   Text(
                     'Cross-paper answers updated by the pipeline',
-                    style: theme.textTheme.bodySmall,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: skimColors.subtleText,
+                    ),
                   ),
                 ],
               ),
@@ -208,7 +231,7 @@ class _SynthesisOverviewPaneState
             ],
           ),
         ),
-        const Divider(height: 1),
+        Divider(height: 1, color: skimColors.border),
         Expanded(
           child: questionsAsync.when(
             loading: () => const Center(child: CircularProgressIndicator()),
@@ -218,10 +241,10 @@ class _SynthesisOverviewPaneState
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
-                    const Icon(
+                    Icon(
                       Icons.error_outline,
                       size: 40,
-                      color: SkimTheme.excludeRed,
+                      color: skimColors.exclude,
                     ),
                     const SizedBox(height: 10),
                     Text(
@@ -279,7 +302,7 @@ class _SynthesisOverviewPaneState
                               Text(
                                 'Add or enable macro questions to synthesize insights across your included papers.',
                                 style: theme.textTheme.bodyMedium?.copyWith(
-                                  color: scheme.onSurfaceVariant,
+                                  color: skimColors.subtleText,
                                 ),
                                 textAlign: TextAlign.center,
                               ),
@@ -338,9 +361,11 @@ class _SynthesisQuestionCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final skimColors = SkimColors.of(context);
     final currentAnswer = answer;
 
     return Card(
+      clipBehavior: Clip.antiAlias,
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
@@ -354,24 +379,51 @@ class _SynthesisQuestionCard extends StatelessWidget {
                   height: 26,
                   alignment: Alignment.center,
                   decoration: BoxDecoration(
-                    color: scheme.primaryContainer,
+                    color: scheme.primary.withValues(alpha: 0.14),
                     borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: scheme.primary.withValues(alpha: 0.35),
+                    ),
                   ),
                   child: Text(
                     '$index',
                     style: theme.textTheme.labelMedium?.copyWith(
-                      color: scheme.onPrimaryContainer,
+                      fontFamily: SkimTheme.monoFontFamily,
+                      color: scheme.primary,
                       fontWeight: FontWeight.w700,
+                      fontFeatures: const <FontFeature>[
+                        FontFeature.tabularFigures(),
+                      ],
                     ),
                   ),
                 ),
                 const SizedBox(width: 10),
                 Expanded(
-                  child: Text(
-                    question.questionText,
-                    style: theme.textTheme.titleMedium,
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 2),
+                    child: Text(
+                      question.questionText,
+                      style: theme.textTheme.titleMedium,
+                    ),
                   ),
                 ),
+                if (currentAnswer != null &&
+                    currentAnswer.answerMarkdown.trim().isNotEmpty)
+                  IconButton(
+                    tooltip: 'Copy answer',
+                    visualDensity: VisualDensity.compact,
+                    iconSize: 17,
+                    onPressed: () => _copyMarkdownToClipboard(
+                      context,
+                      text: currentAnswer.answerMarkdown,
+                      confirmationMessage:
+                          'Synthesis answer copied to clipboard.',
+                    ),
+                    icon: Icon(
+                      Icons.content_copy_rounded,
+                      color: skimColors.subtleText,
+                    ),
+                  ),
               ],
             ),
             const SizedBox(height: 12),
@@ -380,33 +432,35 @@ class _SynthesisQuestionCard extends StatelessWidget {
                 width: double.infinity,
                 padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
-                  color: scheme.surfaceContainerHighest.withValues(alpha: 0.4),
+                  color: skimColors.elevatedBg.withValues(alpha: 0.65),
                   borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: skimColors.border),
                 ),
                 child: Row(
                   children: <Widget>[
                     Icon(
                       Icons.hourglass_empty_rounded,
                       size: 18,
-                      color: scheme.onSurfaceVariant,
+                      color: skimColors.subtleText,
                     ),
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
                         'Not synthesized yet. Click "Synthesize now" to generate an answer from your included papers.',
-                        style: theme.textTheme.bodySmall,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: skimColors.subtleText,
+                        ),
                       ),
                     ),
                   ],
                 ),
               )
-            else ...<Widget>[
+            else
               _SynthesisAnswerBody(
                 answer: currentAnswer,
                 paperById: paperById,
                 onTapPaper: onTapPaper,
               ),
-            ],
           ],
         ),
       ),
@@ -428,9 +482,11 @@ class _SynthesisAnswerBody extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final skimColors = SkimColors.of(context);
     final updatedAt =
         DateFormat.yMMMd().add_Hm().format(answer.generatedAt.toLocal());
-    final modelUsed = answer.modelUsed;
+    final modelUsed = answer.modelUsed?.trim();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -440,34 +496,56 @@ class _SynthesisAnswerBody extends StatelessWidget {
           runSpacing: 6,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: <Widget>[
-            StatusPill(
-              label:
-                  '${answer.seedCount} P1 seeds · ${answer.priority2Count} P2',
-              color: SkimTheme.seedTeal,
+            _TelemetryPill(
               icon: Icons.layers_outlined,
-              compact: true,
+              label: 'P1 ${answer.seedCount} · P2 ${answer.priority2Count}',
+              accentColor: scheme.primary,
             ),
+            if (modelUsed != null && modelUsed.isNotEmpty)
+              _TelemetryPill(
+                icon: Icons.auto_awesome_outlined,
+                label: modelUsed,
+                accentColor: skimColors.frontier,
+              ),
             Text(
               'Updated $updatedAt',
-              style: theme.textTheme.bodySmall,
-            ),
-            if (modelUsed != null && modelUsed.trim().isNotEmpty)
-              StatusPill(
-                label: modelUsed.trim(),
-                color: SkimTheme.infoSlate,
-                compact: true,
+              style: theme.textTheme.labelSmall?.copyWith(
+                fontFamily: SkimTheme.monoFontFamily,
+                fontSize: 11,
+                color: skimColors.subtleText,
+                fontFeatures: const <FontFeature>[
+                  FontFeature.tabularFigures(),
+                ],
               ),
+            ),
           ],
         ),
         const SizedBox(height: 12),
-        _SimpleMarkdownText(text: answer.answerMarkdown),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(10),
+          child: Container(
+            width: double.infinity,
+            padding: const EdgeInsets.fromLTRB(14, 10, 12, 10),
+            decoration: BoxDecoration(
+              color: skimColors.elevatedBg.withValues(alpha: 0.38),
+              border: Border(
+                left: BorderSide(color: skimColors.frontier, width: 2.5),
+              ),
+            ),
+            child: SelectionArea(
+              child: _SimpleMarkdownText(text: answer.answerMarkdown),
+            ),
+          ),
+        ),
         if (answer.citedWorkIds.isNotEmpty) ...<Widget>[
           const SizedBox(height: 12),
           Text(
-            'Cited papers',
-            style: theme.textTheme.labelSmall?.copyWith(
-              color: theme.colorScheme.onSurfaceVariant,
-              fontWeight: FontWeight.w600,
+            'CITED PAPERS',
+            style: TextStyle(
+              fontSize: 10.5,
+              letterSpacing: 0.8,
+              color: skimColors.subtleText,
+              fontWeight: FontWeight.w700,
             ),
           ),
           const SizedBox(height: 6),
@@ -478,6 +556,53 @@ class _SynthesisAnswerBody extends StatelessWidget {
           ),
         ],
       ],
+    );
+  }
+}
+
+class _TelemetryPill extends StatelessWidget {
+  const _TelemetryPill({
+    required this.label,
+    required this.accentColor,
+    this.icon,
+  });
+
+  final String label;
+  final Color accentColor;
+  final IconData? icon;
+
+  @override
+  Widget build(BuildContext context) {
+    final pillIcon = icon;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+      decoration: BoxDecoration(
+        color: accentColor.withValues(alpha: 0.13),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: accentColor.withValues(alpha: 0.34)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          if (pillIcon != null) ...<Widget>[
+            Icon(pillIcon, size: 12, color: accentColor),
+            const SizedBox(width: 5),
+          ],
+          Text(
+            label,
+            style: TextStyle(
+              fontFamily: SkimTheme.monoFontFamily,
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+              color: accentColor,
+              height: 1.1,
+              fontFeatures: const <FontFeature>[
+                FontFeature.tabularFigures(),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -494,6 +619,9 @@ class _AreaChatPane extends ConsumerStatefulWidget {
 class _AreaChatPaneState extends ConsumerState<_AreaChatPane> {
   final TextEditingController _composerController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
+  late final FocusNode _composerFocusNode = FocusNode(
+    onKeyEvent: _handleComposerKeyEvent,
+  );
 
   String? _activeSessionId;
   String _scope = 'all_included';
@@ -505,9 +633,28 @@ class _AreaChatPaneState extends ConsumerState<_AreaChatPane> {
 
   @override
   void dispose() {
+    _composerFocusNode.dispose();
     _composerController.dispose();
     _scrollController.dispose();
     super.dispose();
+  }
+
+  KeyEventResult _handleComposerKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    final isEnter = event.logicalKey == LogicalKeyboardKey.enter ||
+        event.logicalKey == LogicalKeyboardKey.numpadEnter;
+    if (!isEnter) {
+      return KeyEventResult.ignored;
+    }
+    if (HardwareKeyboard.instance.isShiftPressed) {
+      return KeyEventResult.ignored;
+    }
+    if (!_isSending && _composerController.text.trim().isNotEmpty) {
+      _sendMessage();
+    }
+    return KeyEventResult.handled;
   }
 
   void _scrollToBottom() {
@@ -529,6 +676,7 @@ class _AreaChatPaneState extends ConsumerState<_AreaChatPane> {
       _lastTurnMessages = const <AreaChatMessage>[];
       _lastTurnAssistantId = null;
     });
+    _composerFocusNode.requestFocus();
   }
 
   void _selectSession(AreaChatSession session) {
@@ -648,6 +796,10 @@ class _AreaChatPaneState extends ConsumerState<_AreaChatPane> {
     ref.read(activeTabIndexProvider.notifier).state = 1;
   }
 
+  void _openTriage() {
+    ref.read(activeTabIndexProvider.notifier).state = 0;
+  }
+
   List<AreaChatMessage> _mergeMessages(List<AreaChatMessage> serverMessages) {
     final merged = <AreaChatMessage>[...serverMessages];
     final lastAssistantId = _lastTurnAssistantId;
@@ -677,9 +829,10 @@ class _AreaChatPaneState extends ConsumerState<_AreaChatPane> {
         sessionsAsync.valueOrNull ?? const <AreaChatSession>[];
     final hasMatchingSession = activeSessionId != null &&
         sessions.any((AreaChatSession s) => s.id == activeSessionId);
+    final includedPapers =
+        papersAsync.valueOrNull ?? const <IncludedPaperItem>[];
     final paperById = <String, IncludedPaperItem>{
-      for (final item in papersAsync.valueOrNull ?? const <IncludedPaperItem>[])
-        item.workId: item,
+      for (final item in includedPapers) item.workId: item,
     };
 
     final serverMessages =
@@ -690,7 +843,7 @@ class _AreaChatPaneState extends ConsumerState<_AreaChatPane> {
         visibleMessages.isEmpty;
 
     final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final skimColors = SkimColors.of(context);
     final errorBanner = _errorBanner;
 
     return Column(
@@ -698,7 +851,7 @@ class _AreaChatPaneState extends ConsumerState<_AreaChatPane> {
       children: <Widget>[
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-          color: scheme.surface,
+          color: skimColors.cardBg,
           child: Wrap(
             spacing: 8,
             runSpacing: 8,
@@ -711,16 +864,20 @@ class _AreaChatPaneState extends ConsumerState<_AreaChatPane> {
                   ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 220),
                     child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 2,
+                      ),
                       decoration: BoxDecoration(
-                        color: scheme.surfaceContainerHighest
-                            .withValues(alpha: 0.55),
+                        color: skimColors.elevatedBg.withValues(alpha: 0.7),
                         borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: skimColors.border),
                       ),
                       child: DropdownButtonHideUnderline(
                         child: DropdownButton<String>(
                           isExpanded: true,
                           isDense: true,
+                          dropdownColor: skimColors.cardBg,
                           value: hasMatchingSession ? activeSessionId : null,
                           hint: Text(
                             activeSessionId != null
@@ -731,8 +888,11 @@ class _AreaChatPaneState extends ConsumerState<_AreaChatPane> {
                               fontWeight: FontWeight.w500,
                             ),
                           ),
-                          icon:
-                              const Icon(Icons.keyboard_arrow_down, size: 18),
+                          icon: Icon(
+                            Icons.keyboard_arrow_down,
+                            size: 18,
+                            color: skimColors.subtleText,
+                          ),
                           items: sessions
                               .map(
                                 (AreaChatSession s) =>
@@ -795,7 +955,7 @@ class _AreaChatPaneState extends ConsumerState<_AreaChatPane> {
             ],
           ),
         ),
-        const Divider(height: 1),
+        Divider(height: 1, color: skimColors.border),
         if (errorBanner != null)
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
@@ -810,6 +970,9 @@ class _AreaChatPaneState extends ConsumerState<_AreaChatPane> {
               : visibleMessages.isEmpty
                   ? _ChatEmptyState(
                       scope: _scope,
+                      includedPaperCount: includedPapers.length,
+                      isLoadingPapers: papersAsync.isLoading,
+                      onOpenTriage: _openTriage,
                       onTapPrompt: (String prompt) => _sendMessage(prompt),
                     )
                   : ListView.builder(
@@ -832,45 +995,78 @@ class _AreaChatPaneState extends ConsumerState<_AreaChatPane> {
                       },
                     ),
         ),
-        const Divider(height: 1),
+        Divider(height: 1, color: skimColors.border),
         Container(
-          padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
-          color: scheme.surface,
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: <Widget>[
-              Expanded(
-                child: TextField(
-                  controller: _composerController,
-                  enabled: !_isSending,
-                  minLines: 1,
-                  maxLines: 4,
-                  textInputAction: TextInputAction.send,
-                  onSubmitted: (String _) => _sendMessage(),
-                  decoration: InputDecoration(
-                    hintText: _scope == 'seeds_only'
-                        ? 'Ask across your P1 seed papers...'
-                        : 'Ask across your seed (P1) and P2 papers...',
-                    isDense: true,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              IconButton.filled(
-                tooltip: 'Send message',
-                onPressed: _isSending ? null : () => _sendMessage(),
-                icon: _isSending
-                    ? const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: Colors.white,
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+          color: skimColors.cardBg,
+          child: ValueListenableBuilder<TextEditingValue>(
+            valueListenable: _composerController,
+            builder: (
+              BuildContext context,
+              TextEditingValue value,
+              Widget? _,
+            ) {
+              final canSend = !_isSending && value.text.trim().isNotEmpty;
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: <Widget>[
+                      Expanded(
+                        child: TextField(
+                          controller: _composerController,
+                          focusNode: _composerFocusNode,
+                          enabled: !_isSending,
+                          minLines: 1,
+                          maxLines: 4,
+                          keyboardType: TextInputType.multiline,
+                          textInputAction: TextInputAction.newline,
+                          decoration: InputDecoration(
+                            hintText: _scope == 'seeds_only'
+                                ? 'Ask across your P1 seed papers...'
+                                : 'Ask across your seed (P1) and P2 papers...',
+                            isDense: true,
+                            suffixIcon: value.text.isNotEmpty && !_isSending
+                                ? IconButton(
+                                    tooltip: 'Clear draft',
+                                    iconSize: 16,
+                                    onPressed: _composerController.clear,
+                                    icon: const Icon(Icons.close),
+                                  )
+                                : null,
+                          ),
                         ),
-                      )
-                    : const Icon(Icons.send_rounded, size: 18),
-              ),
-            ],
+                      ),
+                      const SizedBox(width: 8),
+                      IconButton.filled(
+                        tooltip: 'Send message (Enter)',
+                        onPressed: canSend ? () => _sendMessage() : null,
+                        icon: _isSending
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(Icons.send_rounded, size: 18),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 5),
+                  Text(
+                    'Enter to send · Shift+Enter for new line',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      fontFamily: SkimTheme.monoFontFamily,
+                      fontSize: 10.5,
+                      color: skimColors.subtleText,
+                    ),
+                  ),
+                ],
+              );
+            },
           ),
         ),
       ],
@@ -881,18 +1077,26 @@ class _AreaChatPaneState extends ConsumerState<_AreaChatPane> {
 class _ChatEmptyState extends StatelessWidget {
   const _ChatEmptyState({
     required this.scope,
+    required this.includedPaperCount,
+    required this.isLoadingPapers,
+    required this.onOpenTriage,
     required this.onTapPrompt,
   });
 
   final String scope;
+  final int includedPaperCount;
+  final bool isLoadingPapers;
+  final VoidCallback onOpenTriage;
   final ValueChanged<String> onTapPrompt;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final scopeLabel =
-        scope == 'seeds_only' ? 'P1 seed papers' : 'P1 seed and P2 included papers';
+    final skimColors = SkimColors.of(context);
+    final scopeLabel = scope == 'seeds_only'
+        ? 'P1 seed papers'
+        : 'P1 seed and P2 included papers';
 
     return Center(
       child: SingleChildScrollView(
@@ -905,12 +1109,15 @@ class _ChatEmptyState extends StatelessWidget {
               Container(
                 padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
-                  color: scheme.primaryContainer.withValues(alpha: 0.65),
+                  color: scheme.primary.withValues(alpha: 0.12),
                   shape: BoxShape.circle,
+                  border: Border.all(
+                    color: scheme.primary.withValues(alpha: 0.30),
+                  ),
                 ),
                 child: Icon(
                   Icons.forum_outlined,
-                  size: 32,
+                  size: 30,
                   color: scheme.primary,
                 ),
               ),
@@ -923,24 +1130,97 @@ class _ChatEmptyState extends StatelessWidget {
               Text(
                 'Answers are grounded in your $scopeLabel and include clickable citations.',
                 style: theme.textTheme.bodyMedium?.copyWith(
-                  color: scheme.onSurfaceVariant,
+                  color: skimColors.subtleText,
                 ),
                 textAlign: TextAlign.center,
               ),
+              if (!isLoadingPapers && includedPaperCount == 0) ...<Widget>[
+                const SizedBox(height: 14),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    color: skimColors.defer.withValues(alpha: 0.11),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: skimColors.defer.withValues(alpha: 0.34),
+                    ),
+                  ),
+                  child: Row(
+                    children: <Widget>[
+                      Icon(
+                        Icons.info_outline_rounded,
+                        size: 18,
+                        color: skimColors.defer,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'No included papers in this area yet. Triage candidates or add seeds for grounded citations.',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.onSurface,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      TextButton(
+                        onPressed: onOpenTriage,
+                        child: const Text('Triage'),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
               const SizedBox(height: 18),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                alignment: WrapAlignment.center,
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: <Widget>[
                   for (final prompt in _kStarterPrompts)
-                    ActionChip(
-                      avatar: const Icon(Icons.auto_awesome_outlined, size: 15),
-                      label: Text(
-                        prompt,
-                        softWrap: true,
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Material(
+                        color: skimColors.cardBg,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          side: BorderSide(color: skimColors.border),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: InkWell(
+                          onTap: () => onTapPrompt(prompt),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 11,
+                            ),
+                            child: Row(
+                              children: <Widget>[
+                                Icon(
+                                  Icons.auto_awesome_outlined,
+                                  size: 16,
+                                  color: skimColors.frontier,
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    prompt,
+                                    style: theme.textTheme.bodyMedium?.copyWith(
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Icon(
+                                  Icons.north_east_rounded,
+                                  size: 15,
+                                  color: skimColors.subtleText,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
                       ),
-                      onPressed: () => onTapPrompt(prompt),
                     ),
                 ],
               ),
@@ -967,56 +1247,114 @@ class _ChatMessageBubble extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final skimColors = SkimColors.of(context);
+    final isDark = theme.brightness == Brightness.dark;
     final isUser = message.role == 'user';
-    final modelUsed = message.modelUsed;
+    final modelUsed = message.modelUsed?.trim();
 
     return Align(
       alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 620),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          padding: EdgeInsets.fromLTRB(
+            14,
+            isUser ? 10 : 8,
+            isUser ? 14 : 10,
+            10,
+          ),
           decoration: BoxDecoration(
             color: isUser
-                ? scheme.primaryContainer
-                : theme.cardTheme.color ?? scheme.surface,
+                ? scheme.primary.withValues(alpha: isDark ? 0.16 : 0.10)
+                : skimColors.cardBg,
             borderRadius: BorderRadius.only(
               topLeft: const Radius.circular(14),
               topRight: const Radius.circular(14),
               bottomLeft: Radius.circular(isUser ? 14 : 4),
               bottomRight: Radius.circular(isUser ? 4 : 14),
             ),
-            border: isUser ? null : Border.all(color: theme.dividerColor),
+            border: Border.all(
+              color: isUser
+                  ? scheme.primary.withValues(alpha: isDark ? 0.40 : 0.28)
+                  : skimColors.border,
+            ),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              if (isUser)
-                SelectableText(
-                  message.content,
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    color: scheme.onPrimaryContainer,
-                  ),
-                )
-              else
-                _SimpleMarkdownText(text: message.content),
+              if (!isUser) ...<Widget>[
+                Row(
+                  children: <Widget>[
+                    Icon(
+                      Icons.auto_awesome_outlined,
+                      size: 13,
+                      color: skimColors.frontier,
+                    ),
+                    const SizedBox(width: 5),
+                    Text(
+                      'SYNTHESIS',
+                      style: TextStyle(
+                        fontFamily: SkimTheme.monoFontFamily,
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.7,
+                        color: skimColors.frontier,
+                      ),
+                    ),
+                    if (modelUsed != null && modelUsed.isNotEmpty) ...<Widget>[
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          modelUsed,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontFamily: SkimTheme.monoFontFamily,
+                            fontSize: 10.5,
+                            color: skimColors.subtleText,
+                          ),
+                        ),
+                      ),
+                    ] else
+                      const Spacer(),
+                    IconButton(
+                      tooltip: 'Copy answer',
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 26,
+                        minHeight: 26,
+                      ),
+                      iconSize: 14.5,
+                      onPressed: () => _copyMarkdownToClipboard(
+                        context,
+                        text: message.content,
+                        confirmationMessage: 'Response copied to clipboard.',
+                      ),
+                      icon: Icon(
+                        Icons.content_copy_rounded,
+                        color: skimColors.subtleText,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+              ],
+              SelectionArea(
+                child: isUser
+                    ? Text(
+                        message.content,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: scheme.onSurface,
+                        ),
+                      )
+                    : _SimpleMarkdownText(text: message.content),
+              ),
               if (!isUser && message.citedWorkIds.isNotEmpty) ...<Widget>[
                 const SizedBox(height: 10),
                 _CitedPapersWrap(
                   workIds: message.citedWorkIds,
                   paperById: paperById,
                   onTapPaper: onTapPaper,
-                ),
-              ],
-              if (!isUser &&
-                  modelUsed != null &&
-                  modelUsed.trim().isNotEmpty) ...<Widget>[
-                const SizedBox(height: 6),
-                Text(
-                  modelUsed.trim(),
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: scheme.onSurfaceVariant,
-                  ),
                 ),
               ],
             ],
@@ -1033,28 +1371,33 @@ class _ThinkingBubble extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final skimColors = SkimColors.of(context);
     return Align(
       alignment: Alignment.centerLeft,
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         decoration: BoxDecoration(
-          color: theme.cardTheme.color ?? scheme.surface,
+          color: skimColors.cardBg,
           borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: theme.dividerColor),
+          border: Border.all(color: skimColors.border),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            const SizedBox(
+            SizedBox(
               width: 14,
               height: 14,
-              child: CircularProgressIndicator(strokeWidth: 2),
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: skimColors.frontier,
+              ),
             ),
             const SizedBox(width: 8),
             Text(
               'Synthesizing reply...',
-              style: theme.textTheme.bodySmall,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: skimColors.subtleText,
+              ),
             ),
           ],
         ),
@@ -1096,6 +1439,8 @@ class _CitedPapersWrap extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final skimColors = SkimColors.of(context);
     final seen = <String>{};
     final uniqueIds = <String>[
       for (final id in workIds)
@@ -1115,8 +1460,8 @@ class _CitedPapersWrap extends StatelessWidget {
                     : Icons.description_outlined,
                 size: 14,
                 color: paperById[workId]?.isPriority1 == true
-                    ? SkimTheme.seedTeal
-                    : null,
+                    ? scheme.primary
+                    : skimColors.subtleText,
               ),
               label: Text(_shortLabel(workId)),
               visualDensity: VisualDensity.compact,
@@ -1139,30 +1484,31 @@ class _InlineErrorBanner extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final skimColors = SkimColors.of(context);
     final dismiss = onDismiss;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: BoxDecoration(
-        color: SkimTheme.excludeRed.withValues(alpha: 0.1),
+        color: skimColors.exclude.withValues(alpha: 0.11),
         borderRadius: BorderRadius.circular(12),
         border: Border.all(
-          color: SkimTheme.excludeRed.withValues(alpha: 0.35),
+          color: skimColors.exclude.withValues(alpha: 0.36),
         ),
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          const Icon(
+          Icon(
             Icons.warning_amber_rounded,
             size: 18,
-            color: SkimTheme.excludeRed,
+            color: skimColors.exclude,
           ),
           const SizedBox(width: 8),
           Expanded(
             child: Text(
               message,
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    color: SkimTheme.excludeRed,
+                    color: skimColors.exclude,
                   ),
             ),
           ),
@@ -1174,7 +1520,7 @@ class _InlineErrorBanner extends StatelessWidget {
               visualDensity: VisualDensity.compact,
               padding: EdgeInsets.zero,
               constraints: const BoxConstraints(),
-              icon: const Icon(Icons.close, color: SkimTheme.excludeRed),
+              icon: Icon(Icons.close, color: skimColors.exclude),
             ),
         ],
       ),
@@ -1182,8 +1528,8 @@ class _InlineErrorBanner extends StatelessWidget {
   }
 }
 
-/// Lightweight markdown-style renderer (headings, bullets, bold spans)
-/// avoiding an extra package dependency.
+/// Lightweight markdown-style renderer (headings, bullets, bold & inline-code spans)
+/// avoiding an extra package dependency. Wrap in [SelectionArea] for multi-line selection.
 class _SimpleMarkdownText extends StatelessWidget {
   const _SimpleMarkdownText({required this.text});
 
@@ -1192,8 +1538,18 @@ class _SimpleMarkdownText extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final baseStyle = theme.textTheme.bodyMedium ?? const TextStyle();
+    final scheme = theme.colorScheme;
+    final skimColors = SkimColors.of(context);
+    final baseStyle = (theme.textTheme.bodyMedium ?? const TextStyle())
+        .copyWith(height: 1.52, color: scheme.onSurface);
     final boldStyle = baseStyle.copyWith(fontWeight: FontWeight.w700);
+    final codeStyle = baseStyle.copyWith(
+      fontFamily: SkimTheme.monoFontFamily,
+      fontSize: (baseStyle.fontSize ?? 14) - 1,
+      backgroundColor: skimColors.elevatedBg,
+      color: scheme.primary,
+    );
+
     final lines = text.split('\n');
     final children = <Widget>[];
 
@@ -1209,7 +1565,7 @@ class _SimpleMarkdownText extends StatelessWidget {
         children.add(
           Padding(
             padding: const EdgeInsets.only(top: 6, bottom: 2),
-            child: SelectableText(
+            child: Text(
               trimmed.substring(4),
               style: theme.textTheme.titleSmall?.copyWith(
                 fontWeight: FontWeight.w700,
@@ -1222,8 +1578,8 @@ class _SimpleMarkdownText extends StatelessWidget {
       if (trimmed.startsWith('## ')) {
         children.add(
           Padding(
-            padding: const EdgeInsets.only(top: 8, bottom: 2),
-            child: SelectableText(
+            padding: const EdgeInsets.only(top: 8, bottom: 3),
+            child: Text(
               trimmed.substring(3),
               style: theme.textTheme.titleSmall?.copyWith(
                 fontWeight: FontWeight.w700,
@@ -1237,7 +1593,7 @@ class _SimpleMarkdownText extends StatelessWidget {
         children.add(
           Padding(
             padding: const EdgeInsets.only(top: 8, bottom: 4),
-            child: SelectableText(
+            child: Text(
               trimmed.substring(2),
               style: theme.textTheme.titleMedium,
             ),
@@ -1249,14 +1605,22 @@ class _SimpleMarkdownText extends StatelessWidget {
       if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
         children.add(
           Padding(
-            padding: const EdgeInsets.only(left: 4, bottom: 3),
+            padding: const EdgeInsets.only(left: 4, bottom: 4),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Text('•  ', style: boldStyle),
+                Text(
+                  '•  ',
+                  style: boldStyle.copyWith(color: skimColors.frontier),
+                ),
                 Expanded(
-                  child: SelectableText.rich(
-                    _parseBoldSpans(trimmed.substring(2), baseStyle, boldStyle),
+                  child: Text.rich(
+                    _parseInlineSpans(
+                      trimmed.substring(2),
+                      baseStyle,
+                      boldStyle,
+                      codeStyle,
+                    ),
                   ),
                 ),
               ],
@@ -1268,9 +1632,9 @@ class _SimpleMarkdownText extends StatelessWidget {
 
       children.add(
         Padding(
-          padding: const EdgeInsets.only(bottom: 3),
-          child: SelectableText.rich(
-            _parseBoldSpans(trimmed, baseStyle, boldStyle),
+          padding: const EdgeInsets.only(bottom: 4),
+          child: Text.rich(
+            _parseInlineSpans(trimmed, baseStyle, boldStyle, codeStyle),
           ),
         ),
       );
@@ -1282,12 +1646,13 @@ class _SimpleMarkdownText extends StatelessWidget {
     );
   }
 
-  TextSpan _parseBoldSpans(
+  TextSpan _parseInlineSpans(
     String input,
     TextStyle baseStyle,
     TextStyle boldStyle,
+    TextStyle codeStyle,
   ) {
-    final pattern = RegExp(r'\*\*(.+?)\*\*');
+    final pattern = RegExp(r'\*\*(.+?)\*\*|`([^`]+)`');
     final spans = <InlineSpan>[];
     var lastEnd = 0;
 
@@ -1301,8 +1666,11 @@ class _SimpleMarkdownText extends StatelessWidget {
         );
       }
       final boldText = match.group(1);
+      final codeText = match.group(2);
       if (boldText != null) {
         spans.add(TextSpan(text: boldText, style: boldStyle));
+      } else if (codeText != null) {
+        spans.add(TextSpan(text: codeText, style: codeStyle));
       }
       lastEnd = match.end;
     }
