@@ -1,0 +1,13 @@
+-- Optional local development seed data for skim.sci.
+-- Because scientific_areas.user_id references auth.users(id), create a local test
+-- user via Supabase Auth (Studio or CLI) before inserting seed rows referencing
+-- that user's UUID.
+--
+-- Example:
+-- insert into public.scientific_areas (user_id, name, description, query_config)
+-- values (
+--   '00000000-0000-0000-0000-000000000000',
+--   'Example Area',
+--   'Natural-language description of the scientific area to track daily.',
+--   '{"keywords": ["example"]}'::jsonb
+-- );
