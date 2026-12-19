@@ -857,16 +857,16 @@ class _SeedPaperTile extends StatelessWidget {
   }
 }
 
-class _ScanRunsSection extends StatefulWidget {
+class _ScanRunsSection extends ConsumerStatefulWidget {
   const _ScanRunsSection({required this.areaId});
 
   final String areaId;
 
   @override
-  State<_ScanRunsSection> createState() => _ScanRunsSectionState();
+  ConsumerState<_ScanRunsSection> createState() => _ScanRunsSectionState();
 }
 
-class _ScanRunsSectionState extends State<_ScanRunsSection> {
+class _ScanRunsSectionState extends ConsumerState<_ScanRunsSection> {
   bool _expanded = false;
 
   @override
@@ -879,8 +879,12 @@ class _ScanRunsSectionState extends State<_ScanRunsSection> {
         childrenPadding: const EdgeInsets.only(bottom: 8),
         leading: const Icon(Icons.history, size: 20),
         title: Text('Recent scan runs', style: theme.textTheme.titleSmall),
-        onExpansionChanged: (bool expanded) =>
-            setState(() => _expanded = expanded),
+        onExpansionChanged: (bool expanded) {
+          setState(() => _expanded = expanded);
+          if (expanded) {
+            ref.invalidate(scanRunsProvider(widget.areaId));
+          }
+        },
         children: <Widget>[
           if (_expanded) _ScanRunsBody(areaId: widget.areaId),
         ],
@@ -933,15 +937,34 @@ class _ScanRunsBody extends ConsumerWidget {
         if (runs.isEmpty) {
           return Padding(
             padding: const EdgeInsets.symmetric(vertical: 6),
-            child: Text(
-              'No scan runs recorded yet.',
-              style: theme.textTheme.bodySmall,
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    'No scan runs recorded yet.',
+                    style: theme.textTheme.bodySmall,
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: () => ref.invalidate(scanRunsProvider(areaId)),
+                  icon: const Icon(Icons.refresh, size: 16),
+                  label: const Text('Refresh'),
+                ),
+              ],
             ),
           );
         }
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                onPressed: () => ref.invalidate(scanRunsProvider(areaId)),
+                icon: const Icon(Icons.refresh, size: 16),
+                label: const Text('Refresh'),
+              ),
+            ),
             for (final run in runs) _ScanRunTile(run: run),
           ],
         );

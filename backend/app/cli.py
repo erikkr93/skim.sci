@@ -196,6 +196,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     print(json.dumps(output, indent=2, default=str))
+
+    if args.command == "scan":
+        scan_runs = output.get("runs", [])
+        if scan_runs and all(r.get("status") == "failed" for r in scan_runs):
+            return 1
+    elif args.command == "analyze":
+        processed = int(output.get("processed", 0))
+        failed_count = int(output.get("failed", 0))
+        if processed > 0 and failed_count == processed:
+            return 1
+    elif args.command == "run-daily":
+        scan_runs = output["scan"]["runs"]
+        processed = int(output["analyze"]["processed"])
+        failed_count = int(output["analyze"]["failed"])
+        if scan_runs and all(r.get("status") == "failed" for r in scan_runs):
+            return 1
+        if not scan_runs and processed > 0 and failed_count == processed:
+            return 1
+
     return 0
 
 

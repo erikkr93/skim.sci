@@ -9,8 +9,8 @@ class Settings(BaseSettings):
     supabase_url: str
     supabase_service_role_key: str
     gemini_api_key: str
-    gemini_triage_model: str = "gemini-2.5-flash"
-    gemini_analysis_model: str = "gemini-2.5-flash"
+    gemini_triage_model: str = "gemini-3.5-flash-lite"
+    gemini_analysis_model: str = "gemini-3.5-flash-lite"
     gemini_embedding_model: str = "gemini-embedding-001"
     embedding_dimensions: int = 768
     openalex_api_key: str | None = None
