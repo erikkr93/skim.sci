@@ -91,7 +91,7 @@ class IncludedPapersScreen extends ConsumerWidget {
             }
           }
         }
-        selectedItem ??= items.first;
+        final activeItem = selectedItem ?? items.first;
 
         final listPane = RefreshIndicator(
           onRefresh: () async {
@@ -105,7 +105,7 @@ class IncludedPapersScreen extends ConsumerWidget {
                 const SizedBox(height: 10),
             itemBuilder: (BuildContext ctx, int index) {
               final item = items[index];
-              final isSelected = isSplitView && item.workId == selectedItem.workId;
+              final isSelected = isSplitView && item.workId == activeItem.workId;
               return _IncludedPaperCard(
                 item: item,
                 selected: isSelected,
@@ -138,7 +138,7 @@ class IncludedPapersScreen extends ConsumerWidget {
             ),
             const VerticalDivider(width: 1),
             Expanded(
-              child: PaperDetailPane(item: selectedItem),
+              child: PaperDetailPane(item: activeItem),
             ),
           ],
         );
