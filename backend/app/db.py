@@ -7,7 +7,13 @@ from typing import Any
 from supabase import create_client
 
 from app.config import Settings
-from app.models import NormalizedWork, PaperRelationOutput, QuestionMutation
+from app.models import (
+    AreaSynthesisAnswerOutput,
+    NormalizedWork,
+    PaperQuestionAnswerOutput,
+    PaperRelationOutput,
+    QuestionMutation,
+)
 from app.sources.dedup import canonicalize_work, compute_title_fingerprint, work_identity_keys
 
 logger = logging.getLogger(__name__)
@@ -493,6 +499,251 @@ class SkimRepository:
             .execute()
         )
         return list(resp.data or [])
+
+    def list_area_extraction_questions(
+        self,
+        area_id: str,
+        active_only: bool = True,
+    ) -> list[dict[str, Any]]:
+        """List configured per-paper extraction questions for an area."""
+        query = (
+            self.client.table("area_extraction_questions")
+            .select("*")
+            .eq("area_id", area_id)
+        )
+        if active_only:
+            query = query.eq("is_active", True)
+        resp = query.order("display_order").order("created_at").execute()
+        return list(resp.data or [])
+
+    def upsert_paper_question_answers(
+        self,
+        area_id: str,
+        work_id: str,
+        answers: list[PaperQuestionAnswerOutput],
+    ) -> list[dict[str, Any]]:
+        """Upsert structured extraction question answers for (area_id, work_id, question_id)."""
+        if not answers:
+            return []
+        deduped: dict[str, dict[str, Any]] = {}
+        for ans in answers:
+            qid = str(ans.question_id).strip()
+            text = str(ans.answer_text).strip()
+            if not qid or not text:
+                continue
+            deduped[qid] = {
+                "area_id": area_id,
+                "work_id": work_id,
+                "question_id": qid,
+                "answer_text": text,
+                "confidence": ans.confidence,
+                "evidence_quote": ans.evidence_quote,
+            }
+        rows = list(deduped.values())
+        if not rows:
+            return []
+        resp = (
+            self.client.table("paper_question_answers")
+            .upsert(rows, on_conflict="area_id,work_id,question_id")
+            .execute()
+        )
+        return list(resp.data or rows)
+
+    def list_area_question_answers(
+        self,
+        area_id: str,
+        work_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List extracted question answers for an area, optionally filtered to one work."""
+        query = (
+            self.client.table("paper_question_answers")
+            .select("*")
+            .eq("area_id", area_id)
+        )
+        if work_id is not None:
+            query = query.eq("work_id", work_id)
+        resp = query.execute()
+        return list(resp.data or [])
+
+    def list_papers_missing_extraction_answers(
+        self,
+        area_id: str,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Return included papers missing answers for any active extraction question."""
+        if limit <= 0:
+            return []
+        active_questions = self.list_area_extraction_questions(area_id, active_only=True)
+        if not active_questions:
+            return []
+
+        candidates_resp = (
+            self.client.table("area_candidates")
+            .select("area_id, work_id, priority, is_seed, scientific_areas(*), works(*)")
+            .eq("area_id", area_id)
+            .eq("decision", "included")
+            .execute()
+        )
+        candidates = list(candidates_resp.data or [])
+        if not candidates:
+            return []
+
+        # Prioritize P1 seeds when backfilling newly added extraction questions.
+        candidates.sort(
+            key=lambda row: 0 if (row.get("priority") == 1 or bool(row.get("is_seed"))) else 1
+        )
+
+        existing_answers = self.list_area_question_answers(area_id)
+        answered_by_work: dict[str, set[str]] = {}
+        for ans in existing_answers:
+            wid = str(ans.get("work_id") or "")
+            qid = str(ans.get("question_id") or "")
+            if wid and qid:
+                answered_by_work.setdefault(wid, set()).add(qid)
+
+        analyses_resp = (
+            self.client.table("paper_analyses")
+            .select("work_id, main_findings_summary, status")
+            .eq("area_id", area_id)
+            .execute()
+        )
+        summary_by_work: dict[str, str] = {}
+        for row in analyses_resp.data or []:
+            wid = str(row.get("work_id") or "")
+            summary = str(row.get("main_findings_summary") or "").strip()
+            if wid and summary:
+                summary_by_work[wid] = summary
+
+        items: list[dict[str, Any]] = []
+        for row in candidates:
+            aid = str(row["area_id"])
+            wid = str(row["work_id"])
+            answered = answered_by_work.get(wid, set())
+            missing = [q for q in active_questions if str(q.get("id") or "") not in answered]
+            if not missing:
+                continue
+            area_obj = row.get("area") or row.get("scientific_areas") or {}
+            work_obj = row.get("work") or row.get("works") or {}
+            items.append(
+                {
+                    "area_id": aid,
+                    "work_id": wid,
+                    "area": area_obj,
+                    "work": work_obj,
+                    "missing_questions": missing,
+                    "analysis_summary": summary_by_work.get(wid),
+                }
+            )
+            if len(items) >= limit:
+                break
+        return items
+
+    def list_area_synthesis_questions(
+        self,
+        area_id: str,
+        active_only: bool = True,
+    ) -> list[dict[str, Any]]:
+        """List area-wide synthesis questions ordered by display_order, created_at."""
+        query = (
+            self.client.table("area_synthesis_questions")
+            .select("*")
+            .eq("area_id", area_id)
+        )
+        if active_only:
+            query = query.eq("is_active", True)
+        resp = query.order("display_order").order("created_at").execute()
+        return list(resp.data or [])
+
+    def save_area_synthesis_answers(
+        self,
+        area_id: str,
+        answers: list[AreaSynthesisAnswerOutput],
+        seed_count: int,
+        priority2_count: int,
+        model_used: str,
+    ) -> list[dict[str, Any]]:
+        """Insert snapshot rows into area_synthesis_answers."""
+        if not answers:
+            return []
+        rows: list[dict[str, Any]] = []
+        for ans in answers:
+            qid = str(ans.question_id).strip()
+            body = str(ans.answer_markdown).strip()
+            if not qid or not body:
+                continue
+            cited = list(dict.fromkeys(str(w) for w in ans.cited_work_ids if w))
+            rows.append(
+                {
+                    "area_id": area_id,
+                    "question_id": qid,
+                    "answer_markdown": body,
+                    "cited_work_ids": cited,
+                    "seed_count": int(seed_count),
+                    "priority2_count": int(priority2_count),
+                    "model_used": model_used,
+                }
+            )
+        if not rows:
+            return []
+        resp = self.client.table("area_synthesis_answers").insert(rows).execute()
+        return list(resp.data or rows)
+
+    def list_area_included_with_details(self, area_id: str) -> list[dict[str, Any]]:
+        """Return included candidates with priority, is_seed, work, analysis, and answers."""
+        candidates_resp = (
+            self.client.table("area_candidates")
+            .select(
+                "area_id, work_id, priority, is_seed, decision, tldr, relevance_score, "
+                "discovered_at, works(*)"
+            )
+            .eq("area_id", area_id)
+            .eq("decision", "included")
+            .execute()
+        )
+        candidates = list(candidates_resp.data or [])
+        if not candidates:
+            return []
+
+        analyses_resp = (
+            self.client.table("paper_analyses")
+            .select("*")
+            .eq("area_id", area_id)
+            .execute()
+        )
+        analyses_by_work: dict[str, dict[str, Any]] = {}
+        for row in analyses_resp.data or []:
+            wid = str(row.get("work_id") or "")
+            if wid:
+                analyses_by_work[wid] = row
+
+        answers_by_work: dict[str, list[dict[str, Any]]] = {}
+        for ans in self.list_area_question_answers(area_id):
+            wid = str(ans.get("work_id") or "")
+            if wid:
+                answers_by_work.setdefault(wid, []).append(ans)
+
+        items: list[dict[str, Any]] = []
+        for row in candidates:
+            wid = str(row["work_id"])
+            is_seed = bool(row.get("is_seed"))
+            raw_priority = row.get("priority")
+            priority = 1 if (is_seed or raw_priority == 1) else 2
+            work_obj = row.get("work") or row.get("works") or {}
+            items.append(
+                {
+                    "area_id": str(row["area_id"]),
+                    "work_id": wid,
+                    "priority": priority,
+                    "is_seed": is_seed or priority == 1,
+                    "work": work_obj,
+                    "analysis": analyses_by_work.get(wid),
+                    "answers": answers_by_work.get(wid, []),
+                    "tldr": row.get("tldr"),
+                    "relevance_score": row.get("relevance_score"),
+                    "discovered_at": row.get("discovered_at"),
+                }
+            )
+        return items
 
     def _get_question(self, area_id: str, question_id: str) -> dict[str, Any] | None:
         resp = (

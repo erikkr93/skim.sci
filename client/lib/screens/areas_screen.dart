@@ -6,6 +6,7 @@ import '../models/skim_models.dart';
 import '../providers/skim_providers.dart';
 import '../theme/skim_theme.dart';
 import '../widgets/area_editor_dialog.dart';
+import '../widgets/area_questions_dialog.dart';
 import '../widgets/seed_paper_dialog.dart';
 import '../widgets/status_badges.dart';
 
@@ -349,6 +350,8 @@ class _AreasScreenState extends ConsumerState<AreasScreen> {
                               onEdit: () => _editArea(area),
                               onDelete: () => _confirmDeleteArea(area),
                               onAddSeed: () => _addSeedPaper(area),
+                              onEditQuestions: () =>
+                                  AreaQuestionsDialog.show(context, area: area),
                               onScanNow: () => _triggerAreaScan(area),
                               onToggleScan: (bool enabled) =>
                                   _toggleScanEnabled(area, enabled),
@@ -377,6 +380,7 @@ class _AreaCard extends StatelessWidget {
     required this.onEdit,
     required this.onDelete,
     required this.onAddSeed,
+    required this.onEditQuestions,
     required this.onScanNow,
     required this.onToggleScan,
   });
@@ -388,6 +392,7 @@ class _AreaCard extends StatelessWidget {
   final VoidCallback onEdit;
   final VoidCallback onDelete;
   final VoidCallback onAddSeed;
+  final VoidCallback onEditQuestions;
   final VoidCallback onScanNow;
   final ValueChanged<bool> onToggleScan;
 
@@ -592,6 +597,11 @@ class _AreaCard extends StatelessWidget {
                       onPressed: onAddSeed,
                       icon: const Icon(Icons.bookmark_add_outlined, size: 18),
                       label: const Text('Add seed'),
+                    ),
+                    TextButton.icon(
+                      onPressed: onEditQuestions,
+                      icon: const Icon(Icons.quiz_outlined, size: 18),
+                      label: const Text('Questions'),
                     ),
                     TextButton.icon(
                       onPressed: onSelect,

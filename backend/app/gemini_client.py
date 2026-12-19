@@ -10,6 +10,8 @@ from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_ex
 from app.config import Settings
 from app.models import (
     AreaQueryPlan,
+    AreaSynthesisBatchOutput,
+    BackfillAnswersOutput,
     DeepAnalysisOutput,
     FullTextResult,
     NormalizedWork,
@@ -187,6 +189,35 @@ class GeminiClient:
         )
         return output.model_copy(update={"relevance_score": _clamp_score(output.relevance_score)})
 
+    def _build_source_contents(
+        self,
+        *,
+        header: str,
+        work: dict[str, Any],
+        fulltext: FullTextResult,
+        pdf_instruction: str,
+        text_instruction: str,
+    ) -> list[Any]:
+        use_pdf_bytes = bool(
+            fulltext.pdf_bytes and (fulltext.text is None or len(fulltext.text.strip()) < 500)
+        )
+        if use_pdf_bytes and fulltext.pdf_bytes is not None:
+            return [
+                types.Part.from_bytes(data=fulltext.pdf_bytes, mime_type="application/pdf"),
+                header + pdf_instruction,
+            ]
+        body_text = (fulltext.text or "").strip()
+        if body_text:
+            if len(body_text) > _MAX_TEXT_CHARS:
+                body_text = body_text[:_MAX_TEXT_CHARS] + "\n\n[Truncated]"
+            source_block = f"Paper full text:\n{body_text}"
+        else:
+            source_block = (
+                "Full text unavailable; analyze from abstract only:\n"
+                f"{work.get('abstract') or 'No abstract available.'}"
+            )
+        return [header + source_block + "\n\n" + text_instruction]
+
     def analyze_paper(
         self,
         area_name: str,
@@ -195,6 +226,7 @@ class GeminiClient:
         fulltext: FullTextResult,
         prior_papers: list[dict[str, Any]],
         active_questions: list[dict[str, Any]],
+        extraction_questions: list[dict[str, Any]] | None = None,
     ) -> DeepAnalysisOutput:
         """Run deep structured synthesis on a paper relative to one scientific area."""
         system = (
@@ -224,6 +256,25 @@ class GeminiClient:
             }
             for q in active_questions
         ]
+        extraction_block = ""
+        if extraction_questions:
+            ext_summary = [
+                {
+                    "question_id": q.get("id"),
+                    "label": q.get("label") or q.get("key") or "",
+                    "question_text": q.get("question_text") or "",
+                }
+                for q in extraction_questions
+                if q.get("id")
+            ]
+            if ext_summary:
+                extraction_block = (
+                    "Per-area extraction questions to answer in question_answers "
+                    "(use exact question_id values; answer each concisely in 1-3 sentences; "
+                    'use confidence "not_stated" if the paper does not specify it; include a '
+                    "brief verbatim evidence_quote when available):\n"
+                    f"{json.dumps(ext_summary, ensure_ascii=False)}\n\n"
+                )
         header = (
             f"Scientific area: {area_name}\n"
             f"Area description: {area_description}\n\n"
@@ -237,32 +288,16 @@ class GeminiClient:
             f"{json.dumps(prior_summary, ensure_ascii=False)}\n\n"
             f"Active scientific questions in this area (use exact id values when mutating):\n"
             f"{json.dumps(questions_summary, ensure_ascii=False)}\n\n"
+            f"{extraction_block}"
         )
 
-        use_pdf_bytes = bool(
-            fulltext.pdf_bytes and (fulltext.text is None or len(fulltext.text.strip()) < 500)
+        contents = self._build_source_contents(
+            header=header,
+            work=work,
+            fulltext=fulltext,
+            pdf_instruction="Analyze the attached PDF and return the structured deep analysis JSON.",
+            text_instruction="Return the structured deep analysis JSON grounded strictly in the text.",
         )
-        if use_pdf_bytes and fulltext.pdf_bytes is not None:
-            contents: list[Any] = [
-                types.Part.from_bytes(data=fulltext.pdf_bytes, mime_type="application/pdf"),
-                header + "Analyze the attached PDF and return the structured deep analysis JSON.",
-            ]
-        else:
-            body_text = (fulltext.text or "").strip()
-            if body_text:
-                if len(body_text) > _MAX_TEXT_CHARS:
-                    body_text = body_text[:_MAX_TEXT_CHARS] + "\n\n[Truncated]"
-                source_block = f"Paper full text:\n{body_text}"
-            else:
-                source_block = (
-                    "Full text unavailable; analyze from abstract only:\n"
-                    f"{work.get('abstract') or 'No abstract available.'}"
-                )
-            contents = [
-                header
-                + source_block
-                + "\n\nReturn the structured deep analysis JSON grounded strictly in the text."
-            ]
 
         output = self._generate_structured(
             model=self.settings.gemini_analysis_model,
@@ -280,4 +315,162 @@ class GeminiClient:
                 "novelty_score": _clamp_score(output.novelty_score),
                 "relations": clamped_relations,
             }
+        )
+
+    def backfill_extraction_answers(
+        self,
+        area_name: str,
+        area_description: str,
+        work: dict[str, Any],
+        fulltext: FullTextResult,
+        missing_questions: list[dict[str, Any]],
+        analysis_summary: str | None = None,
+    ) -> BackfillAnswersOutput:
+        """Answer newly added extraction questions for an already-analyzed paper."""
+        system = (
+            "You are an expert scientific analyst answering specific structured extraction "
+            "questions for a single paper in one scientific area. Answer every requested "
+            "question concisely (1-3 sentences) using exact question_id values. Set confidence "
+            'to "high", "medium", or "not_stated" (use "not_stated" if the paper does not '
+            "specify the information). Include a brief verbatim evidence_quote when available. "
+            "Do not fabricate findings, numbers, or IDs."
+        )
+        ext_summary = [
+            {
+                "question_id": q.get("id"),
+                "label": q.get("label") or q.get("key") or "",
+                "question_text": q.get("question_text") or "",
+            }
+            for q in missing_questions
+            if q.get("id")
+        ]
+        summary_block = (
+            f"Existing analysis summary (for quick orientation; verify against the paper):\n"
+            f"{analysis_summary.strip()}\n\n"
+            if analysis_summary and analysis_summary.strip()
+            else ""
+        )
+        header = (
+            f"Scientific area: {area_name}\n"
+            f"Area description: {area_description}\n\n"
+            f"Paper metadata:\n"
+            f"- Title: {work.get('title')}\n"
+            f"- Venue: {work.get('venue') or 'Unknown'}\n"
+            f"- Published: {work.get('published_at') or 'Unknown'}\n"
+            f"- DOI: {work.get('doi') or 'n/a'}\n"
+            f"- Full-text source: {fulltext.source}\n\n"
+            f"{summary_block}"
+            "Extraction questions to answer (use exact question_id values):\n"
+            f"{json.dumps(ext_summary, ensure_ascii=False)}\n\n"
+        )
+        contents = self._build_source_contents(
+            header=header,
+            work=work,
+            fulltext=fulltext,
+            pdf_instruction=(
+                "Answer every extraction question from the attached PDF and return the JSON."
+            ),
+            text_instruction=(
+                "Answer every extraction question grounded strictly in the text and return the JSON."
+            ),
+        )
+        return self._generate_structured(
+            model=self.settings.gemini_analysis_model,
+            contents=contents,
+            schema=BackfillAnswersOutput,
+            system_instruction=system,
+            temperature=0.1,
+        )
+
+    def synthesize_area(
+        self,
+        area_name: str,
+        area_description: str,
+        seed_papers: list[dict[str, Any]],
+        priority2_papers: list[dict[str, Any]],
+        synthesis_questions: list[dict[str, Any]],
+        active_frontier_questions: list[dict[str, Any]],
+    ) -> AreaSynthesisBatchOutput:
+        """Synthesize area-wide answers prioritizing Priority 1 Seed papers over Priority 2."""
+        system = (
+            "You are a senior scientific editor writing an area-wide literature synthesis. "
+            "Treat [PRIORITY 1 - SEED] papers as the primary source of information for "
+            "analyzing the combined area, and treat [PRIORITY 2] papers as supporting context "
+            "and recent extensions. Answer every synthesis question clearly in Markdown using "
+            "the exact question_id provided. cited_work_ids MUST ONLY contain exact work_id "
+            "values from the provided papers; never fabricate IDs, claims, or citations. "
+            "Note when evidence is preliminary or conflicting across papers."
+        )
+
+        def _format_paper(item: dict[str, Any], tier_label: str) -> dict[str, Any]:
+            work = item.get("work") if isinstance(item.get("work"), dict) else {}
+            analysis = item.get("analysis") if isinstance(item.get("analysis"), dict) else {}
+            answers = item.get("answers") or []
+            formatted_answers = [
+                {
+                    "label": a.get("label") or a.get("question_id"),
+                    "answer": a.get("answer_text"),
+                    "confidence": a.get("confidence"),
+                }
+                for a in answers
+                if a.get("answer_text")
+            ]
+            return {
+                "tier": tier_label,
+                "work_id": item.get("work_id") or work.get("id"),
+                "title": work.get("title"),
+                "published_at": str(work.get("published_at") or ""),
+                "venue": work.get("venue"),
+                "summary": (
+                    analysis.get("main_findings_summary")
+                    or item.get("tldr")
+                    or work.get("abstract")
+                    or ""
+                ),
+                "frontier_movement": analysis.get("frontier_movement_summary") or "",
+                "methods_tags": analysis.get("methods_tags") or [],
+                "datasets_tags": analysis.get("datasets_tags") or [],
+                "novelty_score": analysis.get("novelty_score"),
+                "extraction_answers": formatted_answers,
+            }
+
+        p1_block = [_format_paper(p, "[PRIORITY 1 - SEED]") for p in seed_papers]
+        p2_block = [_format_paper(p, "[PRIORITY 2]") for p in priority2_papers]
+        frontier_summary = [
+            {
+                "id": q.get("id"),
+                "question_text": q.get("question_text"),
+                "status": q.get("status"),
+                "rationale": q.get("rationale"),
+            }
+            for q in active_frontier_questions
+        ]
+        synth_summary = [
+            {
+                "question_id": q.get("id"),
+                "question_text": q.get("question_text"),
+            }
+            for q in synthesis_questions
+            if q.get("id")
+        ]
+
+        prompt = (
+            f"Scientific area: {area_name}\n"
+            f"Area description: {area_description}\n\n"
+            f"[PRIORITY 1 - SEED] Papers (PRIMARY SOURCE — {len(p1_block)} papers):\n"
+            f"{json.dumps(p1_block, ensure_ascii=False)}\n\n"
+            f"[PRIORITY 2] Papers (SUPPORTING CONTEXT — {len(p2_block)} papers):\n"
+            f"{json.dumps(p2_block, ensure_ascii=False)}\n\n"
+            f"Living frontier scientific questions in this area:\n"
+            f"{json.dumps(frontier_summary, ensure_ascii=False)}\n\n"
+            f"Synthesis questions to answer (use exact question_id values; return concise, "
+            f"well-structured Markdown answers and cite ONLY exact provided work_id values):\n"
+            f"{json.dumps(synth_summary, ensure_ascii=False)}\n"
+        )
+        return self._generate_structured(
+            model=self.settings.gemini_analysis_model,
+            contents=prompt,
+            schema=AreaSynthesisBatchOutput,
+            system_instruction=system,
+            temperature=0.2,
         )

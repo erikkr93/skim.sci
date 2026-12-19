@@ -8,7 +8,7 @@ const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 
-const VALID_MODES = new Set(["run-daily", "scan", "analyze"]);
+const VALID_MODES = new Set(["run-daily", "scan", "analyze", "synthesize"]);
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -161,11 +161,12 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   const dispatchUrl =
     `https://api.github.com/repos/${repo}/actions/workflows/${workflowFile}/dispatches`;
+  const supportsLookback = modeRaw !== "analyze" && modeRaw !== "synthesize";
   const inputs: Record<string, string> = {
     mode: modeRaw,
     area_id: areaId ?? "",
     lookback_days:
-      modeRaw !== "analyze" && lookbackDays !== null
+      supportsLookback && lookbackDays !== null
         ? String(lookbackDays)
         : "",
   };
@@ -206,7 +207,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
     ok: true,
     mode: modeRaw,
     area_id: areaId,
-    lookback_days: modeRaw !== "analyze" ? lookbackDays : null,
+    lookback_days: supportsLookback ? lookbackDays : null,
     workflow_url: `https://github.com/${repo}/actions/workflows/${workflowFile}`,
   });
 });

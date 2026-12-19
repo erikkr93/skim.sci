@@ -10,7 +10,7 @@ from app.config import Settings
 from app.db import SkimRepository
 from app.fulltext.cascade import FullTextCascade
 from app.gemini_client import GeminiClient
-from app.models import PaperRelationOutput
+from app.models import PaperQuestionAnswerOutput, PaperRelationOutput
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +74,24 @@ def _filter_relations(
     return filtered
 
 
+def _filter_question_answers(
+    answers: list[PaperQuestionAnswerOutput],
+    valid_question_ids: set[str],
+) -> list[PaperQuestionAnswerOutput]:
+    """Keep only deduplicated, non-empty answers targeting valid extraction question IDs."""
+    if not answers or not valid_question_ids:
+        return []
+    deduped: dict[str, PaperQuestionAnswerOutput] = {}
+    for ans in answers:
+        qid = str(ans.question_id).strip()
+        if qid not in valid_question_ids:
+            continue
+        if not str(ans.answer_text).strip():
+            continue
+        deduped[qid] = ans.model_copy(update={"question_id": qid})
+    return list(deduped.values())
+
+
 def analyze_included_work(
     area: dict[str, Any],
     work: dict[str, Any],
@@ -121,6 +139,7 @@ def analyze_included_work(
             prior_papers = []
 
         active_questions = repo.list_area_questions(area_id)
+        extraction_questions = repo.list_area_extraction_questions(area_id)
 
         analysis = gemini.analyze_paper(
             area_name=str(area.get("name") or ""),
@@ -129,6 +148,7 @@ def analyze_included_work(
             fulltext=fulltext,
             prior_papers=prior_papers,
             active_questions=active_questions,
+            extraction_questions=extraction_questions,
         )
 
         has_fulltext_payload = bool(fulltext.text) or bool(fulltext.pdf_bytes)
@@ -169,6 +189,16 @@ def analyze_included_work(
             else []
         )
 
+        valid_extraction_ids = {
+            str(q["id"]) for q in extraction_questions if q.get("id") is not None
+        }
+        valid_answers = _filter_question_answers(analysis.question_answers, valid_extraction_ids)
+        saved_answers = (
+            repo.upsert_paper_question_answers(area_id, work_id, valid_answers)
+            if valid_answers
+            else []
+        )
+
         return {
             "area_id": area_id,
             "work_id": work_id,
@@ -177,6 +207,7 @@ def analyze_included_work(
             "fulltext_source": fulltext.source,
             "relations_saved": len(saved_relations),
             "question_mutations_applied": len(saved_mutations),
+            "question_answers_saved": len(saved_answers),
             "analysis": saved_analysis,
         }
     except Exception as exc:
@@ -246,5 +277,93 @@ def run_pending_analyses(
 
         result = analyze_included_work(area, work, repo, gemini, cascade, settings)
         results.append(result)
+
+    return results
+
+
+def backfill_missing_extraction_answers(
+    repo: SkimRepository,
+    gemini: GeminiClient,
+    cascade: FullTextCascade,
+    settings: Settings,
+    area_id: str | None = None,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Populate newly added area extraction questions without re-running full paper analysis."""
+    del settings  # reserved for future concurrency/model overrides
+    remaining = max(0, int(limit))
+    if remaining == 0:
+        return []
+
+    areas = repo.list_active_areas(area_id=area_id)
+    results: list[dict[str, Any]] = []
+
+    for area in areas:
+        if remaining <= 0:
+            break
+        aid = str(area.get("id") or "")
+        if not aid:
+            continue
+        missing_items = repo.list_papers_missing_extraction_answers(aid, limit=remaining)
+        for item in missing_items:
+            item_area_id = str(item.get("area_id") or aid)
+            item_work_id = str(item.get("work_id") or "")
+            item_area = item.get("area") or area
+            item_work = item.get("work") or (repo.get_work(item_work_id) if item_work_id else None)
+            missing_questions = list(item.get("missing_questions") or [])
+
+            if not item_work or not missing_questions:
+                results.append(
+                    {
+                        "area_id": item_area_id,
+                        "work_id": item_work_id,
+                        "status": "failed",
+                        "error_message": "Missing work or extraction questions",
+                    }
+                )
+                remaining -= 1
+                continue
+
+            try:
+                fulltext = cascade.fetch(item_work, repo)
+                output = gemini.backfill_extraction_answers(
+                    area_name=str(item_area.get("name") or ""),
+                    area_description=str(item_area.get("description") or ""),
+                    work=item_work,
+                    fulltext=fulltext,
+                    missing_questions=missing_questions,
+                    analysis_summary=item.get("analysis_summary"),
+                )
+                valid_ids = {str(q["id"]) for q in missing_questions if q.get("id") is not None}
+                valid_answers = _filter_question_answers(output.question_answers, valid_ids)
+                saved = (
+                    repo.upsert_paper_question_answers(item_area_id, item_work_id, valid_answers)
+                    if valid_answers
+                    else []
+                )
+                results.append(
+                    {
+                        "area_id": item_area_id,
+                        "work_id": item_work_id,
+                        "status": "completed",
+                        "answers_saved": len(saved),
+                        "missing_count": len(missing_questions),
+                    }
+                )
+            except Exception as exc:
+                logger.exception(
+                    "Extraction backfill failed for area=%s work=%s",
+                    item_area_id,
+                    item_work_id,
+                )
+                results.append(
+                    {
+                        "area_id": item_area_id,
+                        "work_id": item_work_id,
+                        "status": "failed",
+                        "error_message": str(exc),
+                    }
+                )
+            remaining -= 1
 
     return results

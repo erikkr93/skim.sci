@@ -952,3 +952,116 @@ def test_run_area_discovery_hydrates_doi_and_arxiv_seeds() -> None:
     assert result["candidates_found"] == 1
     assert result["candidates_added"] == 1
 
+
+def test_preference_embedding_weights_seeds_2x_over_priority2() -> None:
+    # Area = [0, 0, 1], P1 seed = [1, 0, 0], P2 included = [0, 1, 0], excluded = [0, 0, 2]
+    # Expected unnormalized: [0,0,1] + 2*[1,0,0] + 1*[0,1,0] - 0.5*[0,0,2] = [2, 1, 0]
+    pref = compute_preference_embedding(
+        area_embedding=[0.0, 0.0, 1.0],
+        included_embeddings=[[0.0, 1.0, 0.0]],
+        excluded_embeddings=[[0.0, 0.0, 2.0]],
+        seed_embeddings=[[1.0, 0.0, 0.0]],
+    )
+    assert pref is not None
+    norm = math.sqrt(5.0)
+    assert math.isclose(pref[0], 2.0 / norm, rel_tol=1e-6)
+    assert math.isclose(pref[1], 1.0 / norm, rel_tol=1e-6)
+    assert math.isclose(pref[2], 0.0, abs_tol=1e-6)
+
+    # Backwards compatible when seed_embeddings is omitted (None)
+    pref_legacy = compute_preference_embedding(
+        area_embedding=[1.0, 0.0, 0.0],
+        included_embeddings=[[0.0, 1.0, 0.0]],
+        excluded_embeddings=[],
+    )
+    assert pref_legacy is not None
+    assert math.isclose(pref_legacy[0], 1.0 / math.sqrt(2.0), rel_tol=1e-6)
+    assert math.isclose(pref_legacy[1], 1.0 / math.sqrt(2.0), rel_tol=1e-6)
+
+
+def test_run_area_discovery_orders_p1_seeds_first_and_weights_2x() -> None:
+    settings = _make_settings(daily_triage_limit_per_area=2)
+    area = {
+        "id": "area-p1",
+        "name": "Spatial Omics",
+        "description": "Spatial transcriptomics methods.",
+        "query_config": {"search_queries": ["spatial transcriptomics"]},
+    }
+    # Deliberately list P2 before P1 seeds to verify partitioning puts P1 first.
+    existing_candidates = [
+        {
+            "work_id": "p2-1",
+            "decision": "included",
+            "priority": 2,
+            "is_seed": False,
+            "works": {
+                "id": "p2-1",
+                "title": "Standard Included Paper",
+                "doi": "10.1000/p2-1",
+                "openalex_id": "W200",
+                "embedding": [0.0, 1.0, 0.0],
+            },
+        },
+        {
+            "work_id": "p1-1",
+            "decision": "included",
+            "priority": 1,
+            "is_seed": False,  # priority=1 alone must qualify as P1 seed
+            "works": {
+                "id": "p1-1",
+                "title": "Priority 1 Seed Paper",
+                "doi": "10.1000/p1-1",
+                "openalex_id": "W100",
+                "embedding": [1.0, 0.0, 0.0],
+            },
+        },
+    ]
+    repo = _FakeRepo([area], {"area-p1": existing_candidates})
+    gemini = MagicMock()
+    gemini.embed_text.return_value = [0.0, 0.0, 1.0]
+    gemini.embed_texts.return_value = []
+
+    oa_client = MagicMock()
+    oa_client.search_works = AsyncMock(return_value=[])
+    oa_client.get_citing_works = AsyncMock(return_value=[])
+    arxiv_client = MagicMock()
+    arxiv_client.search = AsyncMock(return_value=[])
+    biorxiv_client = MagicMock()
+    biorxiv_client.search = AsyncMock(return_value=[])
+    epmc_client = MagicMock()
+    epmc_client.search = AsyncMock(return_value=[])
+    s2_client = MagicMock()
+    s2_client.get_citations = AsyncMock(return_value=[])
+    s2_client.get_recommendations = AsyncMock(return_value=[])
+
+    result = run_area_discovery(
+        area=area,
+        repo=repo,  # type: ignore[arg-type]
+        gemini=gemini,
+        settings=settings,
+        lookback_days=7,
+        openalex_client=oa_client,
+        arxiv_client=arxiv_client,
+        biorxiv_client=biorxiv_client,
+        epmc_client=epmc_client,
+        s2_client=s2_client,
+    )
+
+    assert result["status"] == "completed"
+    assert result["stats"]["seed_count"] == 1
+    assert result["stats"]["priority2_count"] == 1
+
+    # P1 seed OpenAlex ID and S2 ID must precede P2
+    assert oa_client.get_citing_works.await_args.args[0] == ["W100", "W200"]
+    assert s2_client.get_recommendations.await_args.kwargs["positive_paper_ids"] == [
+        "DOI:10.1000/p1-1",
+        "DOI:10.1000/p2-1",
+    ]
+    s2_cite_order = [call.args[0] for call in s2_client.get_citations.await_args_list]
+    assert s2_cite_order == ["DOI:10.1000/p1-1", "DOI:10.1000/p2-1"]
+
+    # Preference embedding has x (seed, 2x) strictly greater than y (P2, 1x)
+    pref = repo.updated_states["area-p1"]["preference_embedding"]
+    assert pref is not None
+    assert math.isclose(pref[0], 2.0 * pref[1], rel_tol=1e-6)
+

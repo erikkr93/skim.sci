@@ -20,13 +20,19 @@ from app.fulltext.providers import (
     parse_jats_xml_to_markdown,
 )
 from app.models import (
+    BackfillAnswersOutput,
     DeepAnalysisOutput,
     FindingsStructured,
     FullTextResult,
+    PaperQuestionAnswerOutput,
     PaperRelationOutput,
     QuestionMutation,
 )
-from app.pipelines.analysis import analyze_included_work, run_pending_analyses
+from app.pipelines.analysis import (
+    analyze_included_work,
+    backfill_missing_extraction_answers,
+    run_pending_analyses,
+)
 
 
 def _make_settings(**overrides: Any) -> Any:
@@ -51,6 +57,7 @@ def _make_analysis_output(
     *,
     relations: list[PaperRelationOutput] | None = None,
     mutations: list[QuestionMutation] | None = None,
+    question_answers: list[PaperQuestionAnswerOutput] | None = None,
 ) -> DeepAnalysisOutput:
     return DeepAnalysisOutput(
         main_findings_summary="The method improves single-cell trajectory accuracy by 18%.",
@@ -68,6 +75,7 @@ def _make_analysis_output(
         novelty_score=0.82,
         relations=relations or [],
         question_mutations=mutations or [],
+        question_answers=question_answers or [],
     )
 
 
@@ -81,6 +89,9 @@ class FakeRepo:
         self.mutation_calls: list[tuple[str, str, list[QuestionMutation], Any]] = []
         self.prior_papers: list[dict[str, Any]] = []
         self.questions: list[dict[str, Any]] = []
+        self.extraction_questions: list[dict[str, Any]] = []
+        self.saved_question_answers: list[tuple[str, str, list[PaperQuestionAnswerOutput]]] = []
+        self.missing_extraction_items: list[dict[str, Any]] = []
         self.pending_items: list[dict[str, Any]] = []
         self.areas: dict[str, dict[str, Any]] = {}
         self.works: dict[str, dict[str, Any]] = {}
@@ -133,6 +144,39 @@ class FakeRepo:
     def list_area_questions(self, area_id: str) -> list[dict[str, Any]]:
         return list(self.questions)
 
+    def list_area_extraction_questions(
+        self,
+        area_id: str,
+        active_only: bool = True,
+    ) -> list[dict[str, Any]]:
+        if active_only:
+            return [q for q in self.extraction_questions if q.get("is_active", True)]
+        return list(self.extraction_questions)
+
+    def upsert_paper_question_answers(
+        self,
+        area_id: str,
+        work_id: str,
+        answers: list[PaperQuestionAnswerOutput],
+    ) -> list[dict[str, Any]]:
+        self.saved_question_answers.append((area_id, work_id, list(answers)))
+        return [a.model_dump() for a in answers]
+
+    def list_active_areas(self, area_id: str | None = None) -> list[dict[str, Any]]:
+        if area_id is not None:
+            area = self.areas.get(area_id)
+            return [area] if area else []
+        return list(self.areas.values())
+
+    def list_papers_missing_extraction_answers(
+        self,
+        area_id: str,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        return [
+            item for item in self.missing_extraction_items if item.get("area_id") == area_id
+        ][:limit]
+
     def apply_question_mutations(
         self,
         area_id: str,
@@ -164,11 +208,16 @@ class FakeGemini:
         *,
         analysis: DeepAnalysisOutput | None = None,
         raise_on_analyze: Exception | None = None,
+        backfill_output: BackfillAnswersOutput | None = None,
+        raise_on_backfill_work_ids: set[str] | None = None,
     ) -> None:
         self.analysis = analysis or _make_analysis_output()
         self.raise_on_analyze = raise_on_analyze
+        self.backfill_output = backfill_output or BackfillAnswersOutput()
+        self.raise_on_backfill_work_ids = raise_on_backfill_work_ids or set()
         self.embedded_texts: list[str] = []
         self.analyze_calls: list[dict[str, Any]] = []
+        self.backfill_calls: list[dict[str, Any]] = []
 
     def embed_text(self, text: str) -> list[float]:
         self.embedded_texts.append(text)
@@ -182,6 +231,7 @@ class FakeGemini:
         fulltext: FullTextResult,
         prior_papers: list[dict[str, Any]],
         active_questions: list[dict[str, Any]],
+        extraction_questions: list[dict[str, Any]] | None = None,
     ) -> DeepAnalysisOutput:
         self.analyze_calls.append(
             {
@@ -191,11 +241,35 @@ class FakeGemini:
                 "fulltext": fulltext,
                 "prior_papers": prior_papers,
                 "active_questions": active_questions,
+                "extraction_questions": extraction_questions,
             }
         )
         if self.raise_on_analyze is not None:
             raise self.raise_on_analyze
         return self.analysis
+
+    def backfill_extraction_answers(
+        self,
+        area_name: str,
+        area_description: str,
+        work: dict[str, Any],
+        fulltext: FullTextResult,
+        missing_questions: list[dict[str, Any]],
+        analysis_summary: str | None = None,
+    ) -> BackfillAnswersOutput:
+        self.backfill_calls.append(
+            {
+                "area_name": area_name,
+                "area_description": area_description,
+                "work": work,
+                "fulltext": fulltext,
+                "missing_questions": missing_questions,
+                "analysis_summary": analysis_summary,
+            }
+        )
+        if str(work.get("id")) in self.raise_on_backfill_work_ids:
+            raise RuntimeError(f"Backfill error for {work.get('id')}")
+        return self.backfill_output
 
 
 class StubProvider(FullTextProvider):
@@ -635,3 +709,138 @@ def test_cli_parser_subcommands() -> None:
     daily_args = parser.parse_args(["run-daily", "--limit", "10"])
     assert daily_args.command == "run-daily"
     assert daily_args.limit == 10
+
+    synth_args = parser.parse_args(["synthesize", "--area-id", "a1"])
+    assert synth_args.command == "synthesize"
+    assert synth_args.area_id == "a1"
+
+
+def test_analyze_included_work_filters_and_persists_extraction_answers() -> None:
+    repo = FakeRepo()
+    repo.extraction_questions = [
+        {"id": "eq-1", "label": "Methods", "question_text": "What methods are used?"},
+        {"id": "eq-2", "label": "Data", "question_text": "What data are used?"},
+        {
+            "id": "eq-inactive",
+            "label": "Old",
+            "question_text": "Inactive question?",
+            "is_active": False,
+        },
+    ]
+    answers = [
+        PaperQuestionAnswerOutput(
+            question_id="eq-1",
+            answer_text="Uses contrastive graph alignment.",
+            confidence="high",
+            evidence_quote="We train a contrastive graph encoder.",
+        ),
+        PaperQuestionAnswerOutput(
+            question_id="eq-2",
+            answer_text="   ",  # empty text must be dropped
+            confidence="not_stated",
+        ),
+        PaperQuestionAnswerOutput(
+            question_id="eq-inactive",  # inactive question must be dropped
+            answer_text="Should not save.",
+            confidence="medium",
+        ),
+        PaperQuestionAnswerOutput(
+            question_id="hallucinated-q",  # unknown question must be dropped
+            answer_text="Should not save.",
+            confidence="medium",
+        ),
+    ]
+    gemini = FakeGemini(analysis=_make_analysis_output(question_answers=answers))
+    cascade = FullTextCascade(
+        [StubProvider("epmc_xml", result=FullTextResult(source="epmc_xml", text="# Full paper"))]
+    )
+    area = {"id": "area-1", "name": "Single-cell AI", "description": "ML for scRNA-seq"}
+    work = {"id": "w-1", "title": "Paper", "abstract": "Abstract.", "embedding": [0.1, 0.2]}
+
+    result = analyze_included_work(area, work, repo, gemini, cascade, _make_settings())
+
+    assert result["status"] == "completed"
+    assert result["question_answers_saved"] == 1
+    assert len(gemini.analyze_calls[0]["extraction_questions"]) == 2
+    assert len(repo.saved_question_answers) == 1
+    saved_area, saved_work, saved_list = repo.saved_question_answers[0]
+    assert saved_area == "area-1"
+    assert saved_work == "w-1"
+    assert [a.question_id for a in saved_list] == ["eq-1"]
+
+
+def test_backfill_missing_extraction_answers_filters_and_isolates_errors() -> None:
+    repo = FakeRepo()
+    repo.areas = {"area-1": {"id": "area-1", "name": "Bio", "description": "Biology"}}
+    repo.missing_extraction_items = [
+        {
+            "area_id": "area-1",
+            "work_id": "w-ok",
+            "area": repo.areas["area-1"],
+            "work": {"id": "w-ok", "title": "Good Paper", "abstract": "Findings."},
+            "missing_questions": [
+                {"id": "eq-new", "label": "Datasets", "question_text": "Which datasets?"}
+            ],
+            "analysis_summary": "Prior summary text.",
+        },
+        {
+            "area_id": "area-1",
+            "work_id": "w-fail",
+            "area": repo.areas["area-1"],
+            "work": {"id": "w-fail", "title": "Bad Paper", "abstract": "Oops."},
+            "missing_questions": [
+                {"id": "eq-new", "label": "Datasets", "question_text": "Which datasets?"}
+            ],
+            "analysis_summary": None,
+        },
+        {
+            "area_id": "area-1",
+            "work_id": "w-over-limit",
+            "area": repo.areas["area-1"],
+            "work": {"id": "w-over-limit", "title": "Third Paper"},
+            "missing_questions": [
+                {"id": "eq-new", "label": "Datasets", "question_text": "Which datasets?"}
+            ],
+        },
+    ]
+    gemini = FakeGemini(
+        backfill_output=BackfillAnswersOutput(
+            question_answers=[
+                PaperQuestionAnswerOutput(
+                    question_id="eq-new",
+                    answer_text="Evaluated on PBMC 68k.",
+                    confidence="high",
+                    evidence_quote="We evaluate on PBMC 68k.",
+                ),
+                PaperQuestionAnswerOutput(
+                    question_id="invalid-eq",
+                    answer_text="Should be filtered out.",
+                    confidence="medium",
+                ),
+            ]
+        ),
+        raise_on_backfill_work_ids={"w-fail"},
+    )
+    cascade = FullTextCascade(
+        [StubProvider("epmc_xml", result=FullTextResult(source="epmc_xml", text="Full text"))]
+    )
+
+    results = backfill_missing_extraction_answers(
+        repo,
+        gemini,
+        cascade,
+        _make_settings(),
+        area_id="area-1",
+        limit=2,
+    )
+
+    assert len(results) == 2
+    assert results[0]["status"] == "completed"
+    assert results[0]["answers_saved"] == 1
+    assert results[0]["missing_count"] == 1
+    assert results[1]["status"] == "failed"
+    assert "Backfill error" in results[1]["error_message"]
+
+    assert gemini.backfill_calls[0]["analysis_summary"] == "Prior summary text."
+    assert len(repo.saved_question_answers) == 1
+    assert [a.question_id for a in repo.saved_question_answers[0][2]] == ["eq-new"]

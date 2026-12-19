@@ -58,11 +58,15 @@ def compute_preference_embedding(
     area_embedding: list[float] | None,
     included_embeddings: list[list[float]],
     excluded_embeddings: list[list[float]],
+    seed_embeddings: list[list[float]] | None = None,
 ) -> list[float] | None:
-    """Compute L2-normalized weighted centroid: area + included - 0.5 * excluded."""
+    """Compute L2-normalized weighted centroid: area + 2*seeds + included - 0.5*excluded."""
+    seeds = seed_embeddings or []
     dim = 0
     if area_embedding:
         dim = len(area_embedding)
+    elif seeds:
+        dim = len(seeds[0])
     elif included_embeddings:
         dim = len(included_embeddings[0])
     elif excluded_embeddings:
@@ -74,6 +78,11 @@ def compute_preference_embedding(
     if area_embedding and len(area_embedding) == dim:
         for i in range(dim):
             combined[i] += area_embedding[i]
+
+    seed_mean = _mean_vector(seeds, dim)
+    if seed_mean is not None:
+        for i in range(dim):
+            combined[i] += 2.0 * seed_mean[i]
 
     inc_mean = _mean_vector(included_embeddings, dim)
     if inc_mean is not None:
@@ -152,7 +161,7 @@ async def _hydrate_seed_works(
     hydrated_count = 0
 
     for cand in existing_candidates:
-        if not cand.get("is_seed"):
+        if not (cand.get("priority") == 1 or cand.get("is_seed")):
             continue
         work_row = _extract_work_row(cand)
         work_id = str(work_row.get("id") or cand.get("work_id") or "")
@@ -496,8 +505,10 @@ def run_area_discovery(
 
         existing_index = _build_existing_index(existing_candidates)
 
-        included_works: list[dict[str, Any]] = []
+        seed_works: list[dict[str, Any]] = []
+        p2_included_works: list[dict[str, Any]] = []
         excluded_works: list[dict[str, Any]] = []
+        seed_embeddings: list[list[float]] = []
         included_embeddings: list[list[float]] = []
         excluded_embeddings: list[list[float]] = []
         included_titles_with_vecs: list[tuple[str, list[float] | None]] = []
@@ -506,8 +517,15 @@ def run_area_discovery(
             work_row = _extract_work_row(cand)
             vec = parse_vector(work_row.get("embedding"))
             decision = cand.get("decision")
-            if decision == "included" or cand.get("is_seed"):
-                included_works.append(work_row)
+            is_p1_seed = cand.get("priority") == 1 or bool(cand.get("is_seed"))
+            if is_p1_seed:
+                seed_works.append(work_row)
+                if vec is not None:
+                    seed_embeddings.append(vec)
+                if work_row.get("title"):
+                    included_titles_with_vecs.append((str(work_row["title"]), vec))
+            elif decision == "included":
+                p2_included_works.append(work_row)
                 if vec is not None:
                     included_embeddings.append(vec)
                 if work_row.get("title"):
@@ -517,12 +535,18 @@ def run_area_discovery(
                 if vec is not None:
                     excluded_embeddings.append(vec)
 
-        # 2. Compute per-area preference embedding
+        # Anchor citation expansion and S2 recommendations with P1 seeds first.
+        included_works = seed_works + p2_included_works
+        stats["seed_count"] = len(seed_works)
+        stats["priority2_count"] = len(p2_included_works)
+
+        # 2. Compute per-area preference embedding (P1 seeds weighted 2.0 vs P2 1.0)
         area_embedding = gemini.embed_text(f"{area_name}\n\n{area_description}")
         preference_embedding = compute_preference_embedding(
             area_embedding=area_embedding,
             included_embeddings=included_embeddings,
             excluded_embeddings=excluded_embeddings,
+            seed_embeddings=seed_embeddings,
         )
 
         # 3. Expand query plan if missing search_queries

@@ -520,6 +520,7 @@ class AreaCandidate {
     required this.workId,
     this.scanRunId,
     this.isSeed = false,
+    this.priority = 2,
     this.discoveryChannels = const <String>[],
     this.relevanceScore,
     this.matchRationale,
@@ -536,6 +537,7 @@ class AreaCandidate {
   final String workId;
   final String? scanRunId;
   final bool isSeed;
+  final int priority;
   final List<String> discoveryChannels;
   final double? relevanceScore;
   final String? matchRationale;
@@ -546,14 +548,23 @@ class AreaCandidate {
   final DateTime discoveredAt;
   final Work? work;
 
+  bool get isPriority1 => priority == 1 || isSeed;
+
   factory AreaCandidate.fromJson(Map<String, dynamic> json) {
     final workRaw = json['works'];
+    final parsedIsSeed =
+        json['is_seed'] is bool ? json['is_seed'] as bool : false;
+    final rawPriority = json['priority'];
+    final parsedPriority = rawPriority != null
+        ? _parseInt(rawPriority, parsedIsSeed ? 1 : 2)
+        : (parsedIsSeed ? 1 : 2);
     return AreaCandidate(
       id: _parseString(json['id']),
       areaId: _parseString(json['area_id']),
       workId: _parseString(json['work_id']),
       scanRunId: _parseNullableString(json['scan_run_id']),
-      isSeed: json['is_seed'] is bool ? json['is_seed'] as bool : false,
+      isSeed: parsedIsSeed,
+      priority: parsedPriority,
       discoveryChannels: _parseStringList(json['discovery_channels']),
       relevanceScore: _parseDouble(json['relevance_score']),
       matchRationale: _parseNullableString(json['match_rationale']),
@@ -577,6 +588,7 @@ class AreaCandidate {
         'work_id': workId,
         'scan_run_id': scanRunId,
         'is_seed': isSeed,
+        'priority': priority,
         'discovery_channels': discoveryChannels,
         'relevance_score': relevanceScore,
         'match_rationale': matchRationale,
@@ -589,6 +601,8 @@ class AreaCandidate {
       };
 
   AreaCandidate copyWith({
+    bool? isSeed,
+    int? priority,
     CandidateDecision? decision,
     String? excludeReason,
     bool clearExcludeReason = false,
@@ -596,12 +610,17 @@ class AreaCandidate {
     bool clearDecidedAt = false,
     Work? work,
   }) {
+    final nextPriority =
+        priority ?? (isSeed != null ? (isSeed ? 1 : 2) : this.priority);
+    final nextIsSeed =
+        isSeed ?? (priority != null ? priority == 1 : this.isSeed);
     return AreaCandidate(
       id: id,
       areaId: areaId,
       workId: workId,
       scanRunId: scanRunId,
-      isSeed: isSeed,
+      isSeed: nextIsSeed,
+      priority: nextPriority,
       discoveryChannels: discoveryChannels,
       relevanceScore: relevanceScore,
       matchRationale: matchRationale,
@@ -966,8 +985,304 @@ class IncludedPaperItem {
   Work? get work => candidate.work ?? analysis?.work;
   String get workId => candidate.workId;
   String get areaId => candidate.areaId;
+  int get priority => candidate.priority;
+  bool get isPriority1 => candidate.isPriority1;
   AnalysisStatus get analysisStatus =>
       analysis?.status ?? AnalysisStatus.queued;
   AnalysisDepth get analysisDepth =>
       analysis?.analysisDepth ?? AnalysisDepth.abstractOnly;
+}
+
+class AreaExtractionQuestion {
+  const AreaExtractionQuestion({
+    required this.id,
+    required this.areaId,
+    required this.key,
+    required this.label,
+    required this.questionText,
+    this.isDefault = false,
+    this.displayOrder = 10,
+    this.isActive = true,
+    required this.createdAt,
+    required this.updatedAt,
+  });
+
+  final String id;
+  final String areaId;
+  final String key;
+  final String label;
+  final String questionText;
+  final bool isDefault;
+  final int displayOrder;
+  final bool isActive;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+
+  factory AreaExtractionQuestion.fromJson(Map<String, dynamic> json) {
+    final now = DateTime.now().toUtc();
+    return AreaExtractionQuestion(
+      id: _parseString(json['id']),
+      areaId: _parseString(json['area_id']),
+      key: _parseString(json['key']),
+      label: _parseString(json['label']),
+      questionText: _parseString(json['question_text']),
+      isDefault:
+          json['is_default'] is bool ? json['is_default'] as bool : false,
+      displayOrder: _parseInt(json['display_order'], 10),
+      isActive: json['is_active'] is bool ? json['is_active'] as bool : true,
+      createdAt: _parseDateTime(json['created_at']) ?? now,
+      updatedAt: _parseDateTime(json['updated_at']) ?? now,
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'id': id,
+        'area_id': areaId,
+        'key': key,
+        'label': label,
+        'question_text': questionText,
+        'is_default': isDefault,
+        'display_order': displayOrder,
+        'is_active': isActive,
+        'created_at': createdAt.toUtc().toIso8601String(),
+        'updated_at': updatedAt.toUtc().toIso8601String(),
+      };
+}
+
+class PaperQuestionAnswer {
+  const PaperQuestionAnswer({
+    required this.id,
+    required this.areaId,
+    required this.workId,
+    required this.questionId,
+    required this.answerText,
+    this.confidence = 'medium',
+    this.evidenceQuote,
+    required this.updatedAt,
+  });
+
+  final String id;
+  final String areaId;
+  final String workId;
+  final String questionId;
+  final String answerText;
+  final String confidence;
+  final String? evidenceQuote;
+  final DateTime updatedAt;
+
+  factory PaperQuestionAnswer.fromJson(Map<String, dynamic> json) {
+    return PaperQuestionAnswer(
+      id: _parseString(json['id']),
+      areaId: _parseString(json['area_id']),
+      workId: _parseString(json['work_id']),
+      questionId: _parseString(json['question_id']),
+      answerText: _parseString(json['answer_text']),
+      confidence: _parseString(json['confidence'], 'medium'),
+      evidenceQuote: _parseNullableString(json['evidence_quote']),
+      updatedAt: _parseDateTime(json['updated_at']) ?? DateTime.now().toUtc(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'id': id,
+        'area_id': areaId,
+        'work_id': workId,
+        'question_id': questionId,
+        'answer_text': answerText,
+        'confidence': confidence,
+        'evidence_quote': evidenceQuote,
+        'updated_at': updatedAt.toUtc().toIso8601String(),
+      };
+}
+
+class AreaSynthesisQuestion {
+  const AreaSynthesisQuestion({
+    required this.id,
+    required this.areaId,
+    required this.key,
+    required this.questionText,
+    this.isDefault = false,
+    this.displayOrder = 10,
+    this.isActive = true,
+    required this.createdAt,
+    required this.updatedAt,
+  });
+
+  final String id;
+  final String areaId;
+  final String key;
+  final String questionText;
+  final bool isDefault;
+  final int displayOrder;
+  final bool isActive;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+
+  factory AreaSynthesisQuestion.fromJson(Map<String, dynamic> json) {
+    final now = DateTime.now().toUtc();
+    return AreaSynthesisQuestion(
+      id: _parseString(json['id']),
+      areaId: _parseString(json['area_id']),
+      key: _parseString(json['key']),
+      questionText: _parseString(json['question_text']),
+      isDefault:
+          json['is_default'] is bool ? json['is_default'] as bool : false,
+      displayOrder: _parseInt(json['display_order'], 10),
+      isActive: json['is_active'] is bool ? json['is_active'] as bool : true,
+      createdAt: _parseDateTime(json['created_at']) ?? now,
+      updatedAt: _parseDateTime(json['updated_at']) ?? now,
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'id': id,
+        'area_id': areaId,
+        'key': key,
+        'question_text': questionText,
+        'is_default': isDefault,
+        'display_order': displayOrder,
+        'is_active': isActive,
+        'created_at': createdAt.toUtc().toIso8601String(),
+        'updated_at': updatedAt.toUtc().toIso8601String(),
+      };
+}
+
+class AreaSynthesisAnswer {
+  const AreaSynthesisAnswer({
+    required this.id,
+    required this.areaId,
+    required this.questionId,
+    required this.answerMarkdown,
+    this.citedWorkIds = const <String>[],
+    this.seedCount = 0,
+    this.priority2Count = 0,
+    this.modelUsed,
+    required this.generatedAt,
+  });
+
+  final String id;
+  final String areaId;
+  final String questionId;
+  final String answerMarkdown;
+  final List<String> citedWorkIds;
+  final int seedCount;
+  final int priority2Count;
+  final String? modelUsed;
+  final DateTime generatedAt;
+
+  factory AreaSynthesisAnswer.fromJson(Map<String, dynamic> json) {
+    return AreaSynthesisAnswer(
+      id: _parseString(json['id']),
+      areaId: _parseString(json['area_id']),
+      questionId: _parseString(json['question_id']),
+      answerMarkdown: _parseString(json['answer_markdown']),
+      citedWorkIds: _parseStringList(json['cited_work_ids']),
+      seedCount: _parseInt(json['seed_count']),
+      priority2Count: _parseInt(json['priority2_count']),
+      modelUsed: _parseNullableString(json['model_used']),
+      generatedAt:
+          _parseDateTime(json['generated_at']) ?? DateTime.now().toUtc(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'id': id,
+        'area_id': areaId,
+        'question_id': questionId,
+        'answer_markdown': answerMarkdown,
+        'cited_work_ids': citedWorkIds,
+        'seed_count': seedCount,
+        'priority2_count': priority2Count,
+        'model_used': modelUsed,
+        'generated_at': generatedAt.toUtc().toIso8601String(),
+      };
+}
+
+class AreaChatSession {
+  const AreaChatSession({
+    required this.id,
+    required this.areaId,
+    required this.userId,
+    required this.title,
+    this.scope = 'all_included',
+    required this.createdAt,
+    required this.updatedAt,
+  });
+
+  final String id;
+  final String areaId;
+  final String userId;
+  final String title;
+  final String scope;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+
+  factory AreaChatSession.fromJson(Map<String, dynamic> json) {
+    final now = DateTime.now().toUtc();
+    return AreaChatSession(
+      id: _parseString(json['id']),
+      areaId: _parseString(json['area_id']),
+      userId: _parseString(json['user_id']),
+      title: _parseString(json['title'], 'New conversation'),
+      scope: _parseString(json['scope'], 'all_included'),
+      createdAt: _parseDateTime(json['created_at']) ?? now,
+      updatedAt: _parseDateTime(json['updated_at']) ?? now,
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'id': id,
+        'area_id': areaId,
+        'user_id': userId,
+        'title': title,
+        'scope': scope,
+        'created_at': createdAt.toUtc().toIso8601String(),
+        'updated_at': updatedAt.toUtc().toIso8601String(),
+      };
+}
+
+class AreaChatMessage {
+  const AreaChatMessage({
+    required this.id,
+    required this.sessionId,
+    required this.areaId,
+    required this.role,
+    required this.content,
+    this.citedWorkIds = const <String>[],
+    this.modelUsed,
+    required this.createdAt,
+  });
+
+  final String id;
+  final String sessionId;
+  final String areaId;
+  final String role;
+  final String content;
+  final List<String> citedWorkIds;
+  final String? modelUsed;
+  final DateTime createdAt;
+
+  factory AreaChatMessage.fromJson(Map<String, dynamic> json) {
+    return AreaChatMessage(
+      id: _parseString(json['id']),
+      sessionId: _parseString(json['session_id']),
+      areaId: _parseString(json['area_id']),
+      role: _parseString(json['role'], 'assistant'),
+      content: _parseString(json['content']),
+      citedWorkIds: _parseStringList(json['cited_work_ids']),
+      modelUsed: _parseNullableString(json['model_used']),
+      createdAt: _parseDateTime(json['created_at']) ?? DateTime.now().toUtc(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'id': id,
+        'session_id': sessionId,
+        'area_id': areaId,
+        'role': role,
+        'content': content,
+        'cited_work_ids': citedWorkIds,
+        'model_used': modelUsed,
+        'created_at': createdAt.toUtc().toIso8601String(),
+      };
 }

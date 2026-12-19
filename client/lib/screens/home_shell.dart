@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/skim_models.dart';
 import '../providers/skim_providers.dart';
 import 'areas_screen.dart';
+import 'area_synthesis_screen.dart';
 import 'included_papers_screen.dart';
 import 'questions_screen.dart';
 import 'triage_deck_screen.dart';
@@ -32,9 +33,14 @@ class HomeShell extends ConsumerWidget {
         label: 'Included',
       ),
       NavigationDestination(
+        icon: Icon(Icons.forum_outlined),
+        selectedIcon: Icon(Icons.forum),
+        label: 'Insights',
+      ),
+      NavigationDestination(
         icon: Icon(Icons.psychology_alt_outlined),
         selectedIcon: Icon(Icons.psychology_alt),
-        label: 'Questions',
+        label: 'Frontier',
       ),
       NavigationDestination(
         icon: Icon(Icons.workspaces_outline),
@@ -55,9 +61,14 @@ class HomeShell extends ConsumerWidget {
         label: Text('Included'),
       ),
       NavigationRailDestination(
+        icon: Icon(Icons.forum_outlined),
+        selectedIcon: Icon(Icons.forum),
+        label: Text('Insights'),
+      ),
+      NavigationRailDestination(
         icon: Icon(Icons.psychology_alt_outlined),
         selectedIcon: Icon(Icons.psychology_alt),
-        label: Text('Questions'),
+        label: Text('Frontier'),
       ),
       NavigationRailDestination(
         icon: Icon(Icons.workspaces_outline),
@@ -169,7 +180,7 @@ class HomeShell extends ConsumerWidget {
     required ScientificArea? activeArea,
     required WidgetRef ref,
   }) {
-    if (tabIndex == 3) {
+    if (tabIndex == 4) {
       return const AreasScreen();
     }
 
@@ -211,7 +222,7 @@ class HomeShell extends ConsumerWidget {
                       const SizedBox(height: 16),
                       FilledButton.icon(
                         onPressed: () {
-                          ref.read(activeTabIndexProvider.notifier).state = 3;
+                          ref.read(activeTabIndexProvider.notifier).state = 4;
                         },
                         icon: const Icon(Icons.add),
                         label: const Text('Go to Areas'),
@@ -227,7 +238,8 @@ class HomeShell extends ConsumerWidget {
         return switch (tabIndex) {
           0 => TriageDeckScreen(area: activeArea),
           1 => IncludedPapersScreen(area: activeArea),
-          2 => QuestionsScreen(area: activeArea),
+          2 => AreaSynthesisScreen(area: activeArea),
+          3 => QuestionsScreen(area: activeArea),
           _ => const AreasScreen(),
         };
       },

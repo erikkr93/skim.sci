@@ -80,6 +80,27 @@ class QuestionMutation(BaseModel):
     summary: str
 
 
+class PaperQuestionAnswerOutput(BaseModel):
+    question_id: str
+    answer_text: str
+    confidence: Literal["high", "medium", "not_stated"] = "medium"
+    evidence_quote: str | None = None
+
+
+class BackfillAnswersOutput(BaseModel):
+    question_answers: list[PaperQuestionAnswerOutput] = Field(default_factory=list)
+
+
+class AreaSynthesisAnswerOutput(BaseModel):
+    question_id: str
+    answer_markdown: str
+    cited_work_ids: list[str] = Field(default_factory=list)
+
+
+class AreaSynthesisBatchOutput(BaseModel):
+    answers: list[AreaSynthesisAnswerOutput] = Field(default_factory=list)
+
+
 class DeepAnalysisOutput(BaseModel):
     main_findings_summary: str
     findings_structured: FindingsStructured
@@ -89,6 +110,7 @@ class DeepAnalysisOutput(BaseModel):
     novelty_score: float = Field(description="Novelty score between 0.0 and 1.0")
     relations: list[PaperRelationOutput] = Field(default_factory=list)
     question_mutations: list[QuestionMutation] = Field(default_factory=list)
+    question_answers: list[PaperQuestionAnswerOutput] = Field(default_factory=list)
 
 
 class FullTextResult(BaseModel):

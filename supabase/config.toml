@@ -26,3 +26,6 @@ enable_signup = true
 
 [functions.trigger-pipeline]
 verify_jwt = false
+
+[functions.area-chat]
+verify_jwt = false

@@ -183,6 +183,7 @@ class SkimRepository {
     required String candidateId,
     required CandidateDecision decision,
     String? excludeReason,
+    int? priority,
   }) async {
     final isPending = decision == CandidateDecision.pending;
     final payload = <String, dynamic>{
@@ -190,10 +191,28 @@ class SkimRepository {
       'exclude_reason':
           decision == CandidateDecision.excluded ? excludeReason : null,
       'decided_at': isPending ? null : DateTime.now().toUtc().toIso8601String(),
+      if (priority != null) 'priority': priority,
+      if (priority != null) 'is_seed': priority == 1,
     };
     final row = await _client
         .from('area_candidates')
         .update(payload)
+        .eq('id', candidateId)
+        .select('*, works($_workColumns)')
+        .single();
+    return AreaCandidate.fromJson(row);
+  }
+
+  Future<AreaCandidate> setCandidatePriority({
+    required String candidateId,
+    required int priority,
+  }) async {
+    final row = await _client
+        .from('area_candidates')
+        .update(<String, dynamic>{
+          'priority': priority,
+          'is_seed': priority == 1,
+        })
         .eq('id', candidateId)
         .select('*, works($_workColumns)')
         .single();
@@ -224,6 +243,7 @@ class SkimRepository {
         .select('*, works($_workColumns)')
         .eq('area_id', areaId)
         .eq('decision', CandidateDecision.included.value)
+        .order('priority', ascending: true)
         .order('decided_at', ascending: false, nullsFirst: false)
         .order('discovered_at', ascending: false);
 
@@ -367,6 +387,207 @@ class SkimRepository {
     }).toList();
   }
 
+  // --- Extraction Questions & Per-Paper Answers ---
+
+  Future<List<AreaExtractionQuestion>> listExtractionQuestions(
+    String areaId, {
+    bool activeOnly = false,
+  }) async {
+    var query = _client
+        .from('area_extraction_questions')
+        .select()
+        .eq('area_id', areaId);
+    if (activeOnly) {
+      query = query.eq('is_active', true);
+    }
+    final rows = await query
+        .order('display_order', ascending: true)
+        .order('created_at', ascending: true);
+    return rows.map(AreaExtractionQuestion.fromJson).toList();
+  }
+
+  Future<AreaExtractionQuestion> upsertExtractionQuestion({
+    required String areaId,
+    String? id,
+    required String key,
+    required String label,
+    required String questionText,
+    int displayOrder = 10,
+    bool isActive = true,
+  }) async {
+    final trimmedId = id?.trim();
+    final payload = <String, dynamic>{
+      'area_id': areaId,
+      'key': key.trim(),
+      'label': label.trim(),
+      'question_text': questionText.trim(),
+      'display_order': displayOrder,
+      'is_active': isActive,
+    };
+    final row = (trimmedId != null && trimmedId.isNotEmpty)
+        ? await _client
+            .from('area_extraction_questions')
+            .update(payload)
+            .eq('id', trimmedId)
+            .select()
+            .single()
+        : await _client
+            .from('area_extraction_questions')
+            .upsert(payload, onConflict: 'area_id,key')
+            .select()
+            .single();
+    return AreaExtractionQuestion.fromJson(row);
+  }
+
+  Future<void> deleteExtractionQuestion(String questionId) async {
+    await _client
+        .from('area_extraction_questions')
+        .delete()
+        .eq('id', questionId);
+  }
+
+  Future<List<PaperQuestionAnswer>> listPaperQuestionAnswers(
+    String areaId,
+  ) async {
+    final rows = await _client
+        .from('paper_question_answers')
+        .select()
+        .eq('area_id', areaId);
+    return rows.map(PaperQuestionAnswer.fromJson).toList();
+  }
+
+  // --- Area-Wide Synthesis Questions & Answers ---
+
+  Future<List<AreaSynthesisQuestion>> listSynthesisQuestions(
+    String areaId, {
+    bool activeOnly = false,
+  }) async {
+    var query = _client
+        .from('area_synthesis_questions')
+        .select()
+        .eq('area_id', areaId);
+    if (activeOnly) {
+      query = query.eq('is_active', true);
+    }
+    final rows = await query
+        .order('display_order', ascending: true)
+        .order('created_at', ascending: true);
+    return rows.map(AreaSynthesisQuestion.fromJson).toList();
+  }
+
+  Future<AreaSynthesisQuestion> upsertSynthesisQuestion({
+    required String areaId,
+    String? id,
+    required String key,
+    required String questionText,
+    int displayOrder = 10,
+    bool isActive = true,
+  }) async {
+    final trimmedId = id?.trim();
+    final payload = <String, dynamic>{
+      'area_id': areaId,
+      'key': key.trim(),
+      'question_text': questionText.trim(),
+      'display_order': displayOrder,
+      'is_active': isActive,
+    };
+    final row = (trimmedId != null && trimmedId.isNotEmpty)
+        ? await _client
+            .from('area_synthesis_questions')
+            .update(payload)
+            .eq('id', trimmedId)
+            .select()
+            .single()
+        : await _client
+            .from('area_synthesis_questions')
+            .upsert(payload, onConflict: 'area_id,key')
+            .select()
+            .single();
+    return AreaSynthesisQuestion.fromJson(row);
+  }
+
+  Future<void> deleteSynthesisQuestion(String questionId) async {
+    await _client
+        .from('area_synthesis_questions')
+        .delete()
+        .eq('id', questionId);
+  }
+
+  Future<Map<String, AreaSynthesisAnswer>> listLatestSynthesisAnswers(
+    String areaId,
+  ) async {
+    final rows = await _client
+        .from('area_synthesis_answers')
+        .select()
+        .eq('area_id', areaId)
+        .order('generated_at', ascending: false);
+    final latest = <String, AreaSynthesisAnswer>{};
+    for (final row in rows) {
+      final parsed = AreaSynthesisAnswer.fromJson(row);
+      latest.putIfAbsent(parsed.questionId, () => parsed);
+    }
+    return latest;
+  }
+
+  // --- Interactive Area Chat ---
+
+  Future<List<AreaChatSession>> listChatSessions(String areaId) async {
+    final rows = await _client
+        .from('area_chat_sessions')
+        .select()
+        .eq('area_id', areaId)
+        .order('updated_at', ascending: false);
+    return rows.map(AreaChatSession.fromJson).toList();
+  }
+
+  Future<List<AreaChatMessage>> listChatMessages(String sessionId) async {
+    final rows = await _client
+        .from('area_chat_messages')
+        .select()
+        .eq('session_id', sessionId)
+        .order('created_at', ascending: true);
+    return rows.map(AreaChatMessage.fromJson).toList();
+  }
+
+  Future<({String sessionId, AreaChatMessage assistantMessage})>
+      sendAreaChatMessage({
+    required String areaId,
+    String? sessionId,
+    required String message,
+    String scope = 'all_included',
+  }) async {
+    final body = <String, dynamic>{
+      'area_id': areaId,
+      'message': message.trim(),
+      'scope': scope,
+      if (sessionId != null && sessionId.trim().isNotEmpty)
+        'session_id': sessionId.trim(),
+    };
+
+    final response = await _client.functions.invoke(
+      'area-chat',
+      body: body,
+    );
+
+    final data = _decodeJsonMap(response.data);
+    if (response.status >= 400 || data['ok'] == false) {
+      final err = data['error']?.toString() ?? 'HTTP ${response.status}';
+      throw Exception(err);
+    }
+
+    final resolvedSessionId = data['session_id']?.toString() ?? sessionId ?? '';
+    final rawMessage = data['message'];
+    final messageMap = _decodeJsonMap(rawMessage);
+    if (messageMap.isEmpty) {
+      throw const FormatException('area-chat returned an empty message.');
+    }
+
+    return (
+      sessionId: resolvedSessionId,
+      assistantMessage: AreaChatMessage.fromJson(messageMap),
+    );
+  }
+
   // --- Pipeline Triggers (Edge Function -> GitHub Actions) ---
 
   /// Triggers the `trigger-pipeline` Supabase Edge Function to dispatch
@@ -387,26 +608,7 @@ class SkimRepository {
       body: body,
     );
 
-    final rawData = response.data;
-    Map<String, dynamic> data;
-    if (rawData is Map<String, dynamic>) {
-      data = rawData;
-    } else if (rawData is Map<Object?, Object?>) {
-      data = rawData.map(
-        (Object? k, Object? v) => MapEntry<String, dynamic>(k.toString(), v),
-      );
-    } else if (rawData is String && rawData.trim().isNotEmpty) {
-      final decoded = jsonDecode(rawData);
-      if (decoded is Map<Object?, Object?>) {
-        data = decoded.map(
-          (Object? k, Object? v) => MapEntry<String, dynamic>(k.toString(), v),
-        );
-      } else {
-        data = <String, dynamic>{'raw': rawData};
-      }
-    } else {
-      data = <String, dynamic>{};
-    }
+    final data = _decodeJsonMap(response.data);
 
     if (response.status >= 400 || data['ok'] == false) {
       final err = data['error']?.toString() ?? 'HTTP ${response.status}';
@@ -414,5 +616,26 @@ class SkimRepository {
     }
 
     return data;
+  }
+
+  Map<String, dynamic> _decodeJsonMap(Object? rawData) {
+    if (rawData is Map<String, dynamic>) {
+      return rawData;
+    }
+    if (rawData is Map<Object?, Object?>) {
+      return rawData.map(
+        (Object? k, Object? v) => MapEntry<String, dynamic>(k.toString(), v),
+      );
+    }
+    if (rawData is String && rawData.trim().isNotEmpty) {
+      final decoded = jsonDecode(rawData);
+      if (decoded is Map<Object?, Object?>) {
+        return decoded.map(
+          (Object? k, Object? v) => MapEntry<String, dynamic>(k.toString(), v),
+        );
+      }
+      return <String, dynamic>{'raw': rawData};
+    }
+    return <String, dynamic>{};
   }
 }

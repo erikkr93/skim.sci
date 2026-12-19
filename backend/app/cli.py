@@ -3,6 +3,7 @@
 Usage:
     python -m app.cli scan [--area-id ID] [--lookback-days N]
     python -m app.cli analyze [--area-id ID] [--work-id ID] [--limit N]
+    python -m app.cli synthesize [--area-id ID]
     python -m app.cli run-daily [--area-id ID] [--lookback-days N] [--limit N]
 """
 
@@ -59,9 +60,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Maximum number of included papers to analyze.",
     )
 
+    synthesize_parser = subparsers.add_parser(
+        "synthesize",
+        help="Generate area-wide synthesis answers prioritizing P1 Seed papers.",
+    )
+    synthesize_parser.add_argument(
+        "--area-id",
+        default=None,
+        help="Limit synthesis to a single area UUID.",
+    )
+
     daily_parser = subparsers.add_parser(
         "run-daily",
-        help="Run discovery scan followed by pending deep analyses.",
+        help="Run discovery scan, deep analyses, extraction backfill, and area synthesis.",
     )
     daily_parser.add_argument("--area-id", default=None, help="Limit run to a single area UUID.")
     daily_parser.add_argument(
@@ -113,8 +124,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 1
 
-    from app.pipelines.analysis import run_pending_analyses
+    from app.pipelines.analysis import backfill_missing_extraction_answers, run_pending_analyses
     from app.pipelines.discovery import run_all_areas_discovery
+    from app.pipelines.synthesis import run_area_synthesis
 
     output: dict[str, Any]
     try:
@@ -144,6 +156,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             completed = sum(1 for r in results if r.get("status") == "completed")
             failed = sum(1 for r in results if r.get("status") == "failed")
+            backfill_results = backfill_missing_extraction_answers(
+                repo=repo,
+                gemini=gemini,
+                cascade=cascade,
+                settings=settings,
+                area_id=args.area_id,
+                limit=args.limit,
+            )
+            backfill_completed = sum(
+                1 for r in backfill_results if r.get("status") == "completed"
+            )
+            backfill_failed = sum(1 for r in backfill_results if r.get("status") == "failed")
+            synth_results = (
+                run_area_synthesis(
+                    repo=repo,
+                    gemini=gemini,
+                    settings=settings,
+                    area_id=args.area_id,
+                )
+                if completed > 0
+                else []
+            )
             output = {
                 "command": "analyze",
                 "status": "ok",
@@ -151,6 +185,29 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "completed": completed,
                 "failed": failed,
                 "results": results,
+                "backfill": {
+                    "processed": len(backfill_results),
+                    "completed": backfill_completed,
+                    "failed": backfill_failed,
+                    "results": backfill_results,
+                },
+                "synthesize": {
+                    "runs_count": len(synth_results),
+                    "runs": synth_results,
+                },
+            }
+        elif args.command == "synthesize":
+            synth_results = run_area_synthesis(
+                repo=repo,
+                gemini=gemini,
+                settings=settings,
+                area_id=args.area_id,
+            )
+            output = {
+                "command": "synthesize",
+                "status": "ok",
+                "runs_count": len(synth_results),
+                "runs": synth_results,
             }
         elif args.command == "run-daily":
             runs = run_all_areas_discovery(
@@ -170,6 +227,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             completed = sum(1 for r in results if r.get("status") == "completed")
             failed = sum(1 for r in results if r.get("status") == "failed")
+            backfill_results = backfill_missing_extraction_answers(
+                repo=repo,
+                gemini=gemini,
+                cascade=cascade,
+                settings=settings,
+                area_id=args.area_id,
+                limit=args.limit,
+            )
+            backfill_completed = sum(
+                1 for r in backfill_results if r.get("status") == "completed"
+            )
+            backfill_failed = sum(1 for r in backfill_results if r.get("status") == "failed")
+            synth_results = run_area_synthesis(
+                repo=repo,
+                gemini=gemini,
+                settings=settings,
+                area_id=args.area_id,
+            )
             output = {
                 "command": "run-daily",
                 "status": "ok",
@@ -182,6 +257,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "completed": completed,
                     "failed": failed,
                     "results": results,
+                },
+                "backfill": {
+                    "processed": len(backfill_results),
+                    "completed": backfill_completed,
+                    "failed": backfill_failed,
+                    "results": backfill_results,
+                },
+                "synthesize": {
+                    "runs_count": len(synth_results),
+                    "runs": synth_results,
                 },
             }
         else:  # pragma: no cover - argparse enforces valid subcommands
@@ -206,13 +291,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         failed_count = int(output.get("failed", 0))
         if processed > 0 and failed_count == processed:
             return 1
+    elif args.command == "synthesize":
+        synth_runs = output.get("runs", [])
+        if synth_runs and all(r.get("status") == "failed" for r in synth_runs):
+            return 1
     elif args.command == "run-daily":
         scan_runs = output["scan"]["runs"]
+        synth_runs = output["synthesize"]["runs"]
         processed = int(output["analyze"]["processed"])
         failed_count = int(output["analyze"]["failed"])
         if scan_runs and all(r.get("status") == "failed" for r in scan_runs):
             return 1
         if not scan_runs and processed > 0 and failed_count == processed:
+            return 1
+        if (
+            not scan_runs
+            and processed == 0
+            and synth_runs
+            and all(r.get("status") == "failed" for r in synth_runs)
+        ):
             return 1
 
     return 0

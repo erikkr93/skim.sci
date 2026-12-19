@@ -111,6 +111,56 @@ final seedPapersProvider = FutureProvider.family<List<AreaCandidate>, String>(
   },
 );
 
+final extractionQuestionsProvider =
+    FutureProvider.family<List<AreaExtractionQuestion>, String>(
+  (ref, String areaId) async {
+    return ref
+        .watch(skimRepositoryProvider)
+        .listExtractionQuestions(areaId);
+  },
+);
+
+final paperQuestionAnswersProvider =
+    FutureProvider.family<List<PaperQuestionAnswer>, String>(
+  (ref, String areaId) async {
+    return ref
+        .watch(skimRepositoryProvider)
+        .listPaperQuestionAnswers(areaId);
+  },
+);
+
+final synthesisQuestionsProvider =
+    FutureProvider.family<List<AreaSynthesisQuestion>, String>(
+  (ref, String areaId) async {
+    return ref
+        .watch(skimRepositoryProvider)
+        .listSynthesisQuestions(areaId);
+  },
+);
+
+final synthesisAnswersProvider =
+    FutureProvider.family<Map<String, AreaSynthesisAnswer>, String>(
+  (ref, String areaId) async {
+    return ref
+        .watch(skimRepositoryProvider)
+        .listLatestSynthesisAnswers(areaId);
+  },
+);
+
+final chatSessionsProvider =
+    FutureProvider.family<List<AreaChatSession>, String>(
+  (ref, String areaId) async {
+    return ref.watch(skimRepositoryProvider).listChatSessions(areaId);
+  },
+);
+
+final chatMessagesProvider =
+    FutureProvider.family<List<AreaChatMessage>, String>(
+  (ref, String sessionId) async {
+    return ref.watch(skimRepositoryProvider).listChatMessages(sessionId);
+  },
+);
+
 class PaperRelationsQuery {
   const PaperRelationsQuery({required this.areaId, required this.workId});
 

@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:skim_sci/models/skim_models.dart';
+import 'package:skim_sci/utils/csv_export.dart';
 
 void main() {
   group('ScientificArea', () {
@@ -302,6 +303,279 @@ void main() {
       final roundTrip = ScientificQuestion.fromJson(question.toJson());
       expect(roundTrip.status, QuestionStatus.partiallyAddressed);
       expect(roundTrip.events, hasLength(2));
+    });
+  });
+
+  group('AreaCandidate priority & IncludedPaperItem', () {
+    test('defaults priority to 1 for seeds and 2 otherwise', () {
+      final seedCandidate = AreaCandidate.fromJson(<String, dynamic>{
+        'id': 'cand-seed',
+        'area_id': 'area-1',
+        'work_id': 'work-1',
+        'is_seed': true,
+        'discovered_at': '2026-12-19T05:00:00Z',
+      });
+      expect(seedCandidate.priority, 1);
+      expect(seedCandidate.isPriority1, isTrue);
+      expect(seedCandidate.toJson()['priority'], 1);
+
+      final regularCandidate = AreaCandidate.fromJson(<String, dynamic>{
+        'id': 'cand-reg',
+        'area_id': 'area-1',
+        'work_id': 'work-2',
+        'is_seed': false,
+        'priority': 2,
+        'discovered_at': '2026-12-19T05:00:00Z',
+      });
+      expect(regularCandidate.priority, 2);
+      expect(regularCandidate.isPriority1, isFalse);
+
+      final promoted = regularCandidate.copyWith(priority: 1);
+      expect(promoted.priority, 1);
+      expect(promoted.isSeed, isTrue);
+      expect(promoted.isPriority1, isTrue);
+
+      final item = IncludedPaperItem(candidate: promoted);
+      expect(item.priority, 1);
+      expect(item.isPriority1, isTrue);
+    });
+  });
+
+  group('Extraction, Synthesis & Chat models', () {
+    test('AreaExtractionQuestion round-trips JSON', () {
+      final q = AreaExtractionQuestion.fromJson(<String, dynamic>{
+        'id': 'eq-1',
+        'area_id': 'area-1',
+        'key': 'methods_used',
+        'label': 'Methods',
+        'question_text': 'What methods are used?',
+        'is_default': true,
+        'display_order': 3,
+        'is_active': true,
+        'created_at': '2026-12-19T05:00:00Z',
+        'updated_at': '2026-12-19T05:05:00Z',
+      });
+      expect(q.key, 'methods_used');
+      expect(q.label, 'Methods');
+      expect(q.isDefault, isTrue);
+      expect(q.displayOrder, 3);
+      expect(q.isActive, isTrue);
+
+      final rt = AreaExtractionQuestion.fromJson(q.toJson());
+      expect(rt.questionText, 'What methods are used?');
+      expect(rt.isDefault, isTrue);
+    });
+
+    test('PaperQuestionAnswer round-trips JSON', () {
+      final a = PaperQuestionAnswer.fromJson(<String, dynamic>{
+        'id': 'pqa-1',
+        'area_id': 'area-1',
+        'work_id': 'work-1',
+        'question_id': 'eq-1',
+        'answer_text': 'SE(3) flow matching.',
+        'confidence': 'high',
+        'evidence_quote': 'We train an SE(3)-equivariant flow matching model.',
+        'updated_at': '2026-12-19T06:00:00Z',
+      });
+      expect(a.confidence, 'high');
+      expect(a.evidenceQuote, contains('SE(3)-equivariant'));
+
+      final rt = PaperQuestionAnswer.fromJson(a.toJson());
+      expect(rt.answerText, 'SE(3) flow matching.');
+      expect(rt.questionId, 'eq-1');
+    });
+
+    test('AreaSynthesisQuestion round-trips JSON', () {
+      final sq = AreaSynthesisQuestion.fromJson(<String, dynamic>{
+        'id': 'sq-1',
+        'area_id': 'area-1',
+        'key': 'recent_major_findings',
+        'question_text': 'What are the recent major findings in this area?',
+        'is_default': true,
+        'display_order': 1,
+        'is_active': true,
+        'created_at': '2026-12-19T05:00:00Z',
+        'updated_at': '2026-12-19T05:00:00Z',
+      });
+      expect(sq.key, 'recent_major_findings');
+      expect(sq.isDefault, isTrue);
+
+      final rt = AreaSynthesisQuestion.fromJson(sq.toJson());
+      expect(rt.displayOrder, 1);
+    });
+
+    test('AreaSynthesisAnswer round-trips JSON', () {
+      final sa = AreaSynthesisAnswer.fromJson(<String, dynamic>{
+        'id': 'sa-1',
+        'area_id': 'area-1',
+        'question_id': 'sq-1',
+        'answer_markdown': 'Flow matching **doubles** hit rates.',
+        'cited_work_ids': <String>['work-1', 'work-2'],
+        'seed_count': 3,
+        'priority2_count': 12,
+        'model_used': 'gemini-3.5-flash-lite',
+        'generated_at': '2026-12-19T07:00:00Z',
+      });
+      expect(sa.citedWorkIds, <String>['work-1', 'work-2']);
+      expect(sa.seedCount, 3);
+      expect(sa.priority2Count, 12);
+      expect(sa.modelUsed, 'gemini-3.5-flash-lite');
+
+      final rt = AreaSynthesisAnswer.fromJson(sa.toJson());
+      expect(rt.answerMarkdown, sa.answerMarkdown);
+    });
+
+    test('AreaChatSession & AreaChatMessage round-trip JSON', () {
+      final session = AreaChatSession.fromJson(<String, dynamic>{
+        'id': 'sess-1',
+        'area_id': 'area-1',
+        'user_id': 'user-1',
+        'title': 'Breakthroughs in seed papers',
+        'scope': 'seeds_only',
+        'created_at': '2026-12-19T08:00:00Z',
+        'updated_at': '2026-12-19T08:05:00Z',
+      });
+      expect(session.scope, 'seeds_only');
+      expect(AreaChatSession.fromJson(session.toJson()).title,
+          'Breakthroughs in seed papers');
+
+      final msg = AreaChatMessage.fromJson(<String, dynamic>{
+        'id': 'msg-1',
+        'session_id': 'sess-1',
+        'area_id': 'area-1',
+        'role': 'assistant',
+        'content': 'Based on your P1 seeds, sampling speed improved 4x.',
+        'cited_work_ids': <String>['work-1'],
+        'model_used': 'gemini-3.5-flash-lite',
+        'created_at': '2026-12-19T08:05:00Z',
+      });
+      expect(msg.role, 'assistant');
+      expect(msg.citedWorkIds, <String>['work-1']);
+      expect(AreaChatMessage.fromJson(msg.toJson()).content, msg.content);
+    });
+  });
+
+  group('CSV export', () {
+    test('escapes commas, quotes, and newlines per RFC 4180', () {
+      expect(escapeCsvField('simple'), 'simple');
+      expect(escapeCsvField('a, b'), '"a, b"');
+      expect(escapeCsvField('say "hello"'), '"say ""hello"""');
+      expect(escapeCsvField('line1\nline2'), '"line1\nline2"');
+    });
+
+    test('builds extraction matrix with active sorted columns and priorities', () {
+      final now = DateTime.utc(2026, 12, 19);
+      final papers = <IncludedPaperItem>[
+        IncludedPaperItem(
+          candidate: AreaCandidate(
+            id: 'c1',
+            areaId: 'a1',
+            workId: 'w1',
+            isSeed: true,
+            priority: 1,
+            discoveredAt: now,
+            work: Work(
+              id: 'w1',
+              title: 'Alpha, "Beta"\nStudy',
+              authors: const <Author>[Author(name: 'Ada Lovelace')],
+              venue: 'Nature',
+              publishedAt: DateTime.utc(2026, 5, 1),
+              doi: '10.1000/xyz',
+              createdAt: now,
+              updatedAt: now,
+            ),
+          ),
+        ),
+        IncludedPaperItem(
+          candidate: AreaCandidate(
+            id: 'c2',
+            areaId: 'a1',
+            workId: 'w2',
+            isSeed: false,
+            priority: 2,
+            discoveredAt: now,
+            work: Work(
+              id: 'w2',
+              title: 'Gamma Study',
+              authors: const <Author>[Author(name: 'Alan Turing')],
+              arxivId: '2612.00001',
+              createdAt: now,
+              updatedAt: now,
+            ),
+          ),
+        ),
+      ];
+
+      final questions = <AreaExtractionQuestion>[
+        AreaExtractionQuestion(
+          id: 'q2',
+          areaId: 'a1',
+          key: 'methods',
+          label: 'Methods',
+          questionText: 'What methods?',
+          displayOrder: 2,
+          isActive: true,
+          createdAt: now,
+          updatedAt: now,
+        ),
+        AreaExtractionQuestion(
+          id: 'q1',
+          areaId: 'a1',
+          key: 'findings',
+          label: 'Findings',
+          questionText: 'What findings?',
+          displayOrder: 1,
+          isActive: true,
+          createdAt: now,
+          updatedAt: now,
+        ),
+        AreaExtractionQuestion(
+          id: 'q3',
+          areaId: 'a1',
+          key: 'inactive',
+          label: 'Hidden',
+          questionText: 'Ignored?',
+          displayOrder: 3,
+          isActive: false,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      ];
+
+      final answers = <PaperQuestionAnswer>[
+        PaperQuestionAnswer(
+          id: 'ans1',
+          areaId: 'a1',
+          workId: 'w1',
+          questionId: 'q1',
+          answerText: '2x improvement, p < 0.01',
+          confidence: 'high',
+          updatedAt: now,
+        ),
+        PaperQuestionAnswer(
+          id: 'ans2',
+          areaId: 'a1',
+          workId: 'w1',
+          questionId: 'q2',
+          answerText: 'Flow "matching"',
+          confidence: 'medium',
+          updatedAt: now,
+        ),
+      ];
+
+      final csv = buildExtractionMatrixCsv(
+        papers: papers,
+        questions: questions,
+        answers: answers,
+      );
+
+      expect(
+        csv,
+        startsWith('Priority,Title,Authors,Year,Venue,DOI,arXiv,Findings,Methods\r\n'),
+      );
+      expect(csv, contains('Priority 1 (Seed),"Alpha, ""Beta""\nStudy",Ada Lovelace,2026,Nature,10.1000/xyz,,"2x improvement, p < 0.01","Flow ""matching"""'));
+      expect(csv, contains('Priority 2,Gamma Study,Alan Turing,,,,2612.00001,,'));
+      expect(csv, isNot(contains('Hidden')));
     });
   });
 }

@@ -35,8 +35,61 @@ class PaperDetailPane extends ConsumerStatefulWidget {
   ConsumerState<PaperDetailPane> createState() => _PaperDetailPaneState();
 }
 
+const Color _seedGold = Color(0xFFD97706);
+
 class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
   bool _uploadingPdf = false;
+  bool _togglingPriority = false;
+  int? _priorityOverride;
+
+  @override
+  void didUpdateWidget(covariant PaperDetailPane oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.item.candidate.id != widget.item.candidate.id ||
+        oldWidget.item.priority != widget.item.priority) {
+      _priorityOverride = null;
+    }
+  }
+
+  bool get _isPriority1 {
+    final override = _priorityOverride;
+    if (override != null) return override == 1;
+    return widget.item.isPriority1;
+  }
+
+  Future<void> _togglePriority() async {
+    if (_togglingPriority) return;
+    final nextPriority = _isPriority1 ? 2 : 1;
+    setState(() => _togglingPriority = true);
+    try {
+      await ref.read(skimRepositoryProvider).setCandidatePriority(
+            candidateId: widget.item.candidate.id,
+            priority: nextPriority,
+          );
+      ref.invalidate(includedPapersProvider(widget.item.areaId));
+      ref.invalidate(seedPapersProvider(widget.item.areaId));
+      if (!mounted) return;
+      setState(() => _priorityOverride = nextPriority);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            nextPriority == 1
+                ? 'Promoted to Seed (Priority 1).'
+                : 'Moved to Priority 2.',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not update priority: $e')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _togglingPriority = false);
+      }
+    }
+  }
 
   Future<void> _openUrl(Uri uri) async {
     final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
@@ -130,6 +183,11 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
         PaperRelationsQuery(areaId: item.areaId, workId: item.workId),
       ),
     );
+    final extractionQuestionsAsync =
+        ref.watch(extractionQuestionsProvider(item.areaId));
+    final questionAnswersAsync =
+        ref.watch(paperQuestionAnswersProvider(item.areaId));
+    final isSeed = _isPriority1;
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(24),
@@ -143,6 +201,12 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                 spacing: 8,
                 runSpacing: 6,
                 children: <Widget>[
+                  StatusPill(
+                    label: isSeed ? 'P1 Seed' : 'Priority 2',
+                    color: isSeed ? _seedGold : const Color(0xFF64748B),
+                    icon: isSeed ? Icons.star_rounded : Icons.label_outline,
+                    compact: false,
+                  ),
                   AnalysisStatusBadge(status: item.analysisStatus, compact: false),
                   AnalysisDepthBadge(depth: item.analysisDepth, compact: false),
                   if (analysis?.noveltyScore != null)
@@ -183,6 +247,32 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                 spacing: 10,
                 runSpacing: 8,
                 children: <Widget>[
+                  OutlinedButton.icon(
+                    onPressed: _togglingPriority ? null : _togglePriority,
+                    style: isSeed
+                        ? OutlinedButton.styleFrom(
+                            foregroundColor: _seedGold,
+                            side: BorderSide(
+                              color: _seedGold.withValues(alpha: 0.6),
+                            ),
+                          )
+                        : null,
+                    icon: _togglingPriority
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : Icon(
+                            isSeed
+                                ? Icons.star_rounded
+                                : Icons.star_border_rounded,
+                            size: 18,
+                          ),
+                    label: Text(
+                      isSeed ? 'Seed (P1) · Demote to P2' : 'Promote to Seed (P1)',
+                    ),
+                  ),
                   if (primaryUrl != null)
                     FilledButton.tonalIcon(
                       onPressed: () => _openUrl(primaryUrl),
@@ -385,6 +475,17 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
               ],
               const SizedBox(height: 16),
               _SectionCard(
+                title: 'Extracted table answers',
+                icon: Icons.table_chart_outlined,
+                child: _buildExtractedAnswersSection(
+                  theme: theme,
+                  workId: item.workId,
+                  questionsAsync: extractionQuestionsAsync,
+                  answersAsync: questionAnswersAsync,
+                ),
+              ),
+              const SizedBox(height: 16),
+              _SectionCard(
                 title: 'Related papers in this area',
                 icon: Icons.hub_outlined,
                 child: relationsAsync.when(
@@ -445,6 +546,140 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildExtractedAnswersSection({
+    required ThemeData theme,
+    required String workId,
+    required AsyncValue<List<AreaExtractionQuestion>> questionsAsync,
+    required AsyncValue<List<PaperQuestionAnswer>> answersAsync,
+  }) {
+    if (questionsAsync.isLoading || answersAsync.isLoading) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 12),
+        child: Center(child: CircularProgressIndicator()),
+      );
+    }
+    if (questionsAsync.hasError || answersAsync.hasError) {
+      return Text(
+        'Could not load extracted table answers: '
+        '${questionsAsync.error ?? answersAsync.error}',
+        style: theme.textTheme.bodySmall,
+      );
+    }
+
+    final questions = (questionsAsync.valueOrNull ??
+            const <AreaExtractionQuestion>[])
+        .toList()
+      ..sort((AreaExtractionQuestion a, AreaExtractionQuestion b) {
+        final orderCmp = a.displayOrder.compareTo(b.displayOrder);
+        if (orderCmp != 0) return orderCmp;
+        return a.label.compareTo(b.label);
+      });
+    final answersByQuestionId = <String, PaperQuestionAnswer>{};
+    final allAnswers =
+        answersAsync.valueOrNull ?? const <PaperQuestionAnswer>[];
+    for (final ans in allAnswers) {
+      if (ans.workId == workId) {
+        answersByQuestionId[ans.questionId] = ans;
+      }
+    }
+
+    if (answersByQuestionId.isEmpty) {
+      return Text(
+        'No extracted table answers recorded for this paper yet.',
+        style: theme.textTheme.bodySmall,
+      );
+    }
+
+    final questionRows = <Widget>[];
+    for (final question in questions) {
+      final ans = answersByQuestionId[question.id];
+      if (ans == null) continue;
+      final evidenceQuote = ans.evidenceQuote;
+      final confidenceColor = switch (ans.confidence.toLowerCase()) {
+        'high' => SkimTheme.includeGreen,
+        'not_stated' => const Color(0xFF64748B),
+        _ => SkimTheme.seedTeal,
+      };
+      final confidenceLabel = switch (ans.confidence.toLowerCase()) {
+        'high' => 'High',
+        'not_stated' => 'Not stated',
+        _ => 'Medium',
+      };
+
+      questionRows.add(
+        Padding(
+          padding: const EdgeInsets.only(bottom: 14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
+                  Text(
+                    question.label,
+                    style: theme.textTheme.labelLarge,
+                  ),
+                  StatusPill(
+                    label: confidenceLabel,
+                    color: confidenceColor,
+                    compact: true,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Text(
+                ans.answerText,
+                style: theme.textTheme.bodyMedium,
+              ),
+              if (evidenceQuote != null &&
+                  evidenceQuote.trim().isNotEmpty) ...<Widget>[
+                const SizedBox(height: 6),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: theme.colorScheme.surfaceContainerHighest
+                        .withValues(alpha: 0.5),
+                    borderRadius: BorderRadius.circular(8),
+                    border: const Border(
+                      left: BorderSide(
+                        color: SkimTheme.seedTeal,
+                        width: 3,
+                      ),
+                    ),
+                  ),
+                  child: Text(
+                    '"$evidenceQuote"',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontStyle: FontStyle.italic,
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (questionRows.isEmpty) {
+      return Text(
+        'No extracted table answers recorded for this paper yet.',
+        style: theme.textTheme.bodySmall,
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: questionRows,
     );
   }
 

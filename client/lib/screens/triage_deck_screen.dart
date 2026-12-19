@@ -17,14 +17,18 @@ const List<String> _excludeReasons = <String>[
   'already read',
 ];
 
+const Color _seedGold = Color(0xFFD97706);
+
 class _UndoEntry {
   const _UndoEntry({
     required this.candidate,
     required this.previousIndex,
+    required this.assignedPriority,
   });
 
   final AreaCandidate candidate;
   final int previousIndex;
+  final int? assignedPriority;
 }
 
 class TriageDeckScreen extends ConsumerStatefulWidget {
@@ -46,6 +50,7 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
   final List<_UndoEntry> _undoStack = <_UndoEntry>[];
   final Set<String> _expandedCardIds = <String>{};
   String? _selectedExcludeReason;
+  int? _pendingPriorityOverride;
   bool _isMutating = false;
 
   @override
@@ -64,8 +69,15 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
         _undoStack.clear();
         _expandedCardIds.clear();
         _selectedExcludeReason = null;
+        _pendingPriorityOverride = null;
       }
     }
+  }
+
+  void _includeAsSeedTopCard() {
+    if (_localDeck.isEmpty || _isMutating) return;
+    _pendingPriorityOverride = 1;
+    _deckController.swipe(SwipeDirection.include);
   }
 
   Future<void> _handleDecision(
@@ -80,13 +92,24 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
     final excludeReason = decision == CandidateDecision.excluded
         ? _selectedExcludeReason
         : null;
+    final priorityOverride = _pendingPriorityOverride;
+    _pendingPriorityOverride = null;
+    final assignedPriority = decision == CandidateDecision.included
+        ? (priorityOverride ?? (candidate.isPriority1 ? 1 : 2))
+        : null;
 
     final idx = _localDeck.indexWhere((AreaCandidate c) => c.id == candidate.id);
     if (idx < 0) return;
 
     setState(() {
       _localDeck.removeAt(idx);
-      _undoStack.add(_UndoEntry(candidate: candidate, previousIndex: idx));
+      _undoStack.add(
+        _UndoEntry(
+          candidate: candidate,
+          previousIndex: idx,
+          assignedPriority: assignedPriority,
+        ),
+      );
       _expandedCardIds.remove(candidate.id);
       if (decision == CandidateDecision.excluded) {
         _selectedExcludeReason = null;
@@ -100,6 +123,7 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
         candidateId: candidate.id,
         decision: decision,
         excludeReason: excludeReason,
+        priority: assignedPriority,
       );
       if (decision == CandidateDecision.included) {
         await repo.ensureQueuedAnalysis(
@@ -107,6 +131,9 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
           workId: candidate.workId,
         );
         ref.invalidate(includedPapersProvider(candidate.areaId));
+        if (assignedPriority == 1) {
+          ref.invalidate(seedPapersProvider(candidate.areaId));
+        }
       }
     } catch (e) {
       if (!mounted) return;
@@ -139,8 +166,12 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
       await ref.read(skimRepositoryProvider).updateCandidateDecision(
             candidateId: last.candidate.id,
             decision: CandidateDecision.pending,
+            priority: last.candidate.priority,
           );
       ref.invalidate(includedPapersProvider(last.candidate.areaId));
+      if (last.assignedPriority == 1 || last.candidate.isPriority1) {
+        ref.invalidate(seedPapersProvider(last.candidate.areaId));
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -357,8 +388,10 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
-        Row(
-          mainAxisAlignment: MainAxisAlignment.center,
+        Wrap(
+          alignment: WrapAlignment.center,
+          spacing: 10,
+          runSpacing: 8,
           children: <Widget>[
             _DeckActionButton(
               icon: Icons.close_rounded,
@@ -368,7 +401,6 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
                   ? null
                   : () => _deckController.swipe(SwipeDirection.exclude),
             ),
-            const SizedBox(width: 14),
             _DeckActionButton(
               icon: Icons.watch_later_outlined,
               label: isWide ? 'Defer (S)' : 'Defer',
@@ -377,7 +409,6 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
                   ? null
                   : () => _deckController.swipe(SwipeDirection.defer),
             ),
-            const SizedBox(width: 14),
             _DeckActionButton(
               icon: Icons.check_rounded,
               label: isWide ? 'Include (I)' : 'Include',
@@ -385,6 +416,12 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
               onPressed: disabled
                   ? null
                   : () => _deckController.swipe(SwipeDirection.include),
+            ),
+            _DeckActionButton(
+              icon: Icons.star_rounded,
+              label: 'Seed (P1)',
+              color: _seedGold,
+              onPressed: disabled ? null : _includeAsSeedTopCard,
             ),
           ],
         ),
@@ -505,10 +542,11 @@ class _TriageCard extends StatelessWidget {
                       label: 'Match',
                       score: candidate.relevanceScore!,
                     ),
-                  if (candidate.isSeed)
+                  if (candidate.isPriority1)
                     const StatusPill(
-                      label: 'Seed',
-                      color: SkimTheme.seedTeal,
+                      label: 'P1 Seed',
+                      color: _seedGold,
+                      icon: Icons.star_rounded,
                       compact: true,
                     ),
                   for (final channel in candidate.discoveryChannels)
