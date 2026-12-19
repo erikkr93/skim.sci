@@ -23,3 +23,6 @@ file_size_limit = "50MiB"
 [auth]
 enabled = true
 enable_signup = true
+
+[functions.trigger-pipeline]
+verify_jwt = false

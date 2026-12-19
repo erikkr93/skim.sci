@@ -17,6 +17,8 @@ class AreasScreen extends ConsumerStatefulWidget {
 }
 
 class _AreasScreenState extends ConsumerState<AreasScreen> {
+  final Set<String> _scanningAreaIds = <String>{};
+
   Future<void> _createArea() async {
     final result = await AreaEditorDialog.show(context);
     if (result == null) return;
@@ -34,11 +36,92 @@ class _AreasScreenState extends ConsumerState<AreasScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Created area "${created.name}".')),
       );
+
+      final runNow = await showDialog<bool>(
+        context: context,
+        builder: (BuildContext ctx) => AlertDialog(
+          title: const Text('Run initial scan now?'),
+          content: Text(
+            'Trigger an immediate 14-day scan and analysis for "${created.name}" '
+            'so papers start appearing in ~1–2 minutes.',
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Later'),
+            ),
+            FilledButton.icon(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              icon: const Icon(Icons.radar_outlined, size: 18),
+              label: const Text('Scan now'),
+            ),
+          ],
+        ),
+      );
+      if (runNow == true && mounted) {
+        await _triggerAreaScan(
+          created,
+          askOptions: false,
+          defaultLookbackDays: 14,
+        );
+      }
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Could not create area: $e')),
       );
+    }
+  }
+
+  Future<void> _triggerAreaScan(
+    ScientificArea area, {
+    bool askOptions = true,
+    int defaultLookbackDays = 14,
+  }) async {
+    if (_scanningAreaIds.contains(area.id)) return;
+
+    var selectedLookback = defaultLookbackDays;
+    var selectedMode = 'run-daily';
+
+    if (askOptions) {
+      final options = await showDialog<(String, int)>(
+        context: context,
+        builder: (BuildContext ctx) => _ScanOptionsDialog(
+          areaName: area.name,
+          initialLookbackDays: defaultLookbackDays,
+        ),
+      );
+      if (options == null) return;
+      selectedMode = options.$1;
+      selectedLookback = options.$2;
+    }
+
+    setState(() => _scanningAreaIds.add(area.id));
+    try {
+      await ref.read(skimRepositoryProvider).triggerPipeline(
+            mode: selectedMode,
+            areaId: area.id,
+            lookbackDays: selectedLookback,
+          );
+      ref.invalidate(scanRunsProvider(area.id));
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Scan triggered for "${area.name}" ($selectedLookback days) — '
+            'results will appear in ~1–2 minutes.',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not trigger scan: $e')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _scanningAreaIds.remove(area.id));
+      }
     }
   }
 
@@ -255,6 +338,7 @@ class _AreasScreenState extends ConsumerState<AreasScreen> {
                             _AreaCard(
                               area: area,
                               isActive: activeArea?.id == area.id,
+                              isScanning: _scanningAreaIds.contains(area.id),
                               onSelect: () async {
                                 await ref
                                     .read(selectedAreaIdProvider.notifier)
@@ -265,6 +349,7 @@ class _AreasScreenState extends ConsumerState<AreasScreen> {
                               onEdit: () => _editArea(area),
                               onDelete: () => _confirmDeleteArea(area),
                               onAddSeed: () => _addSeedPaper(area),
+                              onScanNow: () => _triggerAreaScan(area),
                               onToggleScan: (bool enabled) =>
                                   _toggleScanEnabled(area, enabled),
                             ),
@@ -287,19 +372,23 @@ class _AreaCard extends StatelessWidget {
   const _AreaCard({
     required this.area,
     required this.isActive,
+    required this.isScanning,
     required this.onSelect,
     required this.onEdit,
     required this.onDelete,
     required this.onAddSeed,
+    required this.onScanNow,
     required this.onToggleScan,
   });
 
   final ScientificArea area;
   final bool isActive;
+  final bool isScanning;
   final VoidCallback onSelect;
   final VoidCallback onEdit;
   final VoidCallback onDelete;
   final VoidCallback onAddSeed;
+  final VoidCallback onScanNow;
   final ValueChanged<bool> onToggleScan;
 
   @override
@@ -488,6 +577,17 @@ class _AreaCard extends StatelessWidget {
                         ),
                       ],
                     ),
+                    FilledButton.tonalIcon(
+                      onPressed: isScanning ? null : onScanNow,
+                      icon: isScanning
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.radar_outlined, size: 18),
+                      label: Text(isScanning ? 'Triggering...' : 'Scan now'),
+                    ),
                     TextButton.icon(
                       onPressed: onAddSeed,
                       icon: const Icon(Icons.bookmark_add_outlined, size: 18),
@@ -508,6 +608,102 @@ class _AreaCard extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _ScanOptionsDialog extends StatefulWidget {
+  const _ScanOptionsDialog({
+    required this.areaName,
+    required this.initialLookbackDays,
+  });
+
+  final String areaName;
+  final int initialLookbackDays;
+
+  @override
+  State<_ScanOptionsDialog> createState() => _ScanOptionsDialogState();
+}
+
+class _ScanOptionsDialogState extends State<_ScanOptionsDialog> {
+  static const List<int> _lookbackOptions = <int>[7, 14, 30];
+
+  late int _lookbackDays;
+  String _mode = 'run-daily';
+
+  @override
+  void initState() {
+    super.initState();
+    _lookbackDays = widget.initialLookbackDays;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return AlertDialog(
+      title: Text('Scan "${widget.areaName}"'),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 420),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text('Lookback window', style: theme.textTheme.labelLarge),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: <Widget>[
+                for (final days in _lookbackOptions)
+                  ChoiceChip(
+                    label: Text('$days days'),
+                    selected: _lookbackDays == days,
+                    onSelected: (bool _) =>
+                        setState(() => _lookbackDays = days),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            Text('Pipeline mode', style: theme.textTheme.labelLarge),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: <Widget>[
+                ChoiceChip(
+                  label: const Text('Scan & analyze'),
+                  selected: _mode == 'run-daily',
+                  onSelected: (bool _) =>
+                      setState(() => _mode = 'run-daily'),
+                ),
+                ChoiceChip(
+                  label: const Text('Scan only'),
+                  selected: _mode == 'scan',
+                  onSelected: (bool _) => setState(() => _mode = 'scan'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Text(
+              'Dispatches daily-scan.yml via GitHub Actions. '
+              'New candidates typically appear in 1–2 minutes.',
+              style: theme.textTheme.bodySmall,
+            ),
+          ],
+        ),
+      ),
+      actions: <Widget>[
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton.icon(
+          onPressed: () =>
+              Navigator.of(context).pop((_mode, _lookbackDays)),
+          icon: const Icon(Icons.radar_outlined, size: 18),
+          label: const Text('Run scan'),
+        ),
+      ],
     );
   }
 }

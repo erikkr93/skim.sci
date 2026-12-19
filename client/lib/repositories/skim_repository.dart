@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -364,5 +365,54 @@ class SkimRepository {
       final q = ScientificQuestion.fromJson(row);
       return q.copyWith(events: eventsByQuestion[q.id] ?? const <QuestionEvent>[]);
     }).toList();
+  }
+
+  // --- Pipeline Triggers (Edge Function -> GitHub Actions) ---
+
+  /// Triggers the `trigger-pipeline` Supabase Edge Function to dispatch
+  /// `daily-scan.yml` via GitHub Actions `workflow_dispatch`.
+  Future<Map<String, dynamic>> triggerPipeline({
+    String mode = 'run-daily',
+    String? areaId,
+    int? lookbackDays,
+  }) async {
+    final body = <String, dynamic>{
+      'mode': mode,
+      if (areaId != null && areaId.trim().isNotEmpty) 'area_id': areaId.trim(),
+      if (lookbackDays != null) 'lookback_days': lookbackDays,
+    };
+
+    final response = await _client.functions.invoke(
+      'trigger-pipeline',
+      body: body,
+    );
+
+    final rawData = response.data;
+    Map<String, dynamic> data;
+    if (rawData is Map<String, dynamic>) {
+      data = rawData;
+    } else if (rawData is Map<Object?, Object?>) {
+      data = rawData.map(
+        (Object? k, Object? v) => MapEntry<String, dynamic>(k.toString(), v),
+      );
+    } else if (rawData is String && rawData.trim().isNotEmpty) {
+      final decoded = jsonDecode(rawData);
+      if (decoded is Map<Object?, Object?>) {
+        data = decoded.map(
+          (Object? k, Object? v) => MapEntry<String, dynamic>(k.toString(), v),
+        );
+      } else {
+        data = <String, dynamic>{'raw': rawData};
+      }
+    } else {
+      data = <String, dynamic>{};
+    }
+
+    if (response.status >= 400 || data['ok'] == false) {
+      final err = data['error']?.toString() ?? 'HTTP ${response.status}';
+      throw Exception(err);
+    }
+
+    return data;
   }
 }
