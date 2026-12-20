@@ -18,11 +18,9 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
   final TextEditingController _emailController = TextEditingController();
   final TextEditingController _passwordController = TextEditingController();
 
-  bool _isSignUp = false;
   bool _submitting = false;
   bool _obscurePassword = true;
   String? _errorMessage;
-  String? _infoMessage;
 
   @override
   void dispose() {
@@ -37,28 +35,14 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
     setState(() {
       _submitting = true;
       _errorMessage = null;
-      _infoMessage = null;
     });
 
     final repo = ref.read(skimRepositoryProvider);
     try {
-      if (_isSignUp) {
-        final response = await repo.signUp(
-          email: _emailController.text.trim(),
-          password: _passwordController.text,
-        );
-        if (response.session == null && mounted) {
-          setState(() {
-            _infoMessage =
-                'Account created. Check your email to confirm your address before signing in.';
-          });
-        }
-      } else {
-        await repo.signInWithPassword(
-          email: _emailController.text.trim(),
-          password: _passwordController.text,
-        );
-      }
+      await repo.signInWithPassword(
+        email: _emailController.text.trim(),
+        password: _passwordController.text,
+      );
     } on AuthException catch (e) {
       if (mounted) {
         setState(() => _errorMessage = e.message);
@@ -172,7 +156,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                 ),
                                 const SizedBox(height: 24),
                                 Text(
-                                  _isSignUp ? 'Create account' : 'Sign in',
+                                  'Sign in',
                                   style: theme.textTheme.titleLarge,
                                 ),
                                 const SizedBox(height: 16),
@@ -251,29 +235,6 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                     ),
                                   ),
                                 ],
-                                if (_infoMessage != null) ...<Widget>[
-                                  const SizedBox(height: 14),
-                                  Container(
-                                    padding: const EdgeInsets.all(12),
-                                    decoration: BoxDecoration(
-                                      color: skimColors.info
-                                          .withValues(alpha: 0.12),
-                                      borderRadius: BorderRadius.circular(10),
-                                      border: Border.all(
-                                        color: skimColors.info
-                                            .withValues(alpha: 0.35),
-                                      ),
-                                    ),
-                                    child: Text(
-                                      _infoMessage!,
-                                      style: TextStyle(
-                                        color: skimColors.info,
-                                        fontSize: 13,
-                                        fontWeight: FontWeight.w500,
-                                      ),
-                                    ),
-                                  ),
-                                ],
                                 const SizedBox(height: 20),
                                 FilledButton(
                                   onPressed: _submitting ? null : _submit,
@@ -290,26 +251,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                                             strokeWidth: 2,
                                           ),
                                         )
-                                      : Text(
-                                          _isSignUp
-                                              ? 'Create account'
-                                              : 'Sign in',
-                                        ),
-                                ),
-                                const SizedBox(height: 10),
-                                TextButton(
-                                  onPressed: _submitting
-                                      ? null
-                                      : () => setState(() {
-                                            _isSignUp = !_isSignUp;
-                                            _errorMessage = null;
-                                            _infoMessage = null;
-                                          }),
-                                  child: Text(
-                                    _isSignUp
-                                        ? 'Already have an account? Sign in'
-                                        : 'Need an account? Sign up',
-                                  ),
+                                      : const Text('Sign in'),
                                 ),
                               ],
                             ),
