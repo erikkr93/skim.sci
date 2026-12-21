@@ -19,12 +19,10 @@ enum _VpnRowState { pending, fetching, uploaded, skipped, failed }
 class _VpnTargetRow {
   _VpnTargetRow({
     required this.item,
-    this.state = _VpnRowState.pending,
-    this.message,
   });
 
   final IncludedPaperItem item;
-  _VpnRowState state;
+  _VpnRowState state = _VpnRowState.pending;
   String? message;
 }
 

@@ -20,10 +20,6 @@ class _BatchPdfRow {
     required this.match,
     required this.selectedWorkId,
     required this.selected,
-    this.userOverridden = false,
-    this.uploadState = _BatchUploadState.idle,
-    this.errorMessage,
-    this.storagePath,
   });
 
   final int rowId;
@@ -31,8 +27,8 @@ class _BatchPdfRow {
   PdfPaperMatchResult match;
   String? selectedWorkId;
   bool selected;
-  bool userOverridden;
-  _BatchUploadState uploadState;
+  bool userOverridden = false;
+  _BatchUploadState uploadState = _BatchUploadState.idle;
   String? errorMessage;
   String? storagePath;
 }
