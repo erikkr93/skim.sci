@@ -361,10 +361,255 @@ class _AreaGroundedChatPaneState extends ConsumerState<AreaGroundedChatPane> {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final skimColors = SkimColors.of(context);
+    final isDark = theme.brightness == Brightness.dark;
     final errorBanner = _errorBanner;
     final thinkingLabel = widget.chatKind == 'frontier'
         ? 'Analyzing frontier...'
         : 'Synthesizing reply...';
+
+    final sessionDropdown = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+      decoration: BoxDecoration(
+        color: skimColors.elevatedBg.withValues(alpha: isDark ? 0.8 : 0.72),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: skimColors.border),
+      ),
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<String>(
+          isExpanded: true,
+          isDense: true,
+          dropdownColor: skimColors.cardBg,
+          value: hasMatchingSession ? activeSessionId : null,
+          hint: Text(
+            activeSessionId != null ? 'Current chat' : 'New conversation',
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              fontWeight: FontWeight.w500,
+              color: scheme.onSurface,
+            ),
+          ),
+          icon: Icon(
+            Icons.keyboard_arrow_down,
+            size: 18,
+            color: skimColors.subtleText,
+          ),
+          items: sessions
+              .map(
+                (AreaChatSession s) => DropdownMenuItem<String>(
+                  value: s.id,
+                  child: Text(
+                    s.title.trim().isNotEmpty
+                        ? s.title.trim()
+                        : 'Untitled chat',
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodyMedium,
+                  ),
+                ),
+              )
+              .toList(),
+          onChanged: (String? id) {
+            if (id == null) return;
+            for (final s in sessions) {
+              if (s.id == id) {
+                _selectSession(s);
+                break;
+              }
+            }
+          },
+        ),
+      ),
+    );
+
+    final newChatButton = IconButton(
+      tooltip: 'New chat',
+      visualDensity: VisualDensity.compact,
+      onPressed: _isSending ? null : _startNewChat,
+      icon: const Icon(Icons.add_comment_outlined, size: 19),
+    );
+
+    final modelMenuButton = PopupMenuButton<String>(
+      tooltip: hasLocalModelOverride
+          ? 'Active chat model: $effectiveModel (override)'
+          : 'Active chat model: $effectiveModel (default)',
+      enabled: !_isSending,
+      onSelected: (String value) {
+        setState(() {
+          if (value == _kResetModelSentinel) {
+            _selectedModelOverride = null;
+          } else {
+            _selectedModelOverride = value;
+          }
+        });
+      },
+      itemBuilder: (BuildContext ctx) => <PopupMenuEntry<String>>[
+        for (final option in kPresetGeminiModels)
+          PopupMenuItem<String>(
+            value: option.id,
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Text(
+                        option.label,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          fontWeight: option.id == effectiveModel
+                              ? FontWeight.w700
+                              : FontWeight.w500,
+                        ),
+                      ),
+                      Text(
+                        '${option.tier} · ${option.id}'
+                        '${option.id == defaultModel ? ' · default' : ''}',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          fontFamily: SkimTheme.monoFontFamily,
+                          color: skimColors.subtleText,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (option.id == effectiveModel) ...<Widget>[
+                  const SizedBox(width: 8),
+                  Icon(
+                    Icons.check_rounded,
+                    size: 16,
+                    color: scheme.primary,
+                  ),
+                ],
+              ],
+            ),
+          ),
+        if (hasLocalModelOverride) ...<PopupMenuEntry<String>>[
+          const PopupMenuDivider(),
+          PopupMenuItem<String>(
+            value: _kResetModelSentinel,
+            child: Row(
+              children: <Widget>[
+                Icon(
+                  Icons.restart_alt_rounded,
+                  size: 16,
+                  color: skimColors.subtleText,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Use saved default (${_shortModelLabel(defaultModel)})',
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ],
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: hasLocalModelOverride
+              ? skimColors.frontier.withValues(alpha: isDark ? 0.18 : 0.11)
+              : skimColors.elevatedBg.withValues(alpha: isDark ? 0.85 : 0.78),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: hasLocalModelOverride
+                ? skimColors.frontier.withValues(alpha: isDark ? 0.56 : 0.44)
+                : skimColors.border,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(
+              Icons.auto_awesome_outlined,
+              size: 14,
+              color: hasLocalModelOverride
+                  ? skimColors.frontier
+                  : scheme.primary,
+            ),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                _shortModelLabel(effectiveModel),
+                overflow: TextOverflow.ellipsis,
+                maxLines: 1,
+                style: theme.textTheme.labelMedium?.copyWith(
+                  fontWeight: FontWeight.w600,
+                  color: scheme.onSurface,
+                ),
+              ),
+            ),
+            const SizedBox(width: 2),
+            Icon(
+              Icons.arrow_drop_down_rounded,
+              size: 17,
+              color: scheme.onSurfaceVariant,
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final scopeSelector = SegmentedButton<String>(
+      segments: const <ButtonSegment<String>>[
+        ButtonSegment<String>(
+          value: 'seeds_only',
+          label: Text('P1 Seeds'),
+        ),
+        ButtonSegment<String>(
+          value: 'all_included',
+          label: Text('P1 + P2'),
+        ),
+      ],
+      selected: <String>{_scope},
+      showSelectedIcon: false,
+      style: ButtonStyle(
+        visualDensity: VisualDensity.compact,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        padding: const WidgetStatePropertyAll<EdgeInsetsGeometry>(
+          EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        ),
+        textStyle: WidgetStatePropertyAll<TextStyle?>(
+          theme.textTheme.labelMedium?.copyWith(
+            fontWeight: FontWeight.w600,
+            letterSpacing: 0.1,
+          ),
+        ),
+        backgroundColor: WidgetStateProperty.resolveWith<Color>(
+          (Set<WidgetState> states) {
+            if (states.contains(WidgetState.selected)) {
+              return scheme.primary.withValues(alpha: isDark ? 0.24 : 0.14);
+            }
+            return skimColors.elevatedBg.withValues(alpha: isDark ? 0.55 : 0.45);
+          },
+        ),
+        foregroundColor: WidgetStateProperty.resolveWith<Color>(
+          (Set<WidgetState> states) {
+            if (states.contains(WidgetState.selected)) {
+              return scheme.primary;
+            }
+            return scheme.onSurfaceVariant;
+          },
+        ),
+        side: WidgetStateProperty.resolveWith<BorderSide>(
+          (Set<WidgetState> states) {
+            if (states.contains(WidgetState.selected)) {
+              return BorderSide(
+                color: scheme.primary.withValues(alpha: isDark ? 0.56 : 0.45),
+              );
+            }
+            return BorderSide(color: skimColors.border);
+          },
+        ),
+      ),
+      onSelectionChanged: (Set<String> next) {
+        if (next.isNotEmpty) {
+          setState(() => _scope = next.first);
+        }
+      },
+    );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -372,241 +617,56 @@ class _AreaGroundedChatPaneState extends ConsumerState<AreaGroundedChatPane> {
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
           color: skimColors.cardBg,
-          child: Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            alignment: WrapAlignment.spaceBetween,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: <Widget>[
-              Row(
-                mainAxisSize: MainAxisSize.min,
+          child: LayoutBuilder(
+            builder: (BuildContext ctx, BoxConstraints constraints) {
+              final isCompact = constraints.maxWidth < 540;
+              if (isCompact) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        Expanded(child: sessionDropdown),
+                        const SizedBox(width: 4),
+                        newChatButton,
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            child: modelMenuButton,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        scopeSelector,
+                      ],
+                    ),
+                  ],
+                );
+              }
+              return Row(
                 children: <Widget>[
                   ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 210),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: skimColors.elevatedBg.withValues(alpha: 0.7),
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: skimColors.border),
-                      ),
-                      child: DropdownButtonHideUnderline(
-                        child: DropdownButton<String>(
-                          isExpanded: true,
-                          isDense: true,
-                          dropdownColor: skimColors.cardBg,
-                          value: hasMatchingSession ? activeSessionId : null,
-                          hint: Text(
-                            activeSessionId != null
-                                ? 'Current chat'
-                                : 'New conversation',
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.bodyMedium?.copyWith(
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                          icon: Icon(
-                            Icons.keyboard_arrow_down,
-                            size: 18,
-                            color: skimColors.subtleText,
-                          ),
-                          items: sessions
-                              .map(
-                                (AreaChatSession s) =>
-                                    DropdownMenuItem<String>(
-                                  value: s.id,
-                                  child: Text(
-                                    s.title.trim().isNotEmpty
-                                        ? s.title.trim()
-                                        : 'Untitled chat',
-                                    overflow: TextOverflow.ellipsis,
-                                    style: theme.textTheme.bodyMedium,
-                                  ),
-                                ),
-                              )
-                              .toList(),
-                          onChanged: (String? id) {
-                            if (id == null) return;
-                            for (final s in sessions) {
-                              if (s.id == id) {
-                                _selectSession(s);
-                                break;
-                              }
-                            }
-                          },
-                        ),
-                      ),
+                    constraints: const BoxConstraints(
+                      minWidth: 150,
+                      maxWidth: 220,
                     ),
+                    child: sessionDropdown,
                   ),
                   const SizedBox(width: 4),
-                  IconButton(
-                    tooltip: 'New chat',
-                    onPressed: _isSending ? null : _startNewChat,
-                    icon: const Icon(Icons.add_comment_outlined, size: 20),
-                  ),
+                  newChatButton,
+                  const SizedBox(width: 10),
+                  const Spacer(),
+                  Flexible(child: modelMenuButton),
+                  const SizedBox(width: 8),
+                  scopeSelector,
                 ],
-              ),
-              Wrap(
-                spacing: 8,
-                runSpacing: 6,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: <Widget>[
-                  PopupMenuButton<String>(
-                    tooltip: 'Chat model: $effectiveModel',
-                    enabled: !_isSending,
-                    onSelected: (String value) {
-                      setState(() {
-                        if (value == _kResetModelSentinel) {
-                          _selectedModelOverride = null;
-                        } else {
-                          _selectedModelOverride = value;
-                        }
-                      });
-                    },
-                    itemBuilder: (BuildContext ctx) =>
-                        <PopupMenuEntry<String>>[
-                      for (final option in kPresetGeminiModels)
-                        PopupMenuItem<String>(
-                          value: option.id,
-                          child: Row(
-                            children: <Widget>[
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: <Widget>[
-                                    Text(
-                                      option.label,
-                                      style:
-                                          theme.textTheme.bodyMedium?.copyWith(
-                                        fontWeight: option.id == effectiveModel
-                                            ? FontWeight.w700
-                                            : FontWeight.w500,
-                                      ),
-                                    ),
-                                    Text(
-                                      '${option.tier} · ${option.id}',
-                                      style:
-                                          theme.textTheme.labelSmall?.copyWith(
-                                        fontFamily: SkimTheme.monoFontFamily,
-                                        color: skimColors.subtleText,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              if (option.id == effectiveModel) ...<Widget>[
-                                const SizedBox(width: 8),
-                                Icon(
-                                  Icons.check_rounded,
-                                  size: 16,
-                                  color: scheme.primary,
-                                ),
-                              ],
-                            ],
-                          ),
-                        ),
-                      if (hasLocalModelOverride) ...<PopupMenuEntry<String>>[
-                        const PopupMenuDivider(),
-                        PopupMenuItem<String>(
-                          value: _kResetModelSentinel,
-                          child: Row(
-                            children: <Widget>[
-                              Icon(
-                                Icons.restart_alt_rounded,
-                                size: 16,
-                                color: skimColors.subtleText,
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  'Use saved default (${_shortModelLabel(defaultModel)})',
-                                  overflow: TextOverflow.ellipsis,
-                                  style: theme.textTheme.bodySmall,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ],
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 6,
-                      ),
-                      decoration: BoxDecoration(
-                        color: hasLocalModelOverride
-                            ? skimColors.frontier.withValues(alpha: 0.12)
-                            : skimColors.elevatedBg.withValues(alpha: 0.7),
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(
-                          color: hasLocalModelOverride
-                              ? skimColors.frontier.withValues(alpha: 0.42)
-                              : skimColors.border,
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          Icon(
-                            Icons.auto_awesome_outlined,
-                            size: 14,
-                            color: hasLocalModelOverride
-                                ? skimColors.frontier
-                                : skimColors.subtleText,
-                          ),
-                          const SizedBox(width: 6),
-                          ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 136),
-                            child: Text(
-                              _shortModelLabel(effectiveModel),
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.labelMedium?.copyWith(
-                                fontWeight: FontWeight.w600,
-                                color: scheme.onSurface,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 2),
-                          Icon(
-                            Icons.arrow_drop_down_rounded,
-                            size: 18,
-                            color: skimColors.subtleText,
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  SegmentedButton<String>(
-                    segments: const <ButtonSegment<String>>[
-                      ButtonSegment<String>(
-                        value: 'seeds_only',
-                        label: Text('Seeds (P1)'),
-                      ),
-                      ButtonSegment<String>(
-                        value: 'all_included',
-                        label: Text('Seeds + P2'),
-                      ),
-                    ],
-                    selected: <String>{_scope},
-                    showSelectedIcon: false,
-                    style: const ButtonStyle(
-                      visualDensity: VisualDensity.compact,
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    ),
-                    onSelectionChanged: (Set<String> next) {
-                      if (next.isNotEmpty) {
-                        setState(() => _scope = next.first);
-                      }
-                    },
-                  ),
-                ],
-              ),
-            ],
+              );
+            },
           ),
         ),
         Divider(height: 1, color: skimColors.border),

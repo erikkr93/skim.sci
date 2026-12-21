@@ -11,13 +11,27 @@ import '../theme/skim_theme.dart';
 import '../widgets/area_grounded_chat_pane.dart';
 import '../widgets/status_badges.dart';
 import '../widgets/synthesis_options_dialog.dart';
-import 'llm_settings_screen.dart';
 
 const List<String> _kFrontierStarterPrompts = <String>[
   'Which open frontier questions have the highest momentum and why?',
   'Where do our P1 seed and P2 papers disagree on an open problem?',
   'Propose a concrete next study to address our top unresolved question.',
 ];
+
+const Duration _kFreshHighlightWindow = Duration(minutes: 5);
+
+bool _isRecentlyUpdated(DateTime timestamp) {
+  final age = DateTime.now().difference(timestamp.toLocal());
+  return age.inSeconds >= -60 && age < _kFreshHighlightWindow;
+}
+
+String _formatRelativeAge(DateTime timestamp) {
+  final age = DateTime.now().difference(timestamp.toLocal());
+  if (age.inSeconds < 45) return 'just now';
+  if (age.inMinutes < 60) return '${age.inMinutes}m ago';
+  if (age.inHours < 24) return '${age.inHours}h ago';
+  return DateFormat.yMMMd().format(timestamp.toLocal());
+}
 
 String _frontierTargetLabel(String target) {
   return switch (target) {
@@ -82,14 +96,22 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
 
     setState(() => _isSynthesizing = true);
     try {
-      await ref.read(skimRepositoryProvider).triggerPipeline(
+      final response = await ref.read(skimRepositoryProvider).triggerPipeline(
             mode: 'synthesize',
             areaId: widget.area.id,
             synthesisTarget: opts.target,
             modelOverride: opts.modelOverride,
           );
-      if (!mounted) return;
       final targetLabel = _frontierTargetLabel(opts.target);
+      ref.read(pipelineActivityProvider.notifier).recordLaunch(
+            areaId: widget.area.id,
+            areaName: widget.area.name,
+            mode: 'synthesize',
+            label: '$targetLabel synthesis',
+            synthesisTarget: opts.target,
+            dispatchResponse: response,
+          );
+      if (!mounted) return;
       final modelOverride = opts.modelOverride?.trim();
       final modelClause = (modelOverride != null && modelOverride.isNotEmpty)
           ? ' with $modelOverride'
@@ -97,7 +119,7 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            '$targetLabel synthesis triggered for "${widget.area.name}"$modelClause — updates in ~1–2 minutes.',
+            '$targetLabel synthesis started for "${widget.area.name}"$modelClause — results will appear automatically.',
           ),
         ),
       );
@@ -111,6 +133,11 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
         setState(() => _isSynthesizing = false);
       }
     }
+  }
+
+  void _openPaper(String workId) {
+    ref.read(selectedPaperWorkIdProvider.notifier).state = workId;
+    ref.read(activeTabIndexProvider.notifier).state = 1;
   }
 
   void _askInChat(ScientificQuestion question) {
@@ -158,9 +185,23 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
 
   Widget _buildQuestionsPane(BuildContext context) {
     final questionsAsync = ref.watch(questionsProvider(widget.area.id));
+    final papersAsync = ref.watch(includedPapersProvider(widget.area.id));
+    final activeJob = ref.watch(areaPipelineJobProvider(widget.area.id));
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final skimColors = SkimColors.of(context);
+
+    final isFrontierSynthRunning = activeJob != null &&
+        activeJob.isRunning &&
+        activeJob.isSynthesize &&
+        (activeJob.synthesisTarget == null ||
+            activeJob.synthesisTarget == 'all' ||
+            activeJob.synthesisTarget == 'frontier');
+    final isSynthBusy = _isSynthesizing || isFrontierSynthRunning;
+    final paperById = <String, IncludedPaperItem>{
+      for (final item in papersAsync.valueOrNull ?? const <IncludedPaperItem>[])
+        item.workId: item,
+    };
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -185,9 +226,16 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
                       style: theme.textTheme.titleMedium,
                     ),
                     Text(
-                      'On-demand open problems synthesized across P1 seed and P2 papers (does not run daily).',
+                      isFrontierSynthRunning
+                          ? 'Synthesizing frontier — updates appear automatically'
+                          : 'Open problems tracked across P1 seeds & P2 papers',
                       style: theme.textTheme.bodySmall?.copyWith(
-                        color: skimColors.subtleText,
+                        color: isFrontierSynthRunning
+                            ? scheme.primary
+                            : skimColors.subtleText,
+                        fontWeight: isFrontierSynthRunning
+                            ? FontWeight.w500
+                            : FontWeight.normal,
                       ),
                     ),
                   ],
@@ -199,8 +247,8 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: <Widget>[
                   FilledButton.tonalIcon(
-                    onPressed: _isSynthesizing ? null : _runFrontierSynthesis,
-                    icon: _isSynthesizing
+                    onPressed: isSynthBusy ? null : _runFrontierSynthesis,
+                    icon: isSynthBusy
                         ? const SizedBox(
                             width: 14,
                             height: 14,
@@ -208,18 +256,19 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
                           )
                         : const Icon(Icons.auto_awesome_outlined, size: 18),
                     label: Text(
-                      _isSynthesizing ? 'Triggering...' : 'Synthesize frontier',
+                      isFrontierSynthRunning
+                          ? 'Synthesizing...'
+                          : (_isSynthesizing
+                              ? 'Triggering...'
+                              : 'Synthesize frontier'),
                     ),
-                  ),
-                  TextButton.icon(
-                    onPressed: () => LlmSettingsScreen.open(context),
-                    icon: const Icon(Icons.tune_rounded, size: 18),
-                    label: const Text('Models & prompts'),
                   ),
                   IconButton(
                     tooltip: 'Refresh frontier questions',
-                    onPressed: () =>
-                        ref.invalidate(questionsProvider(widget.area.id)),
+                    onPressed: () {
+                      ref.invalidate(questionsProvider(widget.area.id));
+                      ref.invalidate(includedPapersProvider(widget.area.id));
+                    },
                     icon: const Icon(Icons.refresh_rounded, size: 20),
                   ),
                 ],
@@ -387,7 +436,9 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
                                   const SizedBox(height: 12),
                                   Text(
                                     allQuestions.isEmpty
-                                        ? 'No frontier questions synthesized yet'
+                                        ? (isFrontierSynthRunning
+                                            ? 'Synthesizing frontier questions…'
+                                            : 'No frontier questions synthesized yet')
                                         : 'No questions match your filters',
                                     style: theme.textTheme.titleMedium,
                                     textAlign: TextAlign.center,
@@ -395,21 +446,26 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
                                   const SizedBox(height: 6),
                                   Text(
                                     allQuestions.isEmpty
-                                        ? 'Frontier questions are synthesized on demand from your P1 seed and P2 papers using your selected reasoning model.'
+                                        ? (isFrontierSynthRunning
+                                            ? 'Analyzing your P1 seeds and P2 papers. New frontier questions will appear here automatically.'
+                                            : 'Frontier questions are synthesized on demand from your P1 seed and P2 papers using your selected reasoning model.')
                                         : 'Try clearing the search query or selecting a different status filter.',
                                     style:
                                         theme.textTheme.bodySmall?.copyWith(
-                                      color: skimColors.subtleText,
+                                      color: isFrontierSynthRunning &&
+                                              allQuestions.isEmpty
+                                          ? scheme.primary
+                                          : skimColors.subtleText,
                                     ),
                                     textAlign: TextAlign.center,
                                   ),
                                   if (allQuestions.isEmpty) ...<Widget>[
                                     const SizedBox(height: 16),
                                     FilledButton.icon(
-                                      onPressed: _isSynthesizing
+                                      onPressed: isSynthBusy
                                           ? null
                                           : _runFrontierSynthesis,
-                                      icon: _isSynthesizing
+                                      icon: isSynthBusy
                                           ? const SizedBox(
                                               width: 14,
                                               height: 14,
@@ -423,9 +479,11 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
                                               size: 18,
                                             ),
                                       label: Text(
-                                        _isSynthesizing
-                                            ? 'Triggering...'
-                                            : 'Synthesize frontier',
+                                        isFrontierSynthRunning
+                                            ? 'Synthesizing...'
+                                            : (_isSynthesizing
+                                                ? 'Triggering...'
+                                                : 'Synthesize frontier'),
                                       ),
                                     ),
                                   ] else if (hasActiveFilter) ...<Widget>[
@@ -449,7 +507,9 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
                           _QuestionCard(
                             question: question,
                             gaugeMax: gaugeMax,
+                            paperById: paperById,
                             onAskInChat: () => _askInChat(question),
+                            onTapPaper: _openPaper,
                           ),
                           const SizedBox(height: 12),
                         ],
@@ -543,18 +603,20 @@ class _ChipCountPill extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final skimColors = SkimColors.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final isEmpty = count == 0 && !selected;
 
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+      padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 1.5),
       decoration: BoxDecoration(
         color: selected
-            ? scheme.primary.withValues(alpha: 0.20)
-            : skimColors.elevatedBg,
+            ? scheme.primary.withValues(alpha: isDark ? 0.28 : 0.18)
+            : skimColors.elevatedBg.withValues(alpha: isEmpty ? 0.5 : 0.9),
         borderRadius: BorderRadius.circular(999),
         border: Border.all(
           color: selected
-              ? scheme.primary.withValues(alpha: 0.36)
-              : skimColors.border,
+              ? scheme.primary.withValues(alpha: isDark ? 0.58 : 0.42)
+              : skimColors.border.withValues(alpha: isEmpty ? 0.65 : 1.0),
         ),
       ),
       child: Text(
@@ -563,7 +625,11 @@ class _ChipCountPill extends StatelessWidget {
           fontFamily: SkimTheme.monoFontFamily,
           fontSize: 10.5,
           fontWeight: FontWeight.w700,
-          color: selected ? scheme.primary : skimColors.subtleText,
+          color: selected
+              ? scheme.primary
+              : (isEmpty
+                  ? skimColors.subtleText.withValues(alpha: 0.72)
+                  : scheme.onSurfaceVariant),
           fontFeatures: const <FontFeature>[
             FontFeature.tabularFigures(),
           ],
@@ -591,16 +657,26 @@ class _MomentumGauge extends StatelessWidget {
     final fill = score <= 0
         ? 0.0
         : math.min(1.0, math.max(0.10, score / safeMax));
-    final accentColor = fill >= 0.65 ? scheme.primary : skimColors.frontier;
+    final isHigh = fill >= 0.65;
+    final accentColor = isHigh
+        ? scheme.primary
+        : (fill >= 0.35 ? skimColors.frontier : skimColors.neutral);
 
     return Tooltip(
-      message: 'Frontier momentum score (${score.toStringAsFixed(2)})',
+      message:
+          'Frontier momentum: ${score.toStringAsFixed(2)} / ${safeMax.toStringAsFixed(0)}',
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
         decoration: BoxDecoration(
-          color: skimColors.elevatedBg.withValues(alpha: 0.75),
+          color: isHigh
+              ? scheme.primary.withValues(alpha: 0.09)
+              : skimColors.elevatedBg.withValues(alpha: 0.78),
           borderRadius: BorderRadius.circular(999),
-          border: Border.all(color: skimColors.border),
+          border: Border.all(
+            color: isHigh
+                ? scheme.primary.withValues(alpha: 0.36)
+                : skimColors.border,
+          ),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
@@ -612,12 +688,12 @@ class _MomentumGauge extends StatelessWidget {
             ),
             const SizedBox(width: 4),
             SizedBox(
-              width: 42,
-              height: 5,
+              width: 48,
+              height: 5.5,
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(999),
                 child: ColoredBox(
-                  color: skimColors.border.withValues(alpha: 0.8),
+                  color: skimColors.border.withValues(alpha: 0.85),
                   child: Align(
                     alignment: Alignment.centerLeft,
                     child: FractionallySizedBox(
@@ -625,7 +701,8 @@ class _MomentumGauge extends StatelessWidget {
                       heightFactor: 1.0,
                       child: DecoratedBox(
                         decoration: BoxDecoration(
-                          gradient: skimColors.accentGradient,
+                          gradient: isHigh ? skimColors.accentGradient : null,
+                          color: isHigh ? null : accentColor,
                         ),
                       ),
                     ),
@@ -640,7 +717,7 @@ class _MomentumGauge extends StatelessWidget {
                 fontFamily: SkimTheme.monoFontFamily,
                 fontSize: 11,
                 fontWeight: FontWeight.w700,
-                color: scheme.onSurface,
+                color: isHigh ? scheme.primary : scheme.onSurface,
                 fontFeatures: const <FontFeature>[
                   FontFeature.tabularFigures(),
                 ],
@@ -657,12 +734,16 @@ class _QuestionCard extends StatelessWidget {
   const _QuestionCard({
     required this.question,
     required this.gaugeMax,
+    required this.paperById,
     required this.onAskInChat,
+    required this.onTapPaper,
   });
 
   final ScientificQuestion question;
   final double gaugeMax;
+  final Map<String, IncludedPaperItem> paperById;
   final VoidCallback onAskInChat;
+  final ValueChanged<String> onTapPaper;
 
   Future<void> _copyQuestion(BuildContext context) async {
     final rationale = question.rationale?.trim();
@@ -685,116 +766,165 @@ class _QuestionCard extends StatelessWidget {
       );
   }
 
+  Color _statusAccent(ColorScheme scheme, SkimColors skimColors) {
+    return switch (question.status) {
+      QuestionStatus.open => skimColors.frontier,
+      QuestionStatus.active => scheme.primary,
+      QuestionStatus.partiallyAddressed => skimColors.defer,
+      QuestionStatus.resolved => skimColors.include,
+      QuestionStatus.archived => skimColors.neutral,
+    };
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
     final skimColors = SkimColors.of(context);
-    final updatedLabel =
-        DateFormat.yMMMd().format(question.updatedAt.toLocal());
+    final isFresh = _isRecentlyUpdated(question.updatedAt);
+    final updatedLabel = DateFormat.yMMMd().format(question.updatedAt.toLocal());
+    final relativeAge = _formatRelativeAge(question.updatedAt);
+    final accentColor = isFresh
+        ? skimColors.include
+        : _statusAccent(scheme, skimColors);
 
     return Card(
       clipBehavior: Clip.antiAlias,
-      child: ExpansionTile(
-        tilePadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
-        childrenPadding:
-            const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
-        shape: const Border(),
-        collapsedShape: const Border(),
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Row(
-              children: <Widget>[
-                Expanded(
-                  child: Wrap(
-                    spacing: 8,
-                    runSpacing: 6,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: <Widget>[
-                      QuestionStatusBadge(status: question.status),
-                      _MomentumGauge(
-                        score: question.momentumScore,
-                        maxScore: gaugeMax,
-                      ),
-                      Text(
-                        '${question.events.length} '
-                        '${question.events.length == 1 ? 'event' : 'events'} · '
-                        'Updated $updatedLabel',
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: skimColors.subtleText,
-                          fontFeatures: const <FontFeature>[
-                            FontFeature.tabularFigures(),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Discuss in Frontier Chat',
-                  visualDensity: VisualDensity.compact,
-                  iconSize: 16,
-                  onPressed: onAskInChat,
-                  icon: Icon(
-                    Icons.forum_outlined,
-                    color: skimColors.subtleText,
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Copy question',
-                  visualDensity: VisualDensity.compact,
-                  iconSize: 16,
-                  onPressed: () => _copyQuestion(context),
-                  icon: Icon(
-                    Icons.content_copy_rounded,
-                    color: skimColors.subtleText,
-                  ),
-                ),
-              ],
+      shape: isFresh
+          ? RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+              side: BorderSide(
+                color: skimColors.include.withValues(alpha: 0.48),
+                width: 1.2,
+              ),
+            )
+          : null,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          border: Border(
+            left: BorderSide(
+              color: accentColor.withValues(alpha: isFresh ? 0.9 : 0.65),
+              width: 3,
             ),
-            const SizedBox(height: 8),
-            Text(
-              question.questionText,
-              style: theme.textTheme.titleMedium,
-            ),
-          ],
+          ),
         ),
-        subtitle: question.rationale != null &&
-                question.rationale!.trim().isNotEmpty
-            ? Padding(
-                padding: const EdgeInsets.only(top: 6),
+        child: ExpansionTile(
+          tilePadding: const EdgeInsets.fromLTRB(16, 10, 14, 10),
+          childrenPadding:
+              const EdgeInsets.fromLTRB(16, 4, 16, 14),
+          shape: const Border(),
+          collapsedShape: const Border(),
+          title: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: <Widget>[
+                  Expanded(
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: <Widget>[
+                        QuestionStatusBadge(status: question.status),
+                        _MomentumGauge(
+                          score: question.momentumScore,
+                          maxScore: gaugeMax,
+                        ),
+                        if (isFresh)
+                          StatusPill(
+                            label: 'Just updated · $relativeAge',
+                            color: skimColors.include,
+                            icon: Icons.bolt_rounded,
+                            compact: true,
+                            tabularFigures: true,
+                          )
+                        else
+                          Text(
+                            '${question.events.length} '
+                            '${question.events.length == 1 ? 'event' : 'events'} · '
+                            '$updatedLabel',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              fontFamily: SkimTheme.monoFontFamily,
+                              fontSize: 11,
+                              color: skimColors.subtleText,
+                              fontFeatures: const <FontFeature>[
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Discuss in Frontier Chat',
+                    visualDensity: VisualDensity.compact,
+                    iconSize: 16,
+                    onPressed: onAskInChat,
+                    icon: Icon(
+                      Icons.forum_outlined,
+                      color: skimColors.subtleText,
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Copy question',
+                    visualDensity: VisualDensity.compact,
+                    iconSize: 16,
+                    onPressed: () => _copyQuestion(context),
+                    icon: Icon(
+                      Icons.content_copy_rounded,
+                      color: skimColors.subtleText,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Text(
+                question.questionText,
+                style: theme.textTheme.titleMedium?.copyWith(height: 1.32),
+              ),
+            ],
+          ),
+          subtitle: question.rationale != null &&
+                  question.rationale!.trim().isNotEmpty
+              ? Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(
+                    question.rationale!,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: skimColors.subtleText,
+                      height: 1.42,
+                    ),
+                  ),
+                )
+              : null,
+          children: <Widget>[
+            Divider(color: skimColors.border),
+            const SizedBox(height: 10),
+            if (question.events.isEmpty)
+              Align(
+                alignment: Alignment.centerLeft,
                 child: Text(
-                  question.rationale!,
+                  'No evolution events recorded yet.',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: skimColors.subtleText,
                   ),
                 ),
               )
-            : null,
-        children: <Widget>[
-          Divider(color: skimColors.border),
-          const SizedBox(height: 12),
-          if (question.events.isEmpty)
-            Align(
-              alignment: Alignment.centerLeft,
-              child: Text(
-                'No evolution events recorded yet.',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: skimColors.subtleText,
-                ),
+            else
+              Column(
+                children: <Widget>[
+                  for (var i = 0; i < question.events.length; i++)
+                    _EventTimelineItem(
+                      event: question.events[i],
+                      isLast: i == question.events.length - 1,
+                      paperById: paperById,
+                      onTapPaper: onTapPaper,
+                    ),
+                ],
               ),
-            )
-          else
-            Column(
-              children: <Widget>[
-                for (var i = 0; i < question.events.length; i++)
-                  _EventTimelineItem(
-                    event: question.events[i],
-                    isLast: i == question.events.length - 1,
-                  ),
-              ],
-            ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -804,10 +934,14 @@ class _EventTimelineItem extends StatelessWidget {
   const _EventTimelineItem({
     required this.event,
     required this.isLast,
+    required this.paperById,
+    required this.onTapPaper,
   });
 
   final QuestionEvent event;
   final bool isLast;
+  final Map<String, IncludedPaperItem> paperById;
+  final ValueChanged<String> onTapPaper;
 
   @override
   Widget build(BuildContext context) {
@@ -817,6 +951,7 @@ class _EventTimelineItem extends StatelessWidget {
     final timestamp =
         DateFormat.yMMMd().add_Hm().format(event.createdAt.toLocal());
     final color = _eventColor(event.eventType, scheme, skimColors);
+    final eventWorkId = event.workId?.trim();
 
     return IntrinsicHeight(
       child: Row(
@@ -891,6 +1026,14 @@ class _EventTimelineItem extends StatelessWidget {
                   ),
                   const SizedBox(height: 6),
                   Text(event.summary, style: theme.textTheme.bodyMedium),
+                  if (eventWorkId != null && eventWorkId.isNotEmpty) ...<Widget>[
+                    const SizedBox(height: 8),
+                    CitedPapersWrap(
+                      workIds: <String>[eventWorkId],
+                      paperById: paperById,
+                      onTapPaper: onTapPaper,
+                    ),
+                  ],
                   if (event.newText != null &&
                       event.newText!.trim().isNotEmpty &&
                       event.newText != event.previousText) ...<Widget>[

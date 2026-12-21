@@ -145,7 +145,7 @@ class _AreasScreenState extends ConsumerState<AreasScreen> {
     setState(() => _scanningAreaIds.add(area.id));
     try {
       final isAnalyzeOnly = selectedMode == 'analyze';
-      await ref.read(skimRepositoryProvider).triggerPipeline(
+      final response = await ref.read(skimRepositoryProvider).triggerPipeline(
             mode: selectedMode,
             areaId: area.id,
             lookbackDays: isAnalyzeOnly ? null : selectedLookback,
@@ -154,13 +154,24 @@ class _AreasScreenState extends ConsumerState<AreasScreen> {
                 isAnalyzeOnly ? null : selectedAutoDeclineThreshold,
             modelOverride: selectedMode == 'scan' ? null : selectedModelOverride,
           );
+      final modelLabel = selectedModelOverride;
+      ref.read(pipelineActivityProvider.notifier).recordLaunch(
+            areaId: area.id,
+            areaName: area.name,
+            mode: selectedMode,
+            label: isAnalyzeOnly
+                ? (modelLabel != null && modelLabel.isNotEmpty
+                    ? 'Analyzing ($modelLabel)'
+                    : 'Analyzing queued papers')
+                : 'Scanning (${_formatLookback(selectedLookback)})',
+            dispatchResponse: response,
+          );
       if (!isAnalyzeOnly) {
         ref.invalidate(scanRunsProvider(area.id));
       }
       if (!mounted) return;
       final String message;
       if (isAnalyzeOnly) {
-        final modelLabel = selectedModelOverride;
         final suffix = modelLabel != null && modelLabel.isNotEmpty
             ? ' ($modelLabel)'
             : '';
@@ -547,7 +558,9 @@ class _AreasScreenState extends ConsumerState<AreasScreen> {
   }
 }
 
-class _AreaCard extends StatelessWidget {
+const int _kDefaultMaxVisibleTags = 6;
+
+class _AreaCard extends ConsumerStatefulWidget {
   const _AreaCard({
     required this.area,
     required this.isActive,
@@ -583,7 +596,27 @@ class _AreaCard extends StatelessWidget {
   final ValueChanged<bool> onToggleScan;
 
   @override
+  ConsumerState<_AreaCard> createState() => _AreaCardState();
+}
+
+class _AreaCardState extends ConsumerState<_AreaCard> {
+  bool _tagsExpanded = false;
+
+  @override
   Widget build(BuildContext context) {
+    final area = widget.area;
+    final isActive = widget.isActive;
+    final isScanning = widget.isScanning;
+    final isDismissingSuggestion = widget.isDismissingSuggestion;
+    final activeJob = ref.watch(areaPipelineJobProvider(area.id));
+    final isJobRunning = activeJob != null && activeJob.isRunning;
+    final isScanRunning = activeJob != null && activeJob.isRunning && activeJob.isScanLike;
+    final isAnalyzeRunning = activeJob != null &&
+        activeJob.isRunning &&
+        activeJob.isAnalyzeLike &&
+        !activeJob.isScanLike;
+    final isBusy = isScanning || isJobRunning;
+
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final skimColors = SkimColors.of(context);
@@ -595,6 +628,70 @@ class _AreaCard extends StatelessWidget {
     final shortId =
         area.id.length > 8 ? area.id.substring(0, 8) : area.id;
     final pendingSuggestion = area.pendingSuggestions;
+
+    final tagChips = <Widget>[
+      for (final kw in area.keywords)
+        Chip(
+          label: Text(kw),
+          visualDensity: VisualDensity.compact,
+          backgroundColor: skimColors.elevatedBg,
+          side: BorderSide(color: skimColors.border),
+        ),
+      for (final cat in area.arxivCategories)
+        Chip(
+          avatar: Icon(Icons.tag, size: 13, color: skimColors.info),
+          label: Text(
+            cat,
+            style: const TextStyle(
+              fontFamily: SkimTheme.monoFontFamily,
+              fontSize: 12,
+            ),
+          ),
+          visualDensity: VisualDensity.compact,
+          backgroundColor: skimColors.info.withValues(alpha: 0.06),
+          side: BorderSide(color: skimColors.info.withValues(alpha: 0.28)),
+        ),
+      for (final cat in area.biorxivCategories)
+        Chip(
+          avatar: Icon(
+            Icons.biotech_outlined,
+            size: 13,
+            color: skimColors.info,
+          ),
+          label: Text(cat),
+          visualDensity: VisualDensity.compact,
+          backgroundColor: skimColors.info.withValues(alpha: 0.06),
+          side: BorderSide(color: skimColors.info.withValues(alpha: 0.28)),
+        ),
+      for (final ex in area.excludeTerms)
+        Chip(
+          avatar: Icon(
+            Icons.block,
+            size: 13,
+            color: skimColors.exclude,
+          ),
+          label: Text(
+            ex,
+            style: TextStyle(color: skimColors.exclude),
+          ),
+          visualDensity: VisualDensity.compact,
+          backgroundColor: skimColors.exclude.withValues(alpha: 0.08),
+          side: BorderSide(color: skimColors.exclude.withValues(alpha: 0.42)),
+        ),
+    ];
+    final hasOverflowTags = tagChips.length > _kDefaultMaxVisibleTags;
+    final visibleTagChips = hasOverflowTags && !_tagsExpanded
+        ? tagChips.take(_kDefaultMaxVisibleTags).toList()
+        : tagChips;
+    final hiddenTagCount = tagChips.length - _kDefaultMaxVisibleTags;
+
+    final scanButtonLabel = isScanning
+        ? 'Triggering...'
+        : isScanRunning
+            ? 'Scanning...'
+            : isAnalyzeRunning
+                ? 'Analyzing...'
+                : 'Scan now';
 
     return DecoratedBox(
       decoration: BoxDecoration(
@@ -714,13 +811,16 @@ class _AreaCard extends StatelessWidget {
                       PopupMenuButton<String>(
                         tooltip: 'Area actions',
                         onSelected: (String action) {
-                          if (action == 'set_active') onSetActive();
-                          if (action == 'triage') onOpenTriage();
-                          if (action == 'suggest_refinements') {
-                            onOpenSuggestions();
+                          if (action == 'set_active') widget.onSetActive();
+                          if (action == 'triage') widget.onOpenTriage();
+                          if (action == 'analyze_queued') {
+                            widget.onAnalyzeOnly();
                           }
-                          if (action == 'edit') onEdit();
-                          if (action == 'delete') onDelete();
+                          if (action == 'suggest_refinements') {
+                            widget.onOpenSuggestions();
+                          }
+                          if (action == 'edit') widget.onEdit();
+                          if (action == 'delete') widget.onDelete();
                         },
                         itemBuilder: (BuildContext ctx) =>
                             <PopupMenuEntry<String>>[
@@ -740,6 +840,15 @@ class _AreaCard extends StatelessWidget {
                             child: ListTile(
                               leading: Icon(Icons.style_outlined),
                               title: Text('Open triage'),
+                              contentPadding: EdgeInsets.zero,
+                            ),
+                          ),
+                          PopupMenuItem<String>(
+                            value: 'analyze_queued',
+                            enabled: !isBusy,
+                            child: const ListTile(
+                              leading: Icon(Icons.auto_awesome_outlined),
+                              title: Text('Analyze queued'),
                               contentPadding: EdgeInsets.zero,
                             ),
                           ),
@@ -811,48 +920,94 @@ class _AreaCard extends StatelessWidget {
                           compact: true,
                           tabularFigures: true,
                         ),
-                      for (final kw in area.keywords)
-                        Chip(
-                          label: Text(kw),
-                          visualDensity: VisualDensity.compact,
-                        ),
-                      for (final cat in area.arxivCategories)
-                        Chip(
-                          avatar: const Icon(Icons.tag, size: 13),
+                      ...visibleTagChips,
+                      if (hasOverflowTags)
+                        ActionChip(
                           label: Text(
-                            cat,
-                            style: const TextStyle(
-                              fontFamily: SkimTheme.monoFontFamily,
-                              fontSize: 12,
+                            _tagsExpanded
+                                ? 'Show less'
+                                : '+$hiddenTagCount more',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: scheme.primary,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
                           visualDensity: VisualDensity.compact,
-                        ),
-                      for (final cat in area.biorxivCategories)
-                        Chip(
-                          avatar: const Icon(Icons.biotech_outlined, size: 13),
-                          label: Text(cat),
-                          visualDensity: VisualDensity.compact,
-                        ),
-                      for (final ex in area.excludeTerms)
-                        Chip(
-                          avatar: Icon(
-                            Icons.block,
-                            size: 13,
-                            color: skimColors.exclude,
+                          side: BorderSide(
+                            color: scheme.primary.withValues(alpha: 0.35),
                           ),
-                          label: Text(ex),
-                          visualDensity: VisualDensity.compact,
+                          backgroundColor:
+                              scheme.primary.withValues(alpha: 0.06),
+                          onPressed: () {
+                            setState(() => _tagsExpanded = !_tagsExpanded);
+                          },
                         ),
                     ],
                   ),
+                  if (activeJob != null) ...<Widget>[
+                    const SizedBox(height: 10),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 7,
+                      ),
+                      decoration: BoxDecoration(
+                        color: (activeJob.isCompleted
+                                ? skimColors.include
+                                : skimColors.info)
+                            .withValues(alpha: 0.09),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: (activeJob.isCompleted
+                                  ? skimColors.include
+                                  : skimColors.info)
+                              .withValues(alpha: 0.32),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          if (activeJob.isRunning)
+                            SizedBox(
+                              width: 13,
+                              height: 13,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: skimColors.info,
+                              ),
+                            )
+                          else
+                            Icon(
+                              Icons.check_circle_outline_rounded,
+                              size: 15,
+                              color: skimColors.include,
+                            ),
+                          const SizedBox(width: 8),
+                          Flexible(
+                            child: Text(
+                              activeJob.isCompleted
+                                  ? (activeJob.completionSummary ??
+                                      '${activeJob.label} complete')
+                                  : activeJob.label,
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: activeJob.isCompleted
+                                    ? skimColors.include
+                                    : skimColors.info,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                   if (pendingSuggestion != null) ...<Widget>[
                     const SizedBox(height: 12),
                     _PendingSuggestionBanner(
                       suggestion: pendingSuggestion,
                       isDismissing: isDismissingSuggestion,
-                      onReview: onOpenSuggestions,
-                      onReject: onDismissSuggestion,
+                      onReview: widget.onOpenSuggestions,
+                      onReject: widget.onDismissSuggestion,
                     ),
                   ],
                   const SizedBox(height: 12),
@@ -898,16 +1053,21 @@ class _AreaCard extends StatelessWidget {
                                 'Daily scan',
                                 style: theme.textTheme.bodySmall,
                               ),
-                              const SizedBox(width: 4),
-                              Switch(
-                                value: area.scanEnabled,
-                                onChanged: onToggleScan,
+                              const SizedBox(width: 2),
+                              Transform.scale(
+                                scale: 0.85,
+                                child: Switch(
+                                  materialTapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  value: area.scanEnabled,
+                                  onChanged: widget.onToggleScan,
+                                ),
                               ),
                             ],
                           ),
                           FilledButton.tonalIcon(
-                            onPressed: isScanning ? null : onScanNow,
-                            icon: isScanning
+                            onPressed: isBusy ? null : widget.onScanNow,
+                            icon: isBusy
                                 ? const SizedBox(
                                     width: 14,
                                     height: 14,
@@ -916,61 +1076,48 @@ class _AreaCard extends StatelessWidget {
                                     ),
                                   )
                                 : const Icon(Icons.radar_outlined, size: 18),
-                            label: Text(
-                              isScanning ? 'Triggering...' : 'Scan now',
-                            ),
+                            label: Text(scanButtonLabel),
                           ),
-                          OutlinedButton.icon(
-                            onPressed: isScanning ? null : onAnalyzeOnly,
-                            icon: const Icon(
-                              Icons.auto_awesome_outlined,
-                              size: 17,
-                            ),
-                            label: const Text('Analyze'),
-                          ),
-                          if (!isActive)
+                          if (isActive)
                             OutlinedButton.icon(
-                              onPressed: onSetActive,
+                              onPressed: widget.onOpenTriage,
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: scheme.primary,
+                                side: BorderSide(
+                                  color:
+                                      scheme.primary.withValues(alpha: 0.48),
+                                ),
+                              ),
+                              icon: const Icon(Icons.style_outlined, size: 17),
+                              label: const Text('Open triage'),
+                            )
+                          else
+                            OutlinedButton.icon(
+                              onPressed: widget.onSetActive,
                               icon: const Icon(
                                 Icons.check_circle_outline_rounded,
                                 size: 17,
                               ),
                               label: const Text('Set active'),
                             ),
-                          OutlinedButton.icon(
-                            onPressed: onOpenTriage,
-                            style: isActive
-                                ? OutlinedButton.styleFrom(
-                                    foregroundColor: scheme.primary,
-                                    side: BorderSide(
-                                      color: scheme.primary
-                                          .withValues(alpha: 0.48),
-                                    ),
-                                  )
-                                : null,
-                            icon: const Icon(Icons.style_outlined, size: 17),
-                            label: const Text('Open triage'),
-                          ),
                           TextButton.icon(
-                            onPressed: onAddSeed,
+                            onPressed: widget.onAddSeed,
+                            style: TextButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                            ),
                             icon: const Icon(
                               Icons.bookmark_add_outlined,
-                              size: 18,
+                              size: 17,
                             ),
                             label: const Text('Add seed'),
                           ),
                           TextButton.icon(
-                            onPressed: onEditQuestions,
-                            icon: const Icon(Icons.quiz_outlined, size: 18),
-                            label: const Text('Questions'),
-                          ),
-                          TextButton.icon(
-                            onPressed: onOpenSuggestions,
-                            icon: const Icon(
-                              Icons.auto_fix_high_outlined,
-                              size: 18,
+                            onPressed: widget.onEditQuestions,
+                            style: TextButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
                             ),
-                            label: const Text('Suggest refinements'),
+                            icon: const Icon(Icons.quiz_outlined, size: 17),
+                            label: const Text('Questions'),
                           ),
                         ],
                       ),

@@ -70,14 +70,27 @@ String _formatAcademicCitation(Work? work) {
   return null;
 }
 
+enum _PaperMoreAction { copyCitation, copyIdentifier, returnToTriage }
+
 /// Full-page route wrapper for mobile viewports and table row drill-downs.
-class PaperDetailScreen extends StatelessWidget {
+class PaperDetailScreen extends ConsumerWidget {
   const PaperDetailScreen({super.key, required this.item});
 
   final IncludedPaperItem item;
 
-  Future<void> _copyCitation(BuildContext context) async {
-    final citation = _formatAcademicCitation(item.work);
+  IncludedPaperItem _resolveLatest(WidgetRef ref) {
+    final papers = ref.watch(includedPapersProvider(item.areaId)).valueOrNull;
+    if (papers == null) return item;
+    for (final candidate in papers) {
+      if (candidate.workId == item.workId) {
+        return candidate;
+      }
+    }
+    return item;
+  }
+
+  Future<void> _copyCitation(BuildContext context, Work? work) async {
+    final citation = _formatAcademicCitation(work);
     await Clipboard.setData(ClipboardData(text: citation));
     if (!context.mounted) return;
     ScaffoldMessenger.of(context)
@@ -91,20 +104,21 @@ class PaperDetailScreen extends StatelessWidget {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final activeItem = _resolveLatest(ref);
     return Scaffold(
       appBar: AppBar(
         title: const Text('Paper analysis'),
         actions: <Widget>[
           IconButton(
             tooltip: 'Copy citation',
-            onPressed: () => _copyCitation(context),
+            onPressed: () => _copyCitation(context, activeItem.work),
             icon: const Icon(Icons.format_quote_rounded),
           ),
           const SizedBox(width: 4),
         ],
       ),
-      body: PaperDetailPane(item: item, isPushedRoute: true),
+      body: PaperDetailPane(item: activeItem, isPushedRoute: true),
     );
   }
 }
@@ -243,25 +257,27 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
     }
   }
 
-  Future<void> _analyzeThisPaper() async {
-    if (_triggeringAnalysis) return;
-    final areas = ref.read(areasProvider).valueOrNull ?? const <ScientificArea>[];
-    var areaName = 'Current area';
+  String _resolveAreaName() {
+    final areas =
+        ref.read(areasProvider).valueOrNull ?? const <ScientificArea>[];
     for (final a in areas) {
       if (a.id == widget.item.areaId) {
-        areaName = a.name;
-        break;
+        return a.name;
       }
     }
+    return 'Current area';
+  }
+
+  Future<void> _launchSinglePaperAnalysis({
+    String? modelOverride,
+    bool isUpgrade = false,
+  }) async {
+    if (_triggeringAnalysis) return;
+    final areaName = _resolveAreaName();
     final paperTitle = widget.item.work?.title.trim();
-    final options = await AnalysisOptionsDialog.show(
-      context,
-      areaName: areaName,
-      singlePaperTitle: (paperTitle != null && paperTitle.isNotEmpty)
-          ? paperTitle
-          : 'Selected paper',
-    );
-    if (options == null || !mounted) return;
+    final displayTitle = (paperTitle != null && paperTitle.isNotEmpty)
+        ? paperTitle
+        : 'Selected paper';
 
     setState(() => _triggeringAnalysis = true);
     try {
@@ -270,23 +286,33 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
         areaId: widget.item.areaId,
         workIds: <String>[widget.item.workId],
       );
-      await repo.triggerPipeline(
+      final dispatch = await repo.triggerPipeline(
         mode: 'analyze',
         areaId: widget.item.areaId,
         workId: widget.item.workId,
-        modelOverride: options.modelOverride,
+        modelOverride: modelOverride,
       );
+      ref.read(pipelineActivityProvider.notifier).recordLaunch(
+            areaId: widget.item.areaId,
+            areaName: areaName,
+            mode: 'analyze',
+            label: displayTitle,
+            workId: widget.item.workId,
+            dispatchResponse: dispatch,
+          );
       ref.invalidate(includedPapersProvider(widget.item.areaId));
       if (!mounted) return;
-      final modelLabel = options.modelOverride;
-      final suffix = modelLabel != null && modelLabel.isNotEmpty
-          ? ' ($modelLabel)'
+      final suffix = modelOverride != null && modelOverride.isNotEmpty
+          ? ' ($modelOverride)'
           : '';
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            'Analysis triggered for this paper$suffix — '
-            'results will appear in ~1–2 minutes.',
+            isUpgrade
+                ? 'Full-text upgrade triggered for this paper$suffix — '
+                    'results will update automatically when ready.'
+                : 'Analysis triggered for this paper$suffix — '
+                    'results will update automatically when ready.',
           ),
         ),
       );
@@ -300,6 +326,21 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
         setState(() => _triggeringAnalysis = false);
       }
     }
+  }
+
+  Future<void> _analyzeThisPaper() async {
+    if (_triggeringAnalysis) return;
+    final areaName = _resolveAreaName();
+    final paperTitle = widget.item.work?.title.trim();
+    final options = await AnalysisOptionsDialog.show(
+      context,
+      areaName: areaName,
+      singlePaperTitle: (paperTitle != null && paperTitle.isNotEmpty)
+          ? paperTitle
+          : 'Selected paper',
+    );
+    if (options == null || !mounted) return;
+    await _launchSinglePaperAnalysis(modelOverride: options.modelOverride);
   }
 
   Future<void> _attachPdf() async {
@@ -496,7 +537,29 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
         ref.watch(extractionQuestionsProvider(item.areaId));
     final questionAnswersAsync =
         ref.watch(paperQuestionAnswersProvider(item.areaId));
+    final areaJob = ref.watch(areaPipelineJobProvider(item.areaId));
+    final isThisPaperJobRunning = areaJob != null &&
+        areaJob.isRunning &&
+        areaJob.isAnalyzeLike &&
+        (areaJob.workId == null || areaJob.workId == item.workId);
+    final isExactPaperJobRunning = areaJob != null &&
+        areaJob.isRunning &&
+        areaJob.isAnalyzeLike &&
+        areaJob.workId == item.workId;
+    final isUpgradeAvailable = item.hasStoredFulltext &&
+        item.analysisDepth == AnalysisDepth.abstractOnly;
     final isSeed = _isPriority1;
+    final workflowUri = areaJob?.workflowUrl != null
+        ? Uri.tryParse(areaJob!.workflowUrl!)
+        : null;
+    final isAnalyzeBusy = _triggeringAnalysis || isExactPaperJobRunning;
+    final analyzeButtonLabel = _triggeringAnalysis
+        ? 'Triggering...'
+        : isThisPaperJobRunning
+            ? 'Analyzing...'
+            : (analysis?.status == AnalysisStatus.completed
+                ? 'Re-analyze'
+                : 'Analyze now');
 
     final identifierTokens = <String>[
       if (work?.doi != null && work!.doi!.trim().isNotEmpty)
@@ -591,145 +654,320 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                   ),
                 ],
                 const SizedBox(height: 16),
-                Wrap(
-                  spacing: 10,
-                  runSpacing: 8,
-                  crossAxisAlignment: WrapCrossAlignment.center,
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    OutlinedButton.icon(
-                      onPressed: _togglingPriority ? null : _togglePriority,
-                      style: isSeed
-                          ? OutlinedButton.styleFrom(
-                              foregroundColor: skimColors.defer,
-                              side: BorderSide(
-                                color:
-                                    skimColors.defer.withValues(alpha: 0.55),
-                              ),
-                            )
-                          : null,
-                      icon: _togglingPriority
-                          ? const SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : Icon(
-                              isSeed
-                                  ? Icons.star_rounded
-                                  : Icons.star_border_rounded,
+                    // Tier 1: Primary actions
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: <Widget>[
+                        if (primaryUrl != null)
+                          FilledButton.icon(
+                            onPressed: () => _openUrl(primaryUrl),
+                            icon: const Icon(
+                              Icons.open_in_new_rounded,
                               size: 18,
                             ),
-                      label: Text(
-                        isSeed
-                            ? 'Seed (P1) · Demote to P2'
-                            : 'Promote to Seed (P1)',
-                      ),
-                    ),
-                    if (primaryUrl != null)
-                      FilledButton.tonalIcon(
-                        onPressed: () => _openUrl(primaryUrl),
-                        icon: const Icon(Icons.open_in_new_rounded, size: 18),
-                        label: Text(
-                          work?.doi != null
-                              ? 'Open DOI'
-                              : work?.arxivId != null
-                                  ? 'Open arXiv'
-                                  : 'Open OA URL',
-                        ),
-                      ),
-                    if (proxyUri != null)
-                      OutlinedButton.icon(
-                        onPressed: () => _openUrl(proxyUri),
-                        icon: const Icon(
-                          Icons.account_balance_outlined,
-                          size: 18,
-                        ),
-                        label: Text(institutionalSettings.openButtonLabel),
-                      ),
-                    OutlinedButton.icon(
-                      onPressed: () => _copyText(
-                        _formatAcademicCitation(work),
-                        'Citation copied to clipboard.',
-                      ),
-                      icon: const Icon(Icons.format_quote_rounded, size: 18),
-                      label: const Text('Copy citation'),
-                    ),
-                    if (copyableId != null)
-                      OutlinedButton.icon(
-                        onPressed: () => _copyText(
-                          copyableId.value,
-                          'Copied ${copyableId.toastLabel}: ${copyableId.value}',
-                        ),
-                        icon: const Icon(Icons.link_rounded, size: 18),
-                        label: Text(copyableId.buttonLabel),
-                      ),
-                    OutlinedButton.icon(
-                      onPressed: _triggeringAnalysis ? null : _analyzeThisPaper,
-                      icon: _triggeringAnalysis
-                          ? const SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.auto_awesome_outlined, size: 18),
-                      label: Text(
-                        _triggeringAnalysis
-                            ? 'Triggering...'
-                            : (analysis?.status == AnalysisStatus.completed
-                                ? 'Re-analyze'
-                                : 'Analyze now'),
-                      ),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: _uploadingPdf ? null : _attachPdf,
-                      icon: _uploadingPdf
-                          ? const SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.upload_file_outlined, size: 18),
-                      label:
-                          Text(_uploadingPdf ? 'Uploading...' : 'Attach PDF'),
-                    ),
-                    if (isNativeVpnFetchSupported && work != null)
-                      OutlinedButton.icon(
-                        onPressed: _fetchingVpn ? null : _fetchViaVpn,
-                        icon: _fetchingVpn
-                            ? const SizedBox(
-                                width: 16,
-                                height: 16,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
+                            label: Text(
+                              work?.doi != null
+                                  ? 'Open DOI'
+                                  : work?.arxivId != null
+                                      ? 'Open arXiv'
+                                      : 'Open OA URL',
+                            ),
+                          ),
+                        FilledButton.tonalIcon(
+                          onPressed: isAnalyzeBusy ? null : _analyzeThisPaper,
+                          icon: (_triggeringAnalysis || isThisPaperJobRunning)
+                              ? const SizedBox(
+                                  width: 15,
+                                  height: 15,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(
+                                  Icons.auto_awesome_outlined,
+                                  size: 18,
                                 ),
-                              )
-                            : const Icon(Icons.vpn_lock_outlined, size: 18),
-                        label: Text(
-                          _fetchingVpn
-                              ? 'Fetching...'
-                              : (item.hasStoredFulltext
-                                  ? 'Re-fetch via VPN'
-                                  : 'Fetch via VPN'),
+                          label: Text(analyzeButtonLabel),
                         ),
-                      ),
-                    TextButton.icon(
-                      onPressed: _returningToTriage ? null : _returnToTriage,
-                      style: TextButton.styleFrom(
-                        foregroundColor: skimColors.subtleText,
-                      ),
-                      icon: _returningToTriage
-                          ? const SizedBox(
-                              width: 14,
-                              height: 14,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.replay_rounded, size: 16),
-                      label: const Text('Return to triage'),
+                        OutlinedButton.icon(
+                          onPressed: _togglingPriority ? null : _togglePriority,
+                          style: isSeed
+                              ? OutlinedButton.styleFrom(
+                                  foregroundColor: skimColors.defer,
+                                  backgroundColor:
+                                      skimColors.defer.withValues(alpha: 0.1),
+                                  side: BorderSide(
+                                    color: skimColors.defer.withValues(
+                                      alpha: 0.55,
+                                    ),
+                                  ),
+                                )
+                              : null,
+                          icon: _togglingPriority
+                              ? const SizedBox(
+                                  width: 15,
+                                  height: 15,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : Icon(
+                                  isSeed
+                                      ? Icons.star_rounded
+                                      : Icons.star_border_rounded,
+                                  size: 18,
+                                ),
+                          label: Text(
+                            isSeed ? 'Seed (P1)' : 'Promote to P1',
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    // Tier 2: Full-text acquisition & compact utilities
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: <Widget>[
+                        OutlinedButton.icon(
+                          onPressed: _uploadingPdf ? null : _attachPdf,
+                          style: OutlinedButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                          ),
+                          icon: _uploadingPdf
+                              ? const SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(
+                                  Icons.upload_file_outlined,
+                                  size: 17,
+                                ),
+                          label: Text(
+                            _uploadingPdf ? 'Uploading...' : 'Attach PDF',
+                          ),
+                        ),
+                        if (isNativeVpnFetchSupported && work != null)
+                          OutlinedButton.icon(
+                            onPressed: _fetchingVpn ? null : _fetchViaVpn,
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                            ),
+                            icon: _fetchingVpn
+                                ? const SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Icon(Icons.vpn_lock_outlined, size: 17),
+                            label: Text(
+                              _fetchingVpn
+                                  ? 'Fetching...'
+                                  : (item.hasStoredFulltext
+                                      ? 'Re-fetch (VPN)'
+                                      : 'Fetch via VPN'),
+                            ),
+                          ),
+                        if (proxyUri != null)
+                          OutlinedButton.icon(
+                            onPressed: () => _openUrl(proxyUri),
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                            ),
+                            icon: const Icon(
+                              Icons.account_balance_outlined,
+                              size: 17,
+                            ),
+                            label: Text(institutionalSettings.openButtonLabel),
+                          ),
+                        IconButton(
+                          tooltip: 'Copy citation',
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () => _copyText(
+                            _formatAcademicCitation(work),
+                            'Citation copied to clipboard.',
+                          ),
+                          icon: Icon(
+                            Icons.format_quote_rounded,
+                            size: 19,
+                            color: skimColors.subtleText,
+                          ),
+                        ),
+                        if (copyableId != null)
+                          IconButton(
+                            tooltip: copyableId.buttonLabel,
+                            visualDensity: VisualDensity.compact,
+                            onPressed: () => _copyText(
+                              copyableId.value,
+                              'Copied ${copyableId.toastLabel}: ${copyableId.value}',
+                            ),
+                            icon: Icon(
+                              Icons.link_rounded,
+                              size: 19,
+                              color: skimColors.subtleText,
+                            ),
+                          ),
+                        PopupMenuButton<_PaperMoreAction>(
+                          tooltip: 'More actions',
+                          onSelected: (_PaperMoreAction action) {
+                            switch (action) {
+                              case _PaperMoreAction.copyCitation:
+                                _copyText(
+                                  _formatAcademicCitation(work),
+                                  'Citation copied to clipboard.',
+                                );
+                              case _PaperMoreAction.copyIdentifier:
+                                if (copyableId != null) {
+                                  _copyText(
+                                    copyableId.value,
+                                    'Copied ${copyableId.toastLabel}: ${copyableId.value}',
+                                  );
+                                }
+                              case _PaperMoreAction.returnToTriage:
+                                _returnToTriage();
+                            }
+                          },
+                          itemBuilder: (BuildContext context) =>
+                              <PopupMenuEntry<_PaperMoreAction>>[
+                            const PopupMenuItem<_PaperMoreAction>(
+                              value: _PaperMoreAction.copyCitation,
+                              child: ListTile(
+                                dense: true,
+                                contentPadding: EdgeInsets.zero,
+                                leading: Icon(
+                                  Icons.format_quote_rounded,
+                                  size: 18,
+                                ),
+                                title: Text('Copy citation'),
+                              ),
+                            ),
+                            if (copyableId != null)
+                              PopupMenuItem<_PaperMoreAction>(
+                                value: _PaperMoreAction.copyIdentifier,
+                                child: ListTile(
+                                  dense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                  leading: const Icon(
+                                    Icons.link_rounded,
+                                    size: 18,
+                                  ),
+                                  title: Text(copyableId.buttonLabel),
+                                ),
+                              ),
+                            const PopupMenuDivider(),
+                            PopupMenuItem<_PaperMoreAction>(
+                              value: _PaperMoreAction.returnToTriage,
+                              enabled: !_returningToTriage,
+                              child: ListTile(
+                                dense: true,
+                                contentPadding: EdgeInsets.zero,
+                                leading: Icon(
+                                  Icons.replay_rounded,
+                                  size: 18,
+                                  color: skimColors.subtleText,
+                                ),
+                                title: Text(
+                                  _returningToTriage
+                                      ? 'Returning...'
+                                      : 'Return to triage',
+                                ),
+                              ),
+                            ),
+                          ],
+                          icon: Icon(
+                            Icons.more_horiz_rounded,
+                            size: 20,
+                            color: skimColors.subtleText,
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),
+                if (isUpgradeAvailable) ...<Widget>[
+                  const SizedBox(height: 16),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: skimColors.info.withValues(alpha: 0.1),
+                      borderRadius: const BorderRadius.all(Radius.circular(14)),
+                      border: Border.all(
+                        color: skimColors.info.withValues(alpha: 0.36),
+                      ),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: <Widget>[
+                        Icon(
+                          Icons.upgrade_rounded,
+                          color: skimColors.info,
+                          size: 22,
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              Text(
+                                'Full text is stored, while this summary was generated from the abstract only',
+                                style: theme.textTheme.titleSmall?.copyWith(
+                                  color: theme.colorScheme.onSurface,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                'Source: ${work?.fulltextSource.label ?? 'Attached full text'}. Upgrade to extract full-text findings, grounding quotes, and table answers.',
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: skimColors.subtleText,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        FilledButton.icon(
+                          onPressed: isAnalyzeBusy
+                              ? null
+                              : () => _launchSinglePaperAnalysis(
+                                    isUpgrade: true,
+                                  ),
+                          icon: (_triggeringAnalysis || isThisPaperJobRunning)
+                              ? const SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(
+                                  Icons.auto_awesome_rounded,
+                                  size: 16,
+                                ),
+                          label: Text(
+                            (_triggeringAnalysis || isThisPaperJobRunning)
+                                ? 'Upgrading...'
+                                : 'Upgrade analysis',
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 if (failedError != null) ...<Widget>[
-                  const SizedBox(height: 18),
+                  const SizedBox(height: 16),
                   Container(
                     width: double.infinity,
                     padding: const EdgeInsets.all(14),
@@ -742,44 +980,87 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                         color: skimColors.exclude.withValues(alpha: 0.4),
                       ),
                     ),
-                    child: Text(
-                      'Analysis failed: $failedError',
-                      style: TextStyle(
-                        color: theme.colorScheme.onErrorContainer,
-                      ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Icon(
+                          Icons.error_outline,
+                          size: 18,
+                          color: theme.colorScheme.onErrorContainer,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            'Analysis failed: $failedError',
+                            style: TextStyle(
+                              color: theme.colorScheme.onErrorContainer,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ],
-                if (analysis?.status == AnalysisStatus.queued ||
-                    analysis?.status == AnalysisStatus.processing ||
-                    analysis == null) ...<Widget>[
-                  const SizedBox(height: 18),
+                if (isThisPaperJobRunning ||
+                    ((analysis?.status == AnalysisStatus.queued ||
+                            analysis?.status == AnalysisStatus.processing ||
+                            analysis == null) &&
+                        !isUpgradeAvailable)) ...<Widget>[
+                  const SizedBox(height: 16),
                   Container(
                     width: double.infinity,
-                    padding: const EdgeInsets.all(16),
+                    padding: const EdgeInsets.all(14),
                     decoration: BoxDecoration(
-                      color: skimColors.elevatedBg,
+                      color: isThisPaperJobRunning
+                          ? skimColors.info.withValues(alpha: 0.08)
+                          : skimColors.elevatedBg,
                       borderRadius: const BorderRadius.all(
                         Radius.circular(14),
                       ),
-                      border: Border.all(color: skimColors.border),
+                      border: Border.all(
+                        color: isThisPaperJobRunning
+                            ? skimColors.info.withValues(alpha: 0.35)
+                            : skimColors.border,
+                      ),
                     ),
                     child: Row(
                       children: <Widget>[
-                        Icon(Icons.schedule_rounded, color: skimColors.info),
+                        if (isThisPaperJobRunning)
+                          SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: skimColors.info,
+                            ),
+                          )
+                        else
+                          Icon(
+                            analysis?.status == AnalysisStatus.processing
+                                ? Icons.autorenew_rounded
+                                : Icons.schedule_rounded,
+                            color: skimColors.info,
+                          ),
                         const SizedBox(width: 12),
                         Expanded(
                           child: Text(
-                            analysis?.status == AnalysisStatus.processing
-                                ? 'Deep analysis is currently running for this paper.'
-                                : (item.hasStoredFulltext &&
-                                        item.analysisDepth ==
-                                            AnalysisDepth.abstractOnly
-                                    ? 'Full text is stored (${work?.fulltextSource.label ?? 'attached'}) and queued — click "Analyze now" to replace the previous abstract-only summary with a full-text analysis.'
+                            isThisPaperJobRunning
+                                ? (isExactPaperJobRunning
+                                    ? 'Live pipeline running for this paper — new findings will appear automatically when finished.'
+                                    : 'Area analysis pipeline is currently running — this view will update automatically as papers complete.')
+                                : (analysis?.status == AnalysisStatus.processing
+                                    ? 'Deep analysis is currently running for this paper.'
                                     : 'Queued for deep analysis. Run the analysis pipeline or wait for the daily job.'),
                             style: theme.textTheme.bodyMedium,
                           ),
                         ),
+                        if (workflowUri != null) ...<Widget>[
+                          const SizedBox(width: 8),
+                          TextButton(
+                            onPressed: () => _openUrl(workflowUri),
+                            child: const Text('Run log'),
+                          ),
+                        ],
                       ],
                     ),
                   ),

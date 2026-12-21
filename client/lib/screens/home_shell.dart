@@ -1,9 +1,13 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../models/skim_models.dart';
 import '../providers/skim_providers.dart';
 import '../theme/skim_theme.dart';
+import '../widgets/pipeline_activity_banner.dart';
 import '../widgets/theme_mode_button.dart';
 import 'area_synthesis_screen.dart';
 import 'areas_screen.dart';
@@ -12,17 +16,247 @@ import 'llm_settings_screen.dart';
 import 'questions_screen.dart';
 import 'triage_deck_screen.dart';
 
-class HomeShell extends ConsumerWidget {
+class HomeShell extends ConsumerStatefulWidget {
   const HomeShell({super.key});
 
+  @override
+  ConsumerState<HomeShell> createState() => _HomeShellState();
+}
+
+class _HomeShellState extends ConsumerState<HomeShell>
+    with WidgetsBindingObserver {
   static const String _menuThemeSystem = 'theme_system';
   static const String _menuThemeLight = 'theme_light';
   static const String _menuThemeDark = 'theme_dark';
   static const String _menuLlmSettings = 'llm_settings';
   static const String _menuSignOut = 'sign_out';
 
+  static const Duration _realtimeDebounce = Duration(milliseconds: 600);
+  static const Duration _adaptivePollInterval = Duration(seconds: 8);
+  static const Duration _foregroundRefreshInterval = Duration(seconds: 45);
+
+  RealtimeChannel? _realtimeChannel;
+  SupabaseClient? _channelClient;
+  String? _subscribedAreaId;
+  String? _subscribedUserId;
+
+  Timer? _realtimeDebounceTimer;
+  final Set<String> _pendingChangedTables = <String>{};
+  Timer? _adaptivePollTimer;
+  Timer? _foregroundRefreshTimer;
+  bool _isForeground = true;
+  bool _hasExternalActivity = false;
+
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final nextForeground = state == AppLifecycleState.resumed;
+    if (nextForeground == _isForeground) return;
+    _isForeground = nextForeground;
+    if (nextForeground) {
+      final areaId = _subscribedAreaId;
+      if (areaId != null && _subscribedUserId != null) {
+        _refreshAreaSnapshot(areaId);
+      }
+      _syncTimers();
+    } else {
+      _adaptivePollTimer?.cancel();
+      _adaptivePollTimer = null;
+      _foregroundRefreshTimer?.cancel();
+      _foregroundRefreshTimer = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _realtimeDebounceTimer?.cancel();
+    _realtimeDebounceTimer = null;
+    _adaptivePollTimer?.cancel();
+    _adaptivePollTimer = null;
+    _foregroundRefreshTimer?.cancel();
+    _foregroundRefreshTimer = null;
+    _teardownRealtime();
+    super.dispose();
+  }
+
+  void _syncLiveSync({
+    required String? userId,
+    required String? areaId,
+    required bool hasExternalActivity,
+  }) {
+    final targetChanged =
+        userId != _subscribedUserId || areaId != _subscribedAreaId;
+    _hasExternalActivity = hasExternalActivity;
+    if (targetChanged) {
+      _subscribedUserId = userId;
+      _subscribedAreaId = areaId;
+      _pendingChangedTables.clear();
+      _realtimeDebounceTimer?.cancel();
+      _realtimeDebounceTimer = null;
+      _teardownRealtime();
+      if (userId != null && areaId != null) {
+        _subscribeRealtime(areaId);
+      }
+    }
+    _syncTimers();
+  }
+
+  void _subscribeRealtime(String areaId) {
+    try {
+      final client = ref.read(supabaseClientProvider);
+      if (client.auth.currentUser == null) return;
+      final channel = client.channel('skim-area-$areaId');
+
+      void registerTable(String table, String filterColumn) {
+        channel.onPostgresChanges(
+          event: PostgresChangeEvent.all,
+          schema: 'public',
+          table: table,
+          filter: PostgresChangeFilter(
+            type: PostgresChangeFilterType.eq,
+            column: filterColumn,
+            value: areaId,
+          ),
+          callback: (PostgresChangePayload _) {
+            _scheduleTableRefresh(table, areaId);
+          },
+        );
+      }
+
+      registerTable('scientific_areas', 'id');
+      registerTable('area_scan_runs', 'area_id');
+      registerTable('area_candidates', 'area_id');
+      registerTable('paper_analyses', 'area_id');
+      registerTable('paper_question_answers', 'area_id');
+      registerTable('paper_relations', 'area_id');
+      registerTable('area_synthesis_answers', 'area_id');
+      registerTable('scientific_questions', 'area_id');
+      registerTable('question_events', 'area_id');
+
+      channel.subscribe();
+      _channelClient = client;
+      _realtimeChannel = channel;
+    } catch (_) {
+      // Guarded so tests or offline sessions without Supabase never crash.
+    }
+  }
+
+  void _teardownRealtime() {
+    final channel = _realtimeChannel;
+    final client = _channelClient;
+    _realtimeChannel = null;
+    _channelClient = null;
+    if (channel != null && client != null) {
+      try {
+        unawaited(client.removeChannel(channel));
+      } catch (_) {}
+    }
+  }
+
+  void _scheduleTableRefresh(String table, String areaId) {
+    if (!mounted || _subscribedAreaId != areaId) return;
+    _pendingChangedTables.add(table);
+    _realtimeDebounceTimer?.cancel();
+    _realtimeDebounceTimer = Timer(_realtimeDebounce, () {
+      if (!mounted || _subscribedAreaId != areaId) return;
+      final changed = Set<String>.from(_pendingChangedTables);
+      _pendingChangedTables.clear();
+      _invalidateForTables(areaId, changed);
+    });
+  }
+
+  void _invalidateForTables(String areaId, Set<String> tables) {
+    if (tables.contains('scientific_areas')) {
+      ref.invalidate(areasProvider);
+    }
+    if (tables.contains('area_scan_runs')) {
+      ref.invalidate(scanRunsProvider(areaId));
+    }
+    if (tables.contains('area_candidates')) {
+      ref.invalidate(triageCandidatesProvider(areaId));
+      ref.invalidate(seedPapersProvider(areaId));
+      ref.invalidate(includedPapersProvider(areaId));
+    }
+    if (tables.contains('paper_analyses')) {
+      ref.invalidate(includedPapersProvider(areaId));
+    }
+    if (tables.contains('paper_question_answers')) {
+      ref.invalidate(paperQuestionAnswersProvider(areaId));
+    }
+    if (tables.contains('paper_relations')) {
+      ref.invalidate(paperRelationsProvider);
+    }
+    if (tables.contains('area_synthesis_answers')) {
+      ref.invalidate(synthesisAnswersProvider(areaId));
+    }
+    if (tables.contains('scientific_questions') ||
+        tables.contains('question_events')) {
+      ref.invalidate(questionsProvider(areaId));
+    }
+  }
+
+  void _syncTimers() {
+    final active = _isForeground &&
+        _subscribedUserId != null &&
+        _subscribedAreaId != null;
+
+    if (active && _hasExternalActivity) {
+      _adaptivePollTimer ??= Timer.periodic(_adaptivePollInterval, (_) {
+        if (!mounted || !_isForeground) return;
+        final areaId = _subscribedAreaId;
+        if (areaId == null || _subscribedUserId == null) return;
+        _refreshAreaSnapshot(areaId);
+      });
+    } else {
+      _adaptivePollTimer?.cancel();
+      _adaptivePollTimer = null;
+    }
+
+    if (active) {
+      _foregroundRefreshTimer ??=
+          Timer.periodic(_foregroundRefreshInterval, (_) {
+        if (!mounted || !_isForeground) return;
+        final areaId = _subscribedAreaId;
+        if (areaId == null || _subscribedUserId == null) return;
+        _refreshAreaSnapshot(areaId);
+      });
+    } else {
+      _foregroundRefreshTimer?.cancel();
+      _foregroundRefreshTimer = null;
+    }
+  }
+
+  void _refreshAreaSnapshot(String areaId) {
+    try {
+      ref.invalidate(areasProvider);
+      ref.invalidate(scanRunsProvider(areaId));
+      ref.invalidate(triageCandidatesProvider(areaId));
+      ref.invalidate(includedPapersProvider(areaId));
+    } catch (_) {}
+  }
+
+  void _refreshAreaAll(String areaId) {
+    try {
+      ref.invalidate(areasProvider);
+      ref.invalidate(scanRunsProvider(areaId));
+      ref.invalidate(triageCandidatesProvider(areaId));
+      ref.invalidate(seedPapersProvider(areaId));
+      ref.invalidate(includedPapersProvider(areaId));
+      ref.invalidate(paperQuestionAnswersProvider(areaId));
+      ref.invalidate(paperRelationsProvider);
+      ref.invalidate(synthesisAnswersProvider(areaId));
+      ref.invalidate(questionsProvider(areaId));
+    } catch (_) {}
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final tabIndex = ref.watch(activeTabIndexProvider);
     final areasAsync = ref.watch(areasProvider);
     final activeArea = ref.watch(activeAreaProvider);
@@ -38,9 +272,37 @@ class HomeShell extends ConsumerWidget {
     final compactBrand = screenWidth < 430 && areas.isNotEmpty;
 
     final pendingTriageCount = activeArea != null
-        ? (ref.watch(triageCandidatesProvider(activeArea.id)).valueOrNull?.length ??
+        ? (ref
+                .watch(triageCandidatesProvider(activeArea.id))
+                .valueOrNull
+                ?.length ??
             0)
         : 0;
+    final includedPapers = activeArea != null
+        ? (ref.watch(includedPapersProvider(activeArea.id)).valueOrNull ??
+            const <IncludedPaperItem>[])
+        : const <IncludedPaperItem>[];
+    final scanRuns = activeArea != null
+        ? (ref.watch(scanRunsProvider(activeArea.id)).valueOrNull ??
+            const <AreaScanRun>[])
+        : const <AreaScanRun>[];
+
+    final hasProcessingPaper = includedPapers.any(
+      (IncludedPaperItem item) =>
+          item.analysisStatus == AnalysisStatus.processing,
+    );
+    final hasRunningExternalScan = scanRuns.any(
+      (AreaScanRun run) => run.status == ScanRunStatus.running,
+    );
+    final hasPendingAreaSuggestions = areas.any(
+      (ScientificArea area) => area.pendingSuggestions != null,
+    );
+
+    _syncLiveSync(
+      userId: user?.id,
+      areaId: activeArea?.id,
+      hasExternalActivity: hasRunningExternalScan || hasProcessingPaper,
+    );
 
     final Widget triageIcon = _buildTriageNavIcon(
       icon: Icons.style_outlined,
@@ -52,6 +314,26 @@ class HomeShell extends ConsumerWidget {
       count: pendingTriageCount,
       scheme: scheme,
     );
+    final Widget includedIcon = _buildDotNavIcon(
+      icon: Icons.library_books_outlined,
+      showDot: hasProcessingPaper,
+      dotColor: skimColors.info,
+    );
+    final Widget includedSelectedIcon = _buildDotNavIcon(
+      icon: Icons.library_books,
+      showDot: hasProcessingPaper,
+      dotColor: skimColors.info,
+    );
+    final Widget areasIcon = _buildDotNavIcon(
+      icon: Icons.workspaces_outline,
+      showDot: hasPendingAreaSuggestions,
+      dotColor: skimColors.defer,
+    );
+    final Widget areasSelectedIcon = _buildDotNavIcon(
+      icon: Icons.workspaces,
+      showDot: hasPendingAreaSuggestions,
+      dotColor: skimColors.defer,
+    );
 
     final destinations = <NavigationDestination>[
       NavigationDestination(
@@ -59,9 +341,9 @@ class HomeShell extends ConsumerWidget {
         selectedIcon: triageSelectedIcon,
         label: 'Triage',
       ),
-      const NavigationDestination(
-        icon: Icon(Icons.library_books_outlined),
-        selectedIcon: Icon(Icons.library_books),
+      NavigationDestination(
+        icon: includedIcon,
+        selectedIcon: includedSelectedIcon,
         label: 'Included',
       ),
       const NavigationDestination(
@@ -74,9 +356,9 @@ class HomeShell extends ConsumerWidget {
         selectedIcon: Icon(Icons.psychology_alt),
         label: 'Frontier',
       ),
-      const NavigationDestination(
-        icon: Icon(Icons.workspaces_outline),
-        selectedIcon: Icon(Icons.workspaces),
+      NavigationDestination(
+        icon: areasIcon,
+        selectedIcon: areasSelectedIcon,
         label: 'Areas',
       ),
     ];
@@ -87,10 +369,10 @@ class HomeShell extends ConsumerWidget {
         selectedIcon: triageSelectedIcon,
         label: const Text('Triage'),
       ),
-      const NavigationRailDestination(
-        icon: Icon(Icons.library_books_outlined),
-        selectedIcon: Icon(Icons.library_books),
-        label: Text('Included'),
+      NavigationRailDestination(
+        icon: includedIcon,
+        selectedIcon: includedSelectedIcon,
+        label: const Text('Included'),
       ),
       const NavigationRailDestination(
         icon: Icon(Icons.forum_outlined),
@@ -102,10 +384,10 @@ class HomeShell extends ConsumerWidget {
         selectedIcon: Icon(Icons.psychology_alt),
         label: Text('Frontier'),
       ),
-      const NavigationRailDestination(
-        icon: Icon(Icons.workspaces_outline),
-        selectedIcon: Icon(Icons.workspaces),
-        label: Text('Areas'),
+      NavigationRailDestination(
+        icon: areasIcon,
+        selectedIcon: areasSelectedIcon,
+        label: const Text('Areas'),
       ),
     ];
 
@@ -116,6 +398,20 @@ class HomeShell extends ConsumerWidget {
       skimColors: skimColors,
       scheme: scheme,
       ref: ref,
+    );
+
+    final Widget bodyWithBanner = Column(
+      children: <Widget>[
+        if (activeArea != null)
+          PipelineActivityBanner(
+            area: activeArea,
+            onOpenTriage: () {
+              ref.read(activeTabIndexProvider.notifier).state = 0;
+            },
+            onRefreshNow: () => _refreshAreaAll(activeArea.id),
+          ),
+        Expanded(child: body),
+      ],
     );
 
     final brandEmblem = Container(
@@ -306,7 +602,7 @@ class HomeShell extends ConsumerWidget {
               destinations: railDestinations,
             ),
             const VerticalDivider(width: 1),
-            Expanded(child: body),
+            Expanded(child: bodyWithBanner),
           ],
         ),
       );
@@ -314,7 +610,7 @@ class HomeShell extends ConsumerWidget {
 
     return Scaffold(
       appBar: appBar,
-      body: body,
+      body: bodyWithBanner,
       bottomNavigationBar: DecoratedBox(
         decoration: BoxDecoration(
           border: Border(top: BorderSide(color: skimColors.border)),
@@ -345,6 +641,19 @@ class HomeShell extends ConsumerWidget {
         fontWeight: FontWeight.w700,
         fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
       ),
+      child: Icon(icon),
+    );
+  }
+
+  Widget _buildDotNavIcon({
+    required IconData icon,
+    required bool showDot,
+    required Color dotColor,
+  }) {
+    return Badge(
+      isLabelVisible: showDot,
+      smallSize: 8,
+      backgroundColor: dotColor,
       child: Icon(icon),
     );
   }

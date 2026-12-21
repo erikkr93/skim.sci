@@ -11,6 +11,7 @@ class StatusPill extends StatelessWidget {
     this.icon,
     this.compact = false,
     this.tabularFigures = false,
+    this.emphasized = false,
   });
 
   final String label;
@@ -18,12 +19,17 @@ class StatusPill extends StatelessWidget {
   final IconData? icon;
   final bool compact;
   final bool tabularFigures;
+  final bool emphasized;
 
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final fillAlpha = isDark ? 0.16 : 0.11;
-    final borderAlpha = isDark ? 0.36 : 0.28;
+    final fillAlpha = emphasized
+        ? (isDark ? 0.24 : 0.16)
+        : (isDark ? 0.16 : 0.11);
+    final borderAlpha = emphasized
+        ? (isDark ? 0.58 : 0.48)
+        : (isDark ? 0.36 : 0.28);
 
     return Container(
       padding: EdgeInsets.symmetric(
@@ -33,7 +39,10 @@ class StatusPill extends StatelessWidget {
       decoration: BoxDecoration(
         color: color.withValues(alpha: fillAlpha),
         borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: color.withValues(alpha: borderAlpha)),
+        border: Border.all(
+          color: color.withValues(alpha: borderAlpha),
+          width: emphasized ? 1.2 : 1.0,
+        ),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -47,7 +56,7 @@ class StatusPill extends StatelessWidget {
             style: TextStyle(
               color: color,
               fontSize: compact ? 11 : 12,
-              fontWeight: FontWeight.w600,
+              fontWeight: emphasized ? FontWeight.w700 : FontWeight.w600,
               letterSpacing: 0.1,
               height: 1.1,
               fontFeatures: tabularFigures
@@ -74,20 +83,39 @@ class AnalysisStatusBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final skimColors = SkimColors.of(context);
-    final (Color color, IconData icon) = switch (status) {
-      AnalysisStatus.queued => (skimColors.neutral, Icons.schedule),
-      AnalysisStatus.processing => (skimColors.info, Icons.autorenew),
-      AnalysisStatus.completed => (
-          skimColors.include,
-          Icons.check_circle_outline,
+    final (String label, Color color, IconData icon, bool emphasized) =
+        switch (status) {
+      AnalysisStatus.queued => (
+          status.label,
+          skimColors.neutral,
+          Icons.schedule_rounded,
+          false,
         ),
-      AnalysisStatus.failed => (skimColors.exclude, Icons.error_outline),
+      AnalysisStatus.processing => (
+          'Processing…',
+          skimColors.info,
+          Icons.autorenew_rounded,
+          true,
+        ),
+      AnalysisStatus.completed => (
+          status.label,
+          skimColors.include,
+          Icons.check_circle_outline_rounded,
+          false,
+        ),
+      AnalysisStatus.failed => (
+          status.label,
+          skimColors.exclude,
+          Icons.error_outline_rounded,
+          false,
+        ),
     };
     return StatusPill(
-      label: status.label,
+      label: label,
       color: color,
       icon: icon,
       compact: compact,
+      emphasized: emphasized,
     );
   }
 }

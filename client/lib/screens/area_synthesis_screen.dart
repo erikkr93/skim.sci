@@ -8,13 +8,27 @@ import '../theme/skim_theme.dart';
 import '../widgets/area_grounded_chat_pane.dart';
 import '../widgets/area_questions_dialog.dart';
 import '../widgets/synthesis_options_dialog.dart';
-import 'llm_settings_screen.dart';
 
 const List<String> _kStarterPrompts = <String>[
   'What are the biggest breakthroughs in our seed papers?',
   'Where do our papers agree or contradict each other?',
   'What high-impact experiment or question should we explore next?',
 ];
+
+const Duration _kFreshHighlightWindow = Duration(minutes: 5);
+
+bool _isRecentlyUpdated(DateTime timestamp) {
+  final age = DateTime.now().difference(timestamp.toLocal());
+  return age.inSeconds >= -60 && age < _kFreshHighlightWindow;
+}
+
+String _formatRelativeAge(DateTime timestamp) {
+  final age = DateTime.now().difference(timestamp.toLocal());
+  if (age.inSeconds < 45) return 'just now';
+  if (age.inMinutes < 60) return '${age.inMinutes}m ago';
+  if (age.inHours < 24) return '${age.inHours}h ago';
+  return DateFormat.yMMMd().add_Hm().format(timestamp.toLocal());
+}
 
 String _synthesisTargetLabel(String target) {
   return switch (target) {
@@ -121,14 +135,22 @@ class _SynthesisOverviewPaneState
 
     setState(() => _isSynthesizing = true);
     try {
-      await ref.read(skimRepositoryProvider).triggerPipeline(
+      final response = await ref.read(skimRepositoryProvider).triggerPipeline(
             mode: 'synthesize',
             areaId: widget.area.id,
             synthesisTarget: opts.target,
             modelOverride: opts.modelOverride,
           );
-      if (!mounted) return;
       final targetLabel = _synthesisTargetLabel(opts.target);
+      ref.read(pipelineActivityProvider.notifier).recordLaunch(
+            areaId: widget.area.id,
+            areaName: widget.area.name,
+            mode: 'synthesize',
+            label: '$targetLabel synthesis',
+            synthesisTarget: opts.target,
+            dispatchResponse: response,
+          );
+      if (!mounted) return;
       final modelOverride = opts.modelOverride?.trim();
       final modelClause = (modelOverride != null && modelOverride.isNotEmpty)
           ? ' with $modelOverride'
@@ -136,7 +158,7 @@ class _SynthesisOverviewPaneState
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            '$targetLabel synthesis triggered for "${widget.area.name}"$modelClause — updates in ~1–2 minutes.',
+            '$targetLabel synthesis started for "${widget.area.name}"$modelClause — results will appear automatically.',
           ),
         ),
       );
@@ -150,6 +172,64 @@ class _SynthesisOverviewPaneState
         setState(() => _isSynthesizing = false);
       }
     }
+  }
+
+  Future<void> _copyAllBrief(
+    List<AreaSynthesisQuestion> activeQuestions,
+    Map<String, AreaSynthesisAnswer> answersMap,
+    Map<String, IncludedPaperItem> paperById,
+  ) async {
+    final buffer = StringBuffer()
+      ..writeln('# ${widget.area.name} — Synthesis Brief')
+      ..writeln()
+      ..writeln(
+        '_Exported ${DateFormat.yMMMd().add_Hm().format(DateTime.now())}_',
+      );
+    var count = 0;
+    for (var i = 0; i < activeQuestions.length; i++) {
+      final question = activeQuestions[i];
+      final answer = answersMap[question.id];
+      if (answer == null || answer.answerMarkdown.trim().isEmpty) continue;
+      count += 1;
+      final modelUsed = answer.modelUsed?.trim();
+      final metaParts = <String>[
+        'P1 ${answer.seedCount} · P2 ${answer.priority2Count}',
+        if (modelUsed != null && modelUsed.isNotEmpty) modelUsed,
+        'Updated ${DateFormat.yMMMd().add_Hm().format(answer.generatedAt.toLocal())}',
+      ];
+      buffer
+        ..writeln()
+        ..writeln('## $count. ${question.questionText.trim()}')
+        ..writeln('_${metaParts.join(' · ')}_')
+        ..writeln()
+        ..writeln(answer.answerMarkdown.trim());
+      if (answer.citedWorkIds.isNotEmpty) {
+        final citedLabels = <String>[];
+        final seen = <String>{};
+        for (final rawId in answer.citedWorkIds) {
+          final id = rawId.trim();
+          if (id.isEmpty || !seen.add(id)) continue;
+          final title = paperById[id]?.work?.title.trim();
+          citedLabels.add(
+            (title != null && title.isNotEmpty)
+                ? title
+                : 'Paper ${id.length > 8 ? id.substring(0, 8) : id}',
+          );
+        }
+        if (citedLabels.isNotEmpty) {
+          buffer
+            ..writeln()
+            ..writeln('**Cited:** ${citedLabels.join('; ')}');
+        }
+      }
+    }
+    if (count == 0) return;
+    await copyMarkdownToClipboard(
+      context,
+      text: buffer.toString(),
+      confirmationMessage:
+          'Copied $count synthesis ${count == 1 ? 'answer' : 'answers'} as Markdown.',
+    );
   }
 
   void _refreshAll() {
@@ -169,9 +249,18 @@ class _SynthesisOverviewPaneState
         ref.watch(synthesisQuestionsProvider(widget.area.id));
     final answersAsync = ref.watch(synthesisAnswersProvider(widget.area.id));
     final papersAsync = ref.watch(includedPapersProvider(widget.area.id));
+    final activeJob = ref.watch(areaPipelineJobProvider(widget.area.id));
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final skimColors = SkimColors.of(context);
+
+    final isInsightsSynthRunning = activeJob != null &&
+        activeJob.isRunning &&
+        activeJob.isSynthesize &&
+        (activeJob.synthesisTarget == null ||
+            activeJob.synthesisTarget == 'all' ||
+            activeJob.synthesisTarget == 'insights');
+    final isSynthBusy = _isSynthesizing || isInsightsSynthRunning;
 
     final paperById = <String, IncludedPaperItem>{
       for (final item in papersAsync.valueOrNull ?? const <IncludedPaperItem>[])
@@ -179,6 +268,14 @@ class _SynthesisOverviewPaneState
     };
     final answersMap =
         answersAsync.valueOrNull ?? const <String, AreaSynthesisAnswer>{};
+    final activeQuestionsList = (questionsAsync.valueOrNull ??
+            const <AreaSynthesisQuestion>[])
+        .where((AreaSynthesisQuestion q) => q.isActive)
+        .toList();
+    final hasAnyAnswer = activeQuestionsList.any((AreaSynthesisQuestion q) {
+      final a = answersMap[q.id];
+      return a != null && a.answerMarkdown.trim().isNotEmpty;
+    });
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -198,9 +295,16 @@ class _SynthesisOverviewPaneState
                 children: <Widget>[
                   Text('Synthesis overview', style: theme.textTheme.titleMedium),
                   Text(
-                    'On-demand cross-paper synthesis (does not run daily)',
+                    isInsightsSynthRunning
+                        ? 'Synthesis running — new answers appear automatically'
+                        : 'On-demand cross-paper synthesis',
                     style: theme.textTheme.bodySmall?.copyWith(
-                      color: skimColors.subtleText,
+                      color: isInsightsSynthRunning
+                          ? scheme.primary
+                          : skimColors.subtleText,
+                      fontWeight: isInsightsSynthRunning
+                          ? FontWeight.w500
+                          : FontWeight.normal,
                     ),
                   ),
                 ],
@@ -211,8 +315,8 @@ class _SynthesisOverviewPaneState
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: <Widget>[
                   FilledButton.tonalIcon(
-                    onPressed: _isSynthesizing ? null : _runSynthesis,
-                    icon: _isSynthesizing
+                    onPressed: isSynthBusy ? null : _runSynthesis,
+                    icon: isSynthBusy
                         ? const SizedBox(
                             width: 14,
                             height: 14,
@@ -220,7 +324,9 @@ class _SynthesisOverviewPaneState
                           )
                         : const Icon(Icons.auto_awesome_outlined, size: 18),
                     label: Text(
-                      _isSynthesizing ? 'Triggering...' : 'Synthesize',
+                      isInsightsSynthRunning
+                          ? 'Synthesizing...'
+                          : (_isSynthesizing ? 'Triggering...' : 'Synthesize'),
                     ),
                   ),
                   TextButton.icon(
@@ -232,11 +338,16 @@ class _SynthesisOverviewPaneState
                     icon: const Icon(Icons.quiz_outlined, size: 18),
                     label: const Text('Edit questions'),
                   ),
-                  TextButton.icon(
-                    onPressed: () => LlmSettingsScreen.open(context),
-                    icon: const Icon(Icons.tune_rounded, size: 18),
-                    label: const Text('Models & prompts'),
-                  ),
+                  if (hasAnyAnswer)
+                    IconButton(
+                      tooltip: 'Copy all answers as Markdown',
+                      onPressed: () => _copyAllBrief(
+                        activeQuestionsList,
+                        answersMap,
+                        paperById,
+                      ),
+                      icon: const Icon(Icons.copy_all_rounded, size: 20),
+                    ),
                   IconButton(
                     tooltip: 'Refresh synthesis',
                     onPressed: _refreshAll,
@@ -343,6 +454,7 @@ class _SynthesisOverviewPaneState
                           question: activeQuestions[i],
                           answer: answersMap[activeQuestions[i].id],
                           paperById: paperById,
+                          isSynthesizing: isInsightsSynthRunning,
                           onTapPaper: _openPaper,
                         ),
                         const SizedBox(height: 12),
@@ -364,6 +476,7 @@ class _SynthesisQuestionCard extends StatelessWidget {
     required this.question,
     required this.answer,
     required this.paperById,
+    required this.isSynthesizing,
     required this.onTapPaper,
   });
 
@@ -371,6 +484,7 @@ class _SynthesisQuestionCard extends StatelessWidget {
   final AreaSynthesisQuestion question;
   final AreaSynthesisAnswer? answer;
   final Map<String, IncludedPaperItem> paperById;
+  final bool isSynthesizing;
   final ValueChanged<String> onTapPaper;
 
   @override
@@ -379,9 +493,20 @@ class _SynthesisQuestionCard extends StatelessWidget {
     final scheme = theme.colorScheme;
     final skimColors = SkimColors.of(context);
     final currentAnswer = answer;
+    final isFresh =
+        currentAnswer != null && _isRecentlyUpdated(currentAnswer.generatedAt);
 
     return Card(
       clipBehavior: Clip.antiAlias,
+      shape: isFresh
+          ? RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+              side: BorderSide(
+                color: skimColors.include.withValues(alpha: 0.48),
+                width: 1.2,
+              ),
+            )
+          : null,
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
@@ -448,23 +573,46 @@ class _SynthesisQuestionCard extends StatelessWidget {
                 width: double.infinity,
                 padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
-                  color: skimColors.elevatedBg.withValues(alpha: 0.65),
+                  color: isSynthesizing
+                      ? scheme.primary.withValues(alpha: 0.08)
+                      : skimColors.elevatedBg.withValues(alpha: 0.65),
                   borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: skimColors.border),
+                  border: Border.all(
+                    color: isSynthesizing
+                        ? scheme.primary.withValues(alpha: 0.32)
+                        : skimColors.border,
+                  ),
                 ),
                 child: Row(
                   children: <Widget>[
-                    Icon(
-                      Icons.hourglass_empty_rounded,
-                      size: 18,
-                      color: skimColors.subtleText,
-                    ),
-                    const SizedBox(width: 8),
+                    if (isSynthesizing)
+                      SizedBox(
+                        width: 15,
+                        height: 15,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: scheme.primary,
+                        ),
+                      )
+                    else
+                      Icon(
+                        Icons.hourglass_empty_rounded,
+                        size: 18,
+                        color: skimColors.subtleText,
+                      ),
+                    const SizedBox(width: 10),
                     Expanded(
                       child: Text(
-                        'Not synthesized yet. Click "Synthesize" to generate an answer from your included papers.',
+                        isSynthesizing
+                            ? 'Synthesizing an answer from your included papers… it will appear here automatically.'
+                            : 'Not synthesized yet. Click "Synthesize" to generate an answer from your included papers.',
                         style: theme.textTheme.bodySmall?.copyWith(
-                          color: skimColors.subtleText,
+                          color: isSynthesizing
+                              ? scheme.primary
+                              : skimColors.subtleText,
+                          fontWeight: isSynthesizing
+                              ? FontWeight.w500
+                              : FontWeight.normal,
                         ),
                       ),
                     ),
@@ -475,6 +623,7 @@ class _SynthesisQuestionCard extends StatelessWidget {
               _SynthesisAnswerBody(
                 answer: currentAnswer,
                 paperById: paperById,
+                isFresh: isFresh,
                 onTapPaper: onTapPaper,
               ),
           ],
@@ -488,11 +637,13 @@ class _SynthesisAnswerBody extends StatelessWidget {
   const _SynthesisAnswerBody({
     required this.answer,
     required this.paperById,
+    required this.isFresh,
     required this.onTapPaper,
   });
 
   final AreaSynthesisAnswer answer;
   final Map<String, IncludedPaperItem> paperById;
+  final bool isFresh;
   final ValueChanged<String> onTapPaper;
 
   @override
@@ -502,6 +653,7 @@ class _SynthesisAnswerBody extends StatelessWidget {
     final skimColors = SkimColors.of(context);
     final updatedAt =
         DateFormat.yMMMd().add_Hm().format(answer.generatedAt.toLocal());
+    final relativeAge = _formatRelativeAge(answer.generatedAt);
     final modelUsed = answer.modelUsed?.trim();
 
     return Column(
@@ -512,6 +664,12 @@ class _SynthesisAnswerBody extends StatelessWidget {
           runSpacing: 6,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: <Widget>[
+            if (isFresh)
+              _TelemetryPill(
+                icon: Icons.bolt_rounded,
+                label: 'Just updated · $relativeAge',
+                accentColor: skimColors.include,
+              ),
             _TelemetryPill(
               icon: Icons.layers_outlined,
               label: 'P1 ${answer.seedCount} · P2 ${answer.priority2Count}',
@@ -523,17 +681,18 @@ class _SynthesisAnswerBody extends StatelessWidget {
                 label: modelUsed,
                 accentColor: skimColors.frontier,
               ),
-            Text(
-              'Updated $updatedAt',
-              style: theme.textTheme.labelSmall?.copyWith(
-                fontFamily: SkimTheme.monoFontFamily,
-                fontSize: 11,
-                color: skimColors.subtleText,
-                fontFeatures: const <FontFeature>[
-                  FontFeature.tabularFigures(),
-                ],
+            if (!isFresh)
+              Text(
+                'Updated $updatedAt',
+                style: theme.textTheme.labelSmall?.copyWith(
+                  fontFamily: SkimTheme.monoFontFamily,
+                  fontSize: 11,
+                  color: skimColors.subtleText,
+                  fontFeatures: const <FontFeature>[
+                    FontFeature.tabularFigures(),
+                  ],
+                ),
               ),
-            ),
           ],
         ),
         const SizedBox(height: 12),

@@ -70,6 +70,7 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
   String? _selectedExcludeReason;
   int? _pendingPriorityOverride;
   bool _isMutating = false;
+  bool _isTriggeringScan = false;
 
   @override
   void dispose() {
@@ -83,14 +84,34 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
       return;
     }
     if (areaChanged || !identical(_lastSnapshotIdentity, fresh)) {
+      final hadPreviousSnapshot =
+          !areaChanged && _lastSnapshotIdentity != null && _localDeck.isNotEmpty;
       _loadedAreaId = widget.area.id;
       _lastSnapshotIdentity = fresh;
-      _localDeck = List<AreaCandidate>.from(fresh);
       if (areaChanged) {
+        _localDeck = List<AreaCandidate>.from(fresh);
         _undoStack.clear();
         _expandedCardIds.clear();
         _selectedExcludeReason = null;
         _pendingPriorityOverride = null;
+      } else if (hadPreviousSnapshot) {
+        final topId = _localDeck.first.id;
+        final freshById = <String, AreaCandidate>{
+          for (final candidate in fresh) candidate.id: candidate,
+        };
+        final updatedTop = freshById[topId];
+        if (updatedTop != null) {
+          _localDeck = <AreaCandidate>[
+            updatedTop,
+            for (final candidate in fresh)
+              if (candidate.id != topId) candidate,
+          ];
+        } else {
+          _localDeck = List<AreaCandidate>.from(fresh);
+        }
+        _expandedCardIds.removeWhere((String id) => !freshById.containsKey(id));
+      } else {
+        _localDeck = List<AreaCandidate>.from(fresh);
       }
     }
   }
@@ -364,10 +385,51 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
       );
   }
 
+  Future<void> _triggerScanNow() async {
+    if (_isTriggeringScan) return;
+    setState(() => _isTriggeringScan = true);
+    try {
+      final response = await ref.read(skimRepositoryProvider).triggerPipeline(
+            mode: 'run-daily',
+            areaId: widget.area.id,
+            lookbackDays: 14,
+          );
+      ref.read(pipelineActivityProvider.notifier).recordLaunch(
+            areaId: widget.area.id,
+            areaName: widget.area.name,
+            mode: 'run-daily',
+            label: 'Scanning (14 days)',
+            dispatchResponse: response,
+          );
+      ref.invalidate(scanRunsProvider(widget.area.id));
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              'Scan triggered for "${widget.area.name}" (14 days) — '
+              'new candidates will appear automatically.',
+            ),
+          ),
+        );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not trigger scan: $e')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isTriggeringScan = false);
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final candidatesAsync = ref.watch(triageCandidatesProvider(widget.area.id));
     final institutionalSettings = ref.watch(institutionalSettingsProvider);
+    final activeJob = ref.watch(areaPipelineJobProvider(widget.area.id));
     final theme = Theme.of(context);
     final skimColors = SkimColors.of(context);
     final isWide = MediaQuery.sizeOf(context).width >= 840;
@@ -415,7 +477,11 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
                             const SizedBox(height: 12),
                             Expanded(
                               child: _localDeck.isEmpty
-                                  ? _buildEmptyState(theme, skimColors)
+                                  ? _buildEmptyState(
+                                      theme,
+                                      skimColors,
+                                      activeJob,
+                                    )
                                   : SwipeCardDeck<AreaCandidate>(
                                       items: _localDeck,
                                       itemId: (AreaCandidate c) => c.id,
@@ -448,7 +514,7 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
                             ),
                             const SizedBox(height: 12),
                             if (_localDeck.isNotEmpty) ...<Widget>[
-                              _buildExcludeReasonChips(theme),
+                              _buildExcludeReasonChips(theme, skimColors),
                               const SizedBox(height: 12),
                             ],
                             _buildActionBar(theme, skimColors, isWide),
@@ -472,53 +538,108 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
     bool isWide,
   ) {
     final count = _localDeck.length;
-    final canUndo = _undoStack.isNotEmpty && !_isMutating;
+    final reviewedCount = _undoStack.length;
+    final canUndo = reviewedCount > 0 && !_isMutating;
     final dotColor =
         count > 0 ? theme.colorScheme.primary : skimColors.include;
 
     return Row(
       children: <Widget>[
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-          decoration: BoxDecoration(
-            color: skimColors.elevatedBg,
-            borderRadius: const BorderRadius.all(Radius.circular(999)),
-            border: Border.all(color: skimColors.border),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
+        Flexible(
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: <Widget>[
               Container(
-                width: 7,
-                height: 7,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                 decoration: BoxDecoration(
-                  color: dotColor,
-                  shape: BoxShape.circle,
+                  color: skimColors.elevatedBg,
+                  borderRadius: const BorderRadius.all(Radius.circular(999)),
+                  border: Border.all(color: skimColors.border),
                 ),
-              ),
-              const SizedBox(width: 8),
-              Text(
-                '$count',
-                style: theme.textTheme.labelLarge?.copyWith(
-                  fontFamily: SkimTheme.monoFontFamily,
-                  fontFeatures: const <FontFeature>[
-                    FontFeature.tabularFigures(),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        color: dotColor,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      '$count',
+                      style: theme.textTheme.labelLarge?.copyWith(
+                        fontFamily: SkimTheme.monoFontFamily,
+                        fontFeatures: const <FontFeature>[
+                          FontFeature.tabularFigures(),
+                        ],
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    Text(
+                      'to review',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: skimColors.subtleText,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
                   ],
-                  fontWeight: FontWeight.w700,
                 ),
               ),
-              const SizedBox(width: 5),
-              Text(
-                'to review',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: skimColors.subtleText,
-                  fontWeight: FontWeight.w600,
+              if (reviewedCount > 0)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: skimColors.include.withValues(alpha: 0.08),
+                    borderRadius: const BorderRadius.all(Radius.circular(999)),
+                    border: Border.all(
+                      color: skimColors.include.withValues(alpha: 0.28),
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Icon(
+                        Icons.check_rounded,
+                        size: 13,
+                        color: skimColors.include,
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        '$reviewedCount',
+                        style: theme.textTheme.labelMedium?.copyWith(
+                          fontFamily: SkimTheme.monoFontFamily,
+                          fontFeatures: const <FontFeature>[
+                            FontFeature.tabularFigures(),
+                          ],
+                          fontWeight: FontWeight.w700,
+                          color: skimColors.include,
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        'reviewed',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: skimColors.subtleText,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
             ],
           ),
         ),
-        const Spacer(),
+        const SizedBox(width: 8),
         OutlinedButton.icon(
           onPressed: canUndo ? _undoLast : null,
           style: OutlinedButton.styleFrom(
@@ -559,30 +680,61 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
     );
   }
 
-  Widget _buildExcludeReasonChips(ThemeData theme) {
+  Widget _buildExcludeReasonChips(ThemeData theme, SkimColors skimColors) {
+    final isArmed = _selectedExcludeReason != null;
     return Wrap(
       alignment: WrapAlignment.center,
+      crossAxisAlignment: WrapCrossAlignment.center,
       spacing: 8,
       runSpacing: 6,
       children: <Widget>[
-        Padding(
-          padding: const EdgeInsets.only(top: 6),
-          child: Text(
-            'Exclude tag:',
-            style: theme.textTheme.bodySmall,
+        Text(
+          isArmed ? 'Exclude armed:' : 'Exclude tag:',
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: isArmed ? skimColors.exclude : skimColors.subtleText,
+            fontWeight: isArmed ? FontWeight.w600 : FontWeight.w500,
           ),
         ),
         for (final reason in _excludeReasons)
-          ChoiceChip(
-            label: Text(reason),
-            selected: _selectedExcludeReason == reason,
-            visualDensity: VisualDensity.compact,
-            onSelected: (bool selected) {
-              setState(() {
-                _selectedExcludeReason = selected ? reason : null;
-              });
-            },
-          ),
+          if (_selectedExcludeReason == reason)
+            InputChip(
+              label: Text(reason),
+              selected: true,
+              showCheckmark: false,
+              visualDensity: VisualDensity.compact,
+              selectedColor: skimColors.exclude.withValues(alpha: 0.14),
+              side: BorderSide(
+                color: skimColors.exclude.withValues(alpha: 0.65),
+                width: 1.2,
+              ),
+              labelStyle: theme.textTheme.labelMedium?.copyWith(
+                color: skimColors.exclude,
+                fontWeight: FontWeight.w700,
+              ),
+              deleteIcon: Icon(
+                Icons.close_rounded,
+                size: 15,
+                color: skimColors.exclude,
+              ),
+              deleteButtonTooltipMessage: 'Clear exclude tag',
+              onDeleted: () {
+                setState(() => _selectedExcludeReason = null);
+              },
+              onPressed: () {
+                setState(() => _selectedExcludeReason = null);
+              },
+            )
+          else
+            ChoiceChip(
+              label: Text(reason),
+              selected: false,
+              visualDensity: VisualDensity.compact,
+              onSelected: (bool selected) {
+                setState(() {
+                  _selectedExcludeReason = selected ? reason : null;
+                });
+              },
+            ),
       ],
     );
   }
@@ -593,6 +745,8 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
     bool isWide,
   ) {
     final disabled = _localDeck.isEmpty || _isMutating;
+    final armedReason = _selectedExcludeReason;
+    final hasArmedExclude = armedReason != null && !disabled;
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
@@ -607,6 +761,10 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
               shortcutKey: isWide ? '←' : null,
               color: skimColors.exclude,
               skimColors: skimColors,
+              tooltip: hasArmedExclude
+                  ? 'Exclude as "$armedReason"'
+                  : 'Exclude paper',
+              isHighlighted: hasArmedExclude,
               onPressed: disabled
                   ? null
                   : () => _deckController.swipe(SwipeDirection.exclude),
@@ -685,7 +843,22 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
     );
   }
 
-  Widget _buildEmptyState(ThemeData theme, SkimColors skimColors) {
+  Widget _buildEmptyState(
+    ThemeData theme,
+    SkimColors skimColors,
+    ActivePipelineJob? activeJob,
+  ) {
+    final isScanRunning =
+        activeJob != null && activeJob.isRunning && activeJob.isScanLike;
+    final isScanCompleted =
+        activeJob != null && activeJob.isCompleted && activeJob.isScanLike;
+    final runningJobLabel = isScanRunning ? activeJob.label : '';
+    final completedSummary = isScanCompleted ? activeJob.completionSummary : null;
+    final workflowUri = activeJob?.workflowUrl != null
+        ? Uri.tryParse(activeJob!.workflowUrl!)
+        : null;
+    final scanBusy = _isTriggeringScan || isScanRunning;
+
     return ListView(
       physics: const AlwaysScrollableScrollPhysics(),
       children: <Widget>[
@@ -698,30 +871,164 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
                   Icon(
-                    Icons.task_alt_rounded,
+                    isScanRunning
+                        ? Icons.radar_rounded
+                        : Icons.task_alt_rounded,
                     size: 52,
-                    color: skimColors.include,
+                    color: isScanRunning ? skimColors.info : skimColors.include,
                   ),
                   const SizedBox(height: 16),
                   Text(
-                    'All caught up',
+                    isScanRunning ? 'Scanning for new papers' : 'All caught up',
                     style: theme.textTheme.titleLarge,
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    'No pending papers remain in "${widget.area.name}". '
-                    'Check back after the next daily scan or pull to refresh.',
+                    isScanRunning
+                        ? 'A discovery scan is running for "${widget.area.name}". '
+                            'New candidates will appear here automatically once finished.'
+                        : 'No pending papers remain in "${widget.area.name}". '
+                            'Run a quick 14-day scan now or check back after the next daily scan.',
                     style: theme.textTheme.bodyMedium?.copyWith(
                       color: skimColors.subtleText,
                     ),
                     textAlign: TextAlign.center,
                   ),
-                  const SizedBox(height: 18),
+                  if (isScanRunning) ...<Widget>[
+                    const SizedBox(height: 16),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: skimColors.info.withValues(alpha: 0.09),
+                        borderRadius: const BorderRadius.all(
+                          Radius.circular(12),
+                        ),
+                        border: Border.all(
+                          color: skimColors.info.withValues(alpha: 0.34),
+                        ),
+                      ),
+                      child: Wrap(
+                        spacing: 10,
+                        runSpacing: 6,
+                        alignment: WrapAlignment.center,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: <Widget>[
+                          SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: skimColors.info,
+                            ),
+                          ),
+                          Text(
+                            runningJobLabel,
+                            style: theme.textTheme.labelMedium?.copyWith(
+                              color: skimColors.info,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          if (workflowUri != null)
+                            InkWell(
+                              onTap: () => _openUrl(workflowUri),
+                              borderRadius: const BorderRadius.all(
+                                Radius.circular(6),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
+                                  vertical: 2,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Text(
+                                      'Actions',
+                                      style:
+                                          theme.textTheme.labelSmall?.copyWith(
+                                        color: skimColors.info,
+                                        decoration: TextDecoration.underline,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 2),
+                                    Icon(
+                                      Icons.open_in_new_rounded,
+                                      size: 12,
+                                      color: skimColors.info,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ] else if (completedSummary != null) ...<Widget>[
+                    const SizedBox(height: 16),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 9,
+                      ),
+                      decoration: BoxDecoration(
+                        color: skimColors.include.withValues(alpha: 0.09),
+                        borderRadius: const BorderRadius.all(
+                          Radius.circular(12),
+                        ),
+                        border: Border.all(
+                          color: skimColors.include.withValues(alpha: 0.32),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Icon(
+                            Icons.check_circle_outline_rounded,
+                            size: 16,
+                            color: skimColors.include,
+                          ),
+                          const SizedBox(width: 8),
+                          Flexible(
+                            child: Text(
+                              completedSummary,
+                              style: theme.textTheme.labelMedium?.copyWith(
+                                color: skimColors.include,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 20),
                   Wrap(
                     spacing: 12,
                     runSpacing: 8,
                     alignment: WrapAlignment.center,
                     children: <Widget>[
+                      FilledButton.icon(
+                        onPressed: scanBusy ? null : _triggerScanNow,
+                        icon: scanBusy
+                            ? const SizedBox(
+                                width: 15,
+                                height: 15,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(Icons.radar_outlined, size: 18),
+                        label: Text(
+                          isScanRunning
+                              ? 'Scanning...'
+                              : _isTriggeringScan
+                                  ? 'Triggering...'
+                                  : 'Scan now',
+                        ),
+                      ),
                       if (_undoStack.isNotEmpty)
                         OutlinedButton.icon(
                           onPressed: _isMutating ? null : _undoLast,
@@ -826,9 +1133,30 @@ class _TriageCard extends StatelessWidget {
                 ],
               ),
               const SizedBox(height: 14),
-              Text(
-                work?.title ?? 'Untitled paper',
-                style: theme.textTheme.headlineSmall,
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Expanded(
+                    child: SelectableText(
+                      work?.title ?? 'Untitled paper',
+                      style: theme.textTheme.headlineSmall,
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  IconButton(
+                    tooltip: 'Copy title',
+                    visualDensity: VisualDensity.compact,
+                    iconSize: 16,
+                    onPressed: () => onCopyIdentifier(
+                      work?.title ?? 'Untitled paper',
+                      'title',
+                    ),
+                    icon: Icon(
+                      Icons.content_copy_rounded,
+                      color: skimColors.subtleText,
+                    ),
+                  ),
+                ],
               ),
               const SizedBox(height: 8),
               Text(
@@ -1037,11 +1365,15 @@ class _DeckActionButton extends StatelessWidget {
     required this.skimColors,
     required this.onPressed,
     this.shortcutKey,
+    this.tooltip,
+    this.isHighlighted = false,
   });
 
   final IconData icon;
   final String label;
   final String? shortcutKey;
+  final String? tooltip;
+  final bool isHighlighted;
   final Color color;
   final SkimColors skimColors;
   final VoidCallback? onPressed;
@@ -1051,11 +1383,18 @@ class _DeckActionButton extends StatelessWidget {
     final enabled = onPressed != null;
     final effectiveColor = enabled ? color : color.withValues(alpha: 0.35);
 
-    return OutlinedButton.icon(
+    final button = OutlinedButton.icon(
       onPressed: onPressed,
       style: OutlinedButton.styleFrom(
         foregroundColor: effectiveColor,
-        side: BorderSide(color: effectiveColor.withValues(alpha: 0.55)),
+        backgroundColor:
+            isHighlighted && enabled ? color.withValues(alpha: 0.13) : null,
+        side: BorderSide(
+          color: isHighlighted && enabled
+              ? color.withValues(alpha: 0.85)
+              : effectiveColor.withValues(alpha: 0.55),
+          width: isHighlighted && enabled ? 1.5 : 1.0,
+        ),
         padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 11),
         shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.all(Radius.circular(14)),
@@ -1078,6 +1417,10 @@ class _DeckActionButton extends StatelessWidget {
         ],
       ),
     );
+    if (tooltip != null && tooltip!.isNotEmpty) {
+      return Tooltip(message: tooltip!, child: button);
+    }
+    return button;
   }
 }
 

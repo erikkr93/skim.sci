@@ -19,6 +19,19 @@ enum _IncludedViewMode { cards, table }
 
 enum _PriorityFilter { all, seeds, priority2 }
 
+enum _StatusDepthFilter { all, needsAnalysis, fulltextReady }
+
+enum _IncludedSortMode {
+  priorityRecent('Priority & recent'),
+  novelty('Novelty'),
+  publishedDate('Published date');
+
+  const _IncludedSortMode(this.label);
+  final String label;
+}
+
+enum _FulltextMenuAction { batchPdf, vpnFetch, refresh }
+
 ({String value, String label})? _copyableIdentifier(Work? work) {
   if (work == null) return null;
   final rawDoi = work.doi?.trim();
@@ -77,6 +90,8 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
   final TextEditingController _searchController = TextEditingController();
   _IncludedViewMode _viewMode = _IncludedViewMode.cards;
   _PriorityFilter _priorityFilter = _PriorityFilter.all;
+  _StatusDepthFilter _statusDepthFilter = _StatusDepthFilter.all;
+  _IncludedSortMode _sortMode = _IncludedSortMode.priorityRecent;
   String _searchQuery = '';
   final Set<String> _togglingCandidateIds = <String>{};
 
@@ -96,6 +111,7 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
     setState(() {
       _searchQuery = '';
       _priorityFilter = _PriorityFilter.all;
+      _statusDepthFilter = _StatusDepthFilter.all;
     });
   }
 
@@ -159,7 +175,19 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
     return false;
   }
 
-  List<IncludedPaperItem> _applyFilter(List<IncludedPaperItem> items) {
+  static bool _needsAnalysis(IncludedPaperItem item) {
+    final s = item.analysisStatus;
+    return s == AnalysisStatus.queued ||
+        s == AnalysisStatus.processing ||
+        s == AnalysisStatus.failed;
+  }
+
+  static bool _isFulltextReadyUpgrade(IncludedPaperItem item) {
+    return item.hasStoredFulltext &&
+        item.analysisDepth == AnalysisDepth.abstractOnly;
+  }
+
+  List<IncludedPaperItem> _applyFilterAndSort(List<IncludedPaperItem> items) {
     final byPriority = switch (_priorityFilter) {
       _PriorityFilter.all => items,
       _PriorityFilter.seeds =>
@@ -167,11 +195,63 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
       _PriorityFilter.priority2 =>
         items.where((IncludedPaperItem i) => !i.isPriority1).toList(),
     };
+    final byStatus = switch (_statusDepthFilter) {
+      _StatusDepthFilter.all => byPriority,
+      _StatusDepthFilter.needsAnalysis =>
+        byPriority.where(_needsAnalysis).toList(),
+      _StatusDepthFilter.fulltextReady =>
+        byPriority.where(_isFulltextReadyUpgrade).toList(),
+    };
     final needle = _searchQuery.trim().toLowerCase();
-    if (needle.isEmpty) return byPriority;
-    return byPriority
-        .where((IncludedPaperItem item) => _matchesQuery(item, needle))
-        .toList();
+    final filtered = needle.isEmpty
+        ? List<IncludedPaperItem>.from(byStatus)
+        : byStatus
+            .where((IncludedPaperItem item) => _matchesQuery(item, needle))
+            .toList();
+
+    int compareDatesDesc(IncludedPaperItem a, IncludedPaperItem b) {
+      final da = a.work?.publishedAt;
+      final db = b.work?.publishedAt;
+      if (da != null && db != null) return db.compareTo(da);
+      if (da != null) return -1;
+      if (db != null) return 1;
+      return 0;
+    }
+
+    int compareTitles(IncludedPaperItem a, IncludedPaperItem b) {
+      return (a.work?.title ?? '')
+          .toLowerCase()
+          .compareTo((b.work?.title ?? '').toLowerCase());
+    }
+
+    filtered.sort((IncludedPaperItem a, IncludedPaperItem b) {
+      switch (_sortMode) {
+        case _IncludedSortMode.priorityRecent:
+          if (a.isPriority1 != b.isPriority1) return a.isPriority1 ? -1 : 1;
+          final d = compareDatesDesc(a, b);
+          if (d != 0) return d;
+          return compareTitles(a, b);
+        case _IncludedSortMode.novelty:
+          final na = a.analysis?.noveltyScore;
+          final nb = b.analysis?.noveltyScore;
+          if (na != null && nb != null && na != nb) {
+            return nb.compareTo(na);
+          }
+          if (na != null && nb == null) return -1;
+          if (na == null && nb != null) return 1;
+          if (a.isPriority1 != b.isPriority1) return a.isPriority1 ? -1 : 1;
+          final d = compareDatesDesc(a, b);
+          if (d != 0) return d;
+          return compareTitles(a, b);
+        case _IncludedSortMode.publishedDate:
+          final d = compareDatesDesc(a, b);
+          if (d != 0) return d;
+          if (a.isPriority1 != b.isPriority1) return a.isPriority1 ? -1 : 1;
+          return compareTitles(a, b);
+      }
+    });
+
+    return filtered;
   }
 
   @override
@@ -260,9 +340,12 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
                   item.analysisStatus == AnalysisStatus.queued,
             )
             .length;
-        final filteredItems = _applyFilter(items);
+        final needsAnalysisCount = items.where(_needsAnalysis).length;
+        final fulltextReadyCount = items.where(_isFulltextReadyUpgrade).length;
+        final filteredItems = _applyFilterAndSort(items);
         final hasActiveFilter = _searchQuery.trim().isNotEmpty ||
-            _priorityFilter != _PriorityFilter.all;
+            _priorityFilter != _PriorityFilter.all ||
+            _statusDepthFilter != _StatusDepthFilter.all;
 
         final toolbar = _IncludedHeaderBar(
           area: area,
@@ -272,10 +355,14 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
           seedCount: seedCount,
           priority2Count: p2Count,
           queuedCount: queuedCount,
+          needsAnalysisCount: needsAnalysisCount,
+          fulltextReadyCount: fulltextReadyCount,
           seedWorkIds: seedWorkIds,
           allWorkIds: allWorkIds,
           viewMode: _viewMode,
           priorityFilter: _priorityFilter,
+          statusDepthFilter: _statusDepthFilter,
+          sortMode: _sortMode,
           searchController: _searchController,
           searchQuery: _searchQuery,
           onSearchChanged: (String value) {
@@ -287,6 +374,12 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
           },
           onPriorityFilterChanged: (_PriorityFilter filter) {
             setState(() => _priorityFilter = filter);
+          },
+          onStatusDepthFilterChanged: (_StatusDepthFilter filter) {
+            setState(() => _statusDepthFilter = filter);
+          },
+          onSortModeChanged: (_IncludedSortMode mode) {
+            setState(() => _sortMode = mode);
           },
         );
 
@@ -342,9 +435,15 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
                       Text(
                         _searchQuery.trim().isNotEmpty
                             ? 'No papers match "${_searchQuery.trim()}".'
-                            : _priorityFilter == _PriorityFilter.seeds
-                                ? 'No Seed (Priority 1) papers yet. Star a paper to promote it.'
-                                : 'No Priority 2 papers in this area.',
+                            : _statusDepthFilter ==
+                                    _StatusDepthFilter.needsAnalysis
+                                ? 'No papers currently need analysis.'
+                                : _statusDepthFilter ==
+                                        _StatusDepthFilter.fulltextReady
+                                    ? 'No papers have stored full text awaiting an upgrade.'
+                                    : _priorityFilter == _PriorityFilter.seeds
+                                        ? 'No Seed (Priority 1) papers yet. Star a paper to promote it.'
+                                        : 'No Priority 2 papers in this area.',
                         style: theme.textTheme.bodyMedium?.copyWith(
                           color: skimColors.subtleText,
                         ),
@@ -455,16 +554,22 @@ class _IncludedHeaderBar extends ConsumerStatefulWidget {
     required this.seedCount,
     required this.priority2Count,
     required this.queuedCount,
+    required this.needsAnalysisCount,
+    required this.fulltextReadyCount,
     required this.seedWorkIds,
     required this.allWorkIds,
     required this.viewMode,
     required this.priorityFilter,
+    required this.statusDepthFilter,
+    required this.sortMode,
     required this.searchController,
     required this.searchQuery,
     required this.onSearchChanged,
     required this.onClearSearch,
     required this.onViewModeChanged,
     required this.onPriorityFilterChanged,
+    required this.onStatusDepthFilterChanged,
+    required this.onSortModeChanged,
   });
 
   final ScientificArea area;
@@ -474,16 +579,22 @@ class _IncludedHeaderBar extends ConsumerStatefulWidget {
   final int seedCount;
   final int priority2Count;
   final int queuedCount;
+  final int needsAnalysisCount;
+  final int fulltextReadyCount;
   final List<String> seedWorkIds;
   final List<String> allWorkIds;
   final _IncludedViewMode viewMode;
   final _PriorityFilter priorityFilter;
+  final _StatusDepthFilter statusDepthFilter;
+  final _IncludedSortMode sortMode;
   final TextEditingController searchController;
   final String searchQuery;
   final ValueChanged<String> onSearchChanged;
   final VoidCallback onClearSearch;
   final ValueChanged<_IncludedViewMode> onViewModeChanged;
   final ValueChanged<_PriorityFilter> onPriorityFilterChanged;
+  final ValueChanged<_StatusDepthFilter> onStatusDepthFilterChanged;
+  final ValueChanged<_IncludedSortMode> onSortModeChanged;
 
   @override
   ConsumerState<_IncludedHeaderBar> createState() => _IncludedHeaderBarState();
@@ -517,19 +628,26 @@ class _IncludedHeaderBarState extends ConsumerState<_IncludedHeaderBar> {
           workIds: widget.allWorkIds,
         );
       }
-      await repo.triggerPipeline(
+      final dispatch = await repo.triggerPipeline(
         mode: 'analyze',
         areaId: widget.area.id,
         modelOverride: options.modelOverride,
       );
-      ref.invalidate(includedPapersProvider(widget.area.id));
-      if (!mounted) return;
       final scopeLabel = switch (options.scope) {
         AnalysisScopeOption.seedsOnly => 'P1 Seeds',
         AnalysisScopeOption.allIncluded => 'all included papers',
         AnalysisScopeOption.singlePaper => 'selected paper',
         AnalysisScopeOption.pendingOnly => 'queued & missing Q&A',
       };
+      ref.read(pipelineActivityProvider.notifier).recordLaunch(
+            areaId: widget.area.id,
+            areaName: widget.area.name,
+            mode: 'analyze',
+            label: scopeLabel,
+            dispatchResponse: dispatch,
+          );
+      ref.invalidate(includedPapersProvider(widget.area.id));
+      if (!mounted) return;
       final modelLabel = options.modelOverride;
       final details = modelLabel != null && modelLabel.isNotEmpty
           ? '$scopeLabel · $modelLabel'
@@ -538,7 +656,7 @@ class _IncludedHeaderBarState extends ConsumerState<_IncludedHeaderBar> {
         SnackBar(
           content: Text(
             'Deep analysis triggered for "${widget.area.name}" ($details) — '
-            'results will appear in ~1–2 minutes.',
+            'results will update automatically when ready.',
           ),
         ),
       );
@@ -554,203 +672,447 @@ class _IncludedHeaderBarState extends ConsumerState<_IncludedHeaderBar> {
     }
   }
 
+  void _refreshAreaData() {
+    ref.invalidate(includedPapersProvider(widget.area.id));
+    ref.invalidate(extractionQuestionsProvider(widget.area.id));
+    ref.invalidate(paperQuestionAnswersProvider(widget.area.id));
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final skimColors = SkimColors.of(context);
+    final areaJob = ref.watch(areaPipelineJobProvider(widget.area.id));
+    final isAnalyzingJob =
+        areaJob != null && areaJob.isRunning && areaJob.isAnalyzeLike;
     final isFiltered = widget.filteredCount != widget.totalCount;
     final countText = isFiltered
         ? '${widget.filteredCount} of ${widget.totalCount}'
         : '${widget.totalCount}';
-    final label = widget.queuedCount > 0
-        ? 'Analyze now (${widget.queuedCount} queued)'
-        : 'Analyze now';
+    final analyzeLabel = _triggering
+        ? 'Triggering...'
+        : isAnalyzingJob
+            ? 'Analyzing...'
+            : (widget.queuedCount > 0
+                ? 'Analyze now (${widget.queuedCount})'
+                : 'Analyze now');
 
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-      child: Wrap(
-        spacing: 12,
-        runSpacing: 8,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        alignment: WrapAlignment.spaceBetween,
+      padding: const EdgeInsets.fromLTRB(14, 10, 14, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
+          // Row 1: Count, search, view toggle, Full text menu, Analyze CTA
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            alignment: WrapAlignment.spaceBetween,
+            children: <Widget>[
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: skimColors.elevatedBg,
+                      borderRadius: const BorderRadius.all(Radius.circular(999)),
+                      border: Border.all(color: skimColors.border),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Text(
+                          countText,
+                          style: theme.textTheme.labelMedium?.copyWith(
+                            color: theme.colorScheme.onSurface,
+                            fontFamily: SkimTheme.monoFontFamily,
+                            fontFeatures: const <FontFeature>[
+                              FontFeature.tabularFigures(),
+                            ],
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          'papers',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: skimColors.subtleText,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      minWidth: 200,
+                      maxWidth: 300,
+                    ),
+                    child: SizedBox(
+                      height: 36,
+                      child: TextField(
+                        controller: widget.searchController,
+                        onChanged: widget.onSearchChanged,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurface,
+                        ),
+                        decoration: InputDecoration(
+                          isDense: true,
+                          hintText: 'Filter title, author, DOI, tag…',
+                          prefixIcon: const Icon(
+                            Icons.search_rounded,
+                            size: 17,
+                          ),
+                          prefixIconConstraints: const BoxConstraints(
+                            minWidth: 34,
+                            minHeight: 34,
+                          ),
+                          suffixIcon: widget.searchQuery.isNotEmpty
+                              ? IconButton(
+                                  tooltip: 'Clear search',
+                                  visualDensity: VisualDensity.compact,
+                                  padding: EdgeInsets.zero,
+                                  onPressed: widget.onClearSearch,
+                                  icon: const Icon(
+                                    Icons.close_rounded,
+                                    size: 16,
+                                  ),
+                                )
+                              : null,
+                          suffixIconConstraints: const BoxConstraints(
+                            minWidth: 32,
+                            minHeight: 32,
+                          ),
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 8,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
+                  SegmentedButton<_IncludedViewMode>(
+                    showSelectedIcon: false,
+                    style: const ButtonStyle(
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    segments: const <ButtonSegment<_IncludedViewMode>>[
+                      ButtonSegment<_IncludedViewMode>(
+                        value: _IncludedViewMode.cards,
+                        icon: Icon(Icons.view_agenda_outlined, size: 16),
+                        label: Text('Cards'),
+                      ),
+                      ButtonSegment<_IncludedViewMode>(
+                        value: _IncludedViewMode.table,
+                        icon: Icon(Icons.table_chart_outlined, size: 16),
+                        label: Text('Table'),
+                      ),
+                    ],
+                    selected: <_IncludedViewMode>{widget.viewMode},
+                    onSelectionChanged: (Set<_IncludedViewMode> selection) {
+                      if (selection.isNotEmpty) {
+                        widget.onViewModeChanged(selection.first);
+                      }
+                    },
+                  ),
+                  PopupMenuButton<_FulltextMenuAction>(
+                    tooltip: 'Full text & refresh tools',
+                    onSelected: (_FulltextMenuAction action) {
+                      switch (action) {
+                        case _FulltextMenuAction.batchPdf:
+                          BatchPdfUploadDialog.show(
+                            context,
+                            area: widget.area,
+                            papers: widget.items,
+                          );
+                        case _FulltextMenuAction.vpnFetch:
+                          VpnFulltextSyncDialog.show(
+                            context,
+                            area: widget.area,
+                            papers: widget.items,
+                          );
+                        case _FulltextMenuAction.refresh:
+                          _refreshAreaData();
+                      }
+                    },
+                    itemBuilder: (BuildContext context) =>
+                        <PopupMenuEntry<_FulltextMenuAction>>[
+                      const PopupMenuItem<_FulltextMenuAction>(
+                        value: _FulltextMenuAction.batchPdf,
+                        child: ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(Icons.upload_file_outlined, size: 18),
+                          title: Text('Batch PDFs'),
+                          subtitle: Text('Match & upload downloaded PDFs'),
+                        ),
+                      ),
+                      PopupMenuItem<_FulltextMenuAction>(
+                        value: _FulltextMenuAction.vpnFetch,
+                        child: ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(
+                            isNativeVpnFetchSupported
+                                ? Icons.vpn_lock_outlined
+                                : Icons.account_balance_outlined,
+                            size: 18,
+                          ),
+                          title: Text(
+                            isNativeVpnFetchSupported
+                                ? 'Fetch (VPN)'
+                                : 'Library access',
+                          ),
+                          subtitle: Text(
+                            isNativeVpnFetchSupported
+                                ? 'Sync full text via TDM / VPN'
+                                : 'Institutional proxy & PDF workflow',
+                          ),
+                        ),
+                      ),
+                      const PopupMenuDivider(),
+                      const PopupMenuItem<_FulltextMenuAction>(
+                        value: _FulltextMenuAction.refresh,
+                        child: ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(Icons.refresh_rounded, size: 18),
+                          title: Text('Refresh'),
+                        ),
+                      ),
+                    ],
+                    child: IgnorePointer(
+                      child: OutlinedButton.icon(
+                        onPressed: () {},
+                        style: OutlinedButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                        ),
+                        icon: const Icon(
+                          Icons.library_add_outlined,
+                          size: 17,
+                        ),
+                        label: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            const Text('Full text'),
+                            const SizedBox(width: 2),
+                            const Icon(
+                              Icons.arrow_drop_down_rounded,
+                              size: 18,
+                            ),
+                            if (widget.fulltextReadyCount > 0) ...<Widget>[
+                              const SizedBox(width: 4),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 5,
+                                  vertical: 1,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: skimColors.info.withValues(
+                                    alpha: 0.16,
+                                  ),
+                                  borderRadius: const BorderRadius.all(
+                                    Radius.circular(999),
+                                  ),
+                                ),
+                                child: Text(
+                                  '${widget.fulltextReadyCount}',
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: skimColors.info,
+                                    fontFamily: SkimTheme.monoFontFamily,
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  Tooltip(
+                    message: isAnalyzingJob
+                        ? 'Deep analysis pipeline is running — results update automatically'
+                        : 'Trigger deep analysis for this area',
+                    child: FilledButton.tonalIcon(
+                      onPressed:
+                          (_triggering || isAnalyzingJob) ? null : _analyzeNow,
+                      icon: (_triggering || isAnalyzingJob)
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.auto_awesome_outlined, size: 18),
+                      label: Text(analyzeLabel),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          // Row 2: Priority / Status filters + Sort selector
           Wrap(
             spacing: 8,
             runSpacing: 6,
             crossAxisAlignment: WrapCrossAlignment.center,
+            alignment: WrapAlignment.spaceBetween,
             children: <Widget>[
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 5,
-                ),
-                decoration: BoxDecoration(
-                  color: skimColors.elevatedBg,
-                  borderRadius: const BorderRadius.all(Radius.circular(999)),
-                  border: Border.all(color: skimColors.border),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    Text(
-                      countText,
-                      style: theme.textTheme.labelMedium?.copyWith(
-                        color: theme.colorScheme.onSurface,
-                        fontFamily: SkimTheme.monoFontFamily,
-                        fontFeatures: const <FontFeature>[
-                          FontFeature.tabularFigures(),
-                        ],
-                        fontWeight: FontWeight.w700,
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
+                  ChoiceChip(
+                    label: Text('All (${widget.totalCount})'),
+                    selected: widget.priorityFilter == _PriorityFilter.all,
+                    visualDensity: VisualDensity.compact,
+                    onSelected: (_) =>
+                        widget.onPriorityFilterChanged(_PriorityFilter.all),
+                  ),
+                  ChoiceChip(
+                    avatar: Icon(
+                      Icons.star_rounded,
+                      size: 15,
+                      color: skimColors.defer,
+                    ),
+                    label: Text('Seeds (${widget.seedCount})'),
+                    selected: widget.priorityFilter == _PriorityFilter.seeds,
+                    visualDensity: VisualDensity.compact,
+                    onSelected: (_) =>
+                        widget.onPriorityFilterChanged(_PriorityFilter.seeds),
+                  ),
+                  ChoiceChip(
+                    label: Text('P2 (${widget.priority2Count})'),
+                    selected:
+                        widget.priorityFilter == _PriorityFilter.priority2,
+                    visualDensity: VisualDensity.compact,
+                    onSelected: (_) => widget
+                        .onPriorityFilterChanged(_PriorityFilter.priority2),
+                  ),
+                  Container(
+                    width: 1,
+                    height: 20,
+                    margin: const EdgeInsets.symmetric(horizontal: 2),
+                    color: skimColors.border,
+                  ),
+                  FilterChip(
+                    avatar: Icon(
+                      Icons.pending_actions_outlined,
+                      size: 15,
+                      color: widget.needsAnalysisCount > 0
+                          ? skimColors.info
+                          : skimColors.subtleText,
+                    ),
+                    label: Text('Needs analysis (${widget.needsAnalysisCount})'),
+                    selected: widget.statusDepthFilter ==
+                        _StatusDepthFilter.needsAnalysis,
+                    visualDensity: VisualDensity.compact,
+                    onSelected: (bool selected) =>
+                        widget.onStatusDepthFilterChanged(
+                      selected
+                          ? _StatusDepthFilter.needsAnalysis
+                          : _StatusDepthFilter.all,
+                    ),
+                  ),
+                  if (widget.fulltextReadyCount > 0 ||
+                      widget.statusDepthFilter ==
+                          _StatusDepthFilter.fulltextReady)
+                    FilterChip(
+                      avatar: Icon(
+                        Icons.upgrade_rounded,
+                        size: 15,
+                        color: skimColors.info,
+                      ),
+                      label:
+                          Text('Full text ready (${widget.fulltextReadyCount})'),
+                      selected: widget.statusDepthFilter ==
+                          _StatusDepthFilter.fulltextReady,
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (bool selected) =>
+                          widget.onStatusDepthFilterChanged(
+                        selected
+                            ? _StatusDepthFilter.fulltextReady
+                            : _StatusDepthFilter.all,
                       ),
                     ),
-                    const SizedBox(width: 4),
-                    Text(
-                      'papers',
-                      style: theme.textTheme.labelSmall?.copyWith(
+                ],
+              ),
+              PopupMenuButton<_IncludedSortMode>(
+                tooltip: 'Sort papers',
+                initialValue: widget.sortMode,
+                onSelected: widget.onSortModeChanged,
+                itemBuilder: (BuildContext context) =>
+                    <PopupMenuEntry<_IncludedSortMode>>[
+                  for (final mode in _IncludedSortMode.values)
+                    PopupMenuItem<_IncludedSortMode>(
+                      value: mode,
+                      child: Row(
+                        children: <Widget>[
+                          Icon(
+                            mode == widget.sortMode
+                                ? Icons.check_rounded
+                                : Icons.sort_rounded,
+                            size: 16,
+                            color: mode == widget.sortMode
+                                ? theme.colorScheme.primary
+                                : skimColors.subtleText,
+                          ),
+                          const SizedBox(width: 8),
+                          Text(mode.label),
+                        ],
+                      ),
+                    ),
+                ],
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: skimColors.elevatedBg,
+                    borderRadius: const BorderRadius.all(Radius.circular(8)),
+                    border: Border.all(color: skimColors.border),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Icon(
+                        Icons.sort_rounded,
+                        size: 15,
                         color: skimColors.subtleText,
                       ),
-                    ),
-                  ],
-                ),
-              ),
-              if (widget.queuedCount > 0)
-                StatusPill(
-                  label: '${widget.queuedCount} queued',
-                  color: skimColors.info,
-                  icon: Icons.schedule_rounded,
-                  compact: true,
-                ),
-              ConstrainedBox(
-                constraints: const BoxConstraints(minWidth: 210, maxWidth: 280),
-                child: SizedBox(
-                  height: 36,
-                  child: TextField(
-                    controller: widget.searchController,
-                    onChanged: widget.onSearchChanged,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.onSurface,
-                    ),
-                    decoration: InputDecoration(
-                      isDense: true,
-                      hintText: 'Filter title, author, DOI, tag…',
-                      prefixIcon: const Icon(Icons.search_rounded, size: 17),
-                      prefixIconConstraints: const BoxConstraints(
-                        minWidth: 34,
-                        minHeight: 34,
+                      const SizedBox(width: 5),
+                      Text(
+                        widget.sortMode.label,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: theme.colorScheme.onSurface,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
-                      suffixIcon: widget.searchQuery.isNotEmpty
-                          ? IconButton(
-                              tooltip: 'Clear search',
-                              visualDensity: VisualDensity.compact,
-                              padding: EdgeInsets.zero,
-                              onPressed: widget.onClearSearch,
-                              icon: const Icon(Icons.close_rounded, size: 16),
-                            )
-                          : null,
-                      suffixIconConstraints: const BoxConstraints(
-                        minWidth: 32,
-                        minHeight: 32,
+                      const SizedBox(width: 2),
+                      Icon(
+                        Icons.arrow_drop_down_rounded,
+                        size: 16,
+                        color: skimColors.subtleText,
                       ),
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 8,
-                      ),
-                    ),
+                    ],
                   ),
                 ),
-              ),
-              ChoiceChip(
-                label: Text('All (${widget.totalCount})'),
-                selected: widget.priorityFilter == _PriorityFilter.all,
-                visualDensity: VisualDensity.compact,
-                onSelected: (_) =>
-                    widget.onPriorityFilterChanged(_PriorityFilter.all),
-              ),
-              ChoiceChip(
-                avatar: Icon(
-                  Icons.star_rounded,
-                  size: 16,
-                  color: skimColors.defer,
-                ),
-                label: Text('Seeds (P1) (${widget.seedCount})'),
-                selected: widget.priorityFilter == _PriorityFilter.seeds,
-                visualDensity: VisualDensity.compact,
-                onSelected: (_) =>
-                    widget.onPriorityFilterChanged(_PriorityFilter.seeds),
-              ),
-              ChoiceChip(
-                label: Text('Priority 2 (${widget.priority2Count})'),
-                selected: widget.priorityFilter == _PriorityFilter.priority2,
-                visualDensity: VisualDensity.compact,
-                onSelected: (_) =>
-                    widget.onPriorityFilterChanged(_PriorityFilter.priority2),
-              ),
-            ],
-          ),
-          Wrap(
-            spacing: 10,
-            runSpacing: 6,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: <Widget>[
-              SegmentedButton<_IncludedViewMode>(
-                showSelectedIcon: false,
-                style: const ButtonStyle(
-                  visualDensity: VisualDensity.compact,
-                ),
-                segments: const <ButtonSegment<_IncludedViewMode>>[
-                  ButtonSegment<_IncludedViewMode>(
-                    value: _IncludedViewMode.cards,
-                    icon: Icon(Icons.view_agenda_outlined, size: 16),
-                    label: Text('Cards'),
-                  ),
-                  ButtonSegment<_IncludedViewMode>(
-                    value: _IncludedViewMode.table,
-                    icon: Icon(Icons.table_chart_outlined, size: 16),
-                    label: Text('Table'),
-                  ),
-                ],
-                selected: <_IncludedViewMode>{widget.viewMode},
-                onSelectionChanged: (Set<_IncludedViewMode> selection) {
-                  if (selection.isNotEmpty) {
-                    widget.onViewModeChanged(selection.first);
-                  }
-                },
-              ),
-              OutlinedButton.icon(
-                onPressed: () => BatchPdfUploadDialog.show(
-                  context,
-                  area: widget.area,
-                  papers: widget.items,
-                ),
-                icon: const Icon(Icons.upload_file_outlined, size: 17),
-                label: const Text('Batch PDFs'),
-              ),
-              OutlinedButton.icon(
-                onPressed: () => VpnFulltextSyncDialog.show(
-                  context,
-                  area: widget.area,
-                  papers: widget.items,
-                ),
-                icon: Icon(
-                  isNativeVpnFetchSupported
-                      ? Icons.vpn_lock_outlined
-                      : Icons.account_balance_outlined,
-                  size: 17,
-                ),
-                label: Text(
-                  isNativeVpnFetchSupported ? 'Fetch (VPN)' : 'Library access',
-                ),
-              ),
-              FilledButton.tonalIcon(
-                onPressed: _triggering ? null : _analyzeNow,
-                icon: _triggering
-                    ? const SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.auto_awesome_outlined, size: 18),
-                label: Text(_triggering ? 'Triggering...' : label),
               ),
             ],
           ),
@@ -784,23 +1146,49 @@ class _IncludedPaperCard extends StatelessWidget {
     final scheme = theme.colorScheme;
     final skimColors = SkimColors.of(context);
     final work = item.work;
+    final analysis = item.analysis;
     final publishedAt = work?.publishedAt;
-    final published =
-        publishedAt != null ? DateFormat.yMMMd().format(publishedAt) : null;
-    final summary = item.analysis?.mainFindingsSummary;
+    final yearText = publishedAt?.year.toString();
+    final venue = work?.venue?.trim();
+    final summary = analysis?.mainFindingsSummary;
+    final noveltyScore = analysis?.noveltyScore;
+    final failedError = item.analysisStatus == AnalysisStatus.failed
+        ? (analysis?.errorMessage?.trim().isNotEmpty == true
+            ? analysis!.errorMessage!.trim()
+            : 'Analysis failed — open paper to retry.')
+        : null;
     final isSeed = item.isPriority1;
+    final isUpgradeable = item.hasStoredFulltext &&
+        item.analysisDepth == AnalysisDepth.abstractOnly;
     final copyInfo = _copyableIdentifier(work);
     final proxyUri = institutionalSettings.proxyUriForWork(work);
 
     final cardColor = selected
         ? Color.alphaBlend(
-            scheme.primary.withValues(alpha: isDark ? 0.14 : 0.08),
+            scheme.primary.withValues(alpha: isDark ? 0.18 : 0.11),
             skimColors.cardBg,
           )
         : skimColors.cardBg;
 
+    final accentBarColor = selected
+        ? scheme.primary
+        : failedError != null
+            ? skimColors.exclude
+            : isUpgradeable
+                ? skimColors.info
+                : isSeed
+                    ? skimColors.defer.withValues(alpha: isDark ? 0.7 : 0.65)
+                    : Colors.transparent;
+
+    final metaParts = <String>[
+      work?.formattedAuthors ?? 'Unknown authors',
+      if (venue != null && venue.isNotEmpty) venue,
+      if (yearText != null) yearText,
+    ];
+
     return Card(
       color: cardColor,
+      clipBehavior: Clip.antiAlias,
       shape: RoundedRectangleBorder(
         borderRadius: const BorderRadius.all(Radius.circular(14)),
         side: BorderSide(
@@ -811,135 +1199,201 @@ class _IncludedPaperCard extends StatelessWidget {
       child: InkWell(
         borderRadius: const BorderRadius.all(Radius.circular(14)),
         onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.all(14),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+        child: IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: <Widget>[
-                  Expanded(
-                    child: Wrap(
-                      spacing: 6,
-                      runSpacing: 4,
-                      children: <Widget>[
-                        if (isSeed)
-                          StatusPill(
-                            label: 'P1 Seed',
-                            color: skimColors.defer,
-                            icon: Icons.star_rounded,
-                            compact: true,
-                          )
-                        else
-                          StatusPill(
-                            label: 'P2',
-                            color: skimColors.neutral,
-                            compact: true,
+              Container(
+                width: selected ? 4.5 : 3.0,
+                color: accentBarColor,
+              ),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 13, 14, 13),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: <Widget>[
+                          Expanded(
+                            child: Wrap(
+                              spacing: 6,
+                              runSpacing: 4,
+                              children: <Widget>[
+                                if (isSeed)
+                                  StatusPill(
+                                    label: 'P1 Seed',
+                                    color: skimColors.defer,
+                                    icon: Icons.star_rounded,
+                                    compact: true,
+                                  )
+                                else
+                                  StatusPill(
+                                    label: 'P2',
+                                    color: skimColors.neutral,
+                                    compact: true,
+                                  ),
+                                AnalysisStatusBadge(
+                                  status: item.analysisStatus,
+                                ),
+                                AnalysisDepthBadge(
+                                  depth: item.analysisDepth,
+                                  hasStoredFulltext: item.hasStoredFulltext,
+                                ),
+                                if (noveltyScore != null)
+                                  ScoreBadge(
+                                    label: 'Novelty',
+                                    score: noveltyScore,
+                                  ),
+                              ],
+                            ),
                           ),
-                        AnalysisStatusBadge(status: item.analysisStatus),
-                        AnalysisDepthBadge(
-                          depth: item.analysisDepth,
-                          hasStoredFulltext: item.hasStoredFulltext,
+                          if (proxyUri != null)
+                            IconButton(
+                              tooltip: institutionalSettings.openButtonLabel,
+                              visualDensity: VisualDensity.compact,
+                              constraints: const BoxConstraints(
+                                minWidth: 30,
+                                minHeight: 30,
+                              ),
+                              padding: EdgeInsets.zero,
+                              onPressed: () =>
+                                  _openExternalUri(context, proxyUri),
+                              icon: Icon(
+                                Icons.account_balance_outlined,
+                                size: 17,
+                                color: skimColors.subtleText,
+                              ),
+                            ),
+                          if (copyInfo != null)
+                            IconButton(
+                              tooltip: 'Copy ${copyInfo.label}',
+                              visualDensity: VisualDensity.compact,
+                              constraints: const BoxConstraints(
+                                minWidth: 30,
+                                minHeight: 30,
+                              ),
+                              padding: EdgeInsets.zero,
+                              onPressed: () => _copyToClipboard(
+                                context,
+                                value: copyInfo.value,
+                                label: copyInfo.label,
+                              ),
+                              icon: Icon(
+                                Icons.link_rounded,
+                                size: 18,
+                                color: skimColors.subtleText,
+                              ),
+                            ),
+                          IconButton(
+                            tooltip: isSeed
+                                ? 'Seed (Priority 1) — click to move to Priority 2'
+                                : 'Promote to Seed (Priority 1)',
+                            visualDensity: VisualDensity.compact,
+                            constraints: const BoxConstraints(
+                              minWidth: 30,
+                              minHeight: 30,
+                            ),
+                            padding: EdgeInsets.zero,
+                            onPressed:
+                                isTogglingPriority ? null : onTogglePriority,
+                            icon: isTogglingPriority
+                                ? const SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : Icon(
+                                    isSeed
+                                        ? Icons.star_rounded
+                                        : Icons.star_border_rounded,
+                                    size: 20,
+                                    color: isSeed
+                                        ? skimColors.defer
+                                        : skimColors.subtleText,
+                                  ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        work?.title ?? 'Untitled paper',
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w700,
+                          color: selected
+                              ? (isDark ? scheme.onSurface : scheme.primary)
+                              : theme.colorScheme.onSurface,
+                        ),
+                        maxLines: 3,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        metaParts.join('  ·  '),
+                        style: theme.textTheme.bodySmall,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      if (failedError != null) ...<Widget>[
+                        const SizedBox(height: 8),
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: skimColors.exclude.withValues(
+                              alpha: isDark ? 0.16 : 0.09,
+                            ),
+                            borderRadius: const BorderRadius.all(
+                              Radius.circular(8),
+                            ),
+                            border: Border.all(
+                              color: skimColors.exclude.withValues(alpha: 0.35),
+                            ),
+                          ),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              Icon(
+                                Icons.error_outline,
+                                size: 14,
+                                color: skimColors.exclude,
+                              ),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  failedError,
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: skimColors.exclude,
+                                  ),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ] else if (summary != null &&
+                          summary.isNotEmpty) ...<Widget>[
+                        const SizedBox(height: 8),
+                        Text(
+                          summary,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: skimColors.subtleText,
+                          ),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
                         ),
                       ],
-                    ),
+                    ],
                   ),
-                  if (proxyUri != null)
-                    IconButton(
-                      tooltip: institutionalSettings.openButtonLabel,
-                      visualDensity: VisualDensity.compact,
-                      constraints: const BoxConstraints(
-                        minWidth: 30,
-                        minHeight: 30,
-                      ),
-                      padding: EdgeInsets.zero,
-                      onPressed: () => _openExternalUri(context, proxyUri),
-                      icon: Icon(
-                        Icons.account_balance_outlined,
-                        size: 17,
-                        color: skimColors.subtleText,
-                      ),
-                    ),
-                  if (copyInfo != null)
-                    IconButton(
-                      tooltip: 'Copy ${copyInfo.label}',
-                      visualDensity: VisualDensity.compact,
-                      constraints: const BoxConstraints(
-                        minWidth: 30,
-                        minHeight: 30,
-                      ),
-                      padding: EdgeInsets.zero,
-                      onPressed: () => _copyToClipboard(
-                        context,
-                        value: copyInfo.value,
-                        label: copyInfo.label,
-                      ),
-                      icon: Icon(
-                        Icons.link_rounded,
-                        size: 18,
-                        color: skimColors.subtleText,
-                      ),
-                    ),
-                  IconButton(
-                    tooltip: isSeed
-                        ? 'Seed (Priority 1) — click to move to Priority 2'
-                        : 'Promote to Seed (Priority 1)',
-                    visualDensity: VisualDensity.compact,
-                    constraints: const BoxConstraints(
-                      minWidth: 30,
-                      minHeight: 30,
-                    ),
-                    padding: EdgeInsets.zero,
-                    onPressed: isTogglingPriority ? null : onTogglePriority,
-                    icon: isTogglingPriority
-                        ? const SizedBox(
-                            width: 14,
-                            height: 14,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : Icon(
-                            isSeed
-                                ? Icons.star_rounded
-                                : Icons.star_border_rounded,
-                            size: 20,
-                            color: isSeed
-                                ? skimColors.defer
-                                : skimColors.subtleText,
-                          ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Text(
-                work?.title ?? 'Untitled paper',
-                style: theme.textTheme.titleSmall?.copyWith(
-                  fontWeight: FontWeight.w700,
                 ),
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
               ),
-              const SizedBox(height: 4),
-              Text(
-                <String>[
-                  work?.formattedAuthors ?? 'Unknown authors',
-                  if (published != null) published,
-                ].join('  ·  '),
-                style: theme.textTheme.bodySmall,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-              if (summary != null && summary.isNotEmpty) ...<Widget>[
-                const SizedBox(height: 8),
-                Text(
-                  summary,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: skimColors.subtleText,
-                  ),
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ],
             ],
           ),
         ),
@@ -1378,7 +1832,7 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
   }) {
     final work = paper.work;
     final publishedAt = work?.publishedAt;
-    final yearText = publishedAt != null ? publishedAt.year.toString() : null;
+    final yearText = publishedAt?.year.toString();
     final isSeed = paper.isPriority1;
     final isToggling =
         widget.togglingCandidateIds.contains(paper.candidate.id);

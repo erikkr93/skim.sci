@@ -8,7 +8,6 @@ import '../models/skim_models.dart';
 import '../providers/skim_providers.dart';
 import '../theme/skim_theme.dart';
 import '../utils/pdf_doi_matcher.dart';
-import 'analysis_options_dialog.dart';
 import 'status_badges.dart';
 
 enum _BatchUploadState { idle, uploading, uploaded, failed }
@@ -400,41 +399,37 @@ class _BatchPdfUploadDialogState extends ConsumerState<BatchPdfUploadDialog> {
     final uploadedCount = _uploadedCount;
     if (uploadedCount == 0) return;
 
-    final seedWorkIds = widget.papers
-        .where((IncludedPaperItem p) => p.isPriority1)
-        .map((IncludedPaperItem p) => p.workId)
+    final uploadedWorkIds = _rows
+        .where(
+          (_BatchPdfRow r) =>
+              r.uploadState == _BatchUploadState.uploaded &&
+              r.selectedWorkId != null,
+        )
+        .map((_BatchPdfRow r) => r.selectedWorkId!)
+        .toSet()
         .toList();
-    final allWorkIds =
-        widget.papers.map((IncludedPaperItem p) => p.workId).toList();
-
-    final options = await AnalysisOptionsDialog.show(
-      context,
-      areaName: widget.area.name,
-      queuedCount: uploadedCount,
-      seedCount: seedWorkIds.length,
-      totalCount: widget.papers.length,
-    );
-    if (options == null || !mounted) return;
 
     setState(() => _triggeringAnalysis = true);
     try {
       final repo = ref.read(skimRepositoryProvider);
-      if (options.scope == AnalysisScopeOption.seedsOnly) {
+      if (uploadedWorkIds.isNotEmpty) {
         await repo.queuePapersForReanalysis(
           areaId: widget.area.id,
-          workIds: seedWorkIds,
-        );
-      } else if (options.scope == AnalysisScopeOption.allIncluded) {
-        await repo.queuePapersForReanalysis(
-          areaId: widget.area.id,
-          workIds: allWorkIds,
+          workIds: uploadedWorkIds,
         );
       }
-      await repo.triggerPipeline(
+      final dispatch = await repo.triggerPipeline(
         mode: 'analyze',
         areaId: widget.area.id,
-        modelOverride: options.modelOverride,
       );
+      ref.read(pipelineActivityProvider.notifier).recordLaunch(
+            areaId: widget.area.id,
+            areaName: widget.area.name,
+            mode: 'analyze',
+            label:
+                '$uploadedCount upgraded PDF${uploadedCount == 1 ? '' : 's'}',
+            dispatchResponse: dispatch,
+          );
       if (!mounted) return;
       ref.invalidate(includedPapersProvider(widget.area.id));
       final messenger = ScaffoldMessenger.of(context);
@@ -442,8 +437,9 @@ class _BatchPdfUploadDialogState extends ConsumerState<BatchPdfUploadDialog> {
       messenger.showSnackBar(
         SnackBar(
           content: Text(
-            'Deep analysis triggered for "${widget.area.name}" — '
-            'results will appear in ~1–2 minutes.',
+            'Full-text analysis triggered for $uploadedCount upgraded '
+            'paper${uploadedCount == 1 ? '' : 's'} in "${widget.area.name}" — '
+            'results will update automatically.',
           ),
         ),
       );
@@ -670,6 +666,42 @@ class _BatchPdfUploadDialogState extends ConsumerState<BatchPdfUploadDialog> {
                     ],
                   ),
                 ],
+                if (uploadedCount > 0 && !_uploading) ...<Widget>[
+                  const SizedBox(height: 10),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: skimColors.include.withValues(alpha: 0.1),
+                      borderRadius: const BorderRadius.all(Radius.circular(10)),
+                      border: Border.all(
+                        color: skimColors.include.withValues(alpha: 0.35),
+                      ),
+                    ),
+                    child: Row(
+                      children: <Widget>[
+                        Icon(
+                          Icons.task_alt_rounded,
+                          size: 18,
+                          color: skimColors.include,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            '$uploadedCount full text${uploadedCount == 1 ? '' : 's'} uploaded and queued — ready to upgrade summaries from abstract-only to full text.',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: scheme.onSurface,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 if (_statusNote != null) ...<Widget>[
                   const SizedBox(height: 10),
                   Text(
@@ -765,7 +797,7 @@ class _BatchPdfUploadDialogState extends ConsumerState<BatchPdfUploadDialog> {
               label: Text(
                 _triggeringAnalysis
                     ? 'Triggering...'
-                    : 'Analyze uploaded papers now',
+                    : 'Analyze upgraded papers now',
               ),
             ),
           FilledButton.icon(

@@ -8,7 +8,6 @@ import '../providers/skim_providers.dart';
 import '../screens/llm_settings_screen.dart';
 import '../theme/skim_theme.dart';
 import '../utils/vpn_fulltext_fetcher.dart';
-import 'analysis_options_dialog.dart';
 import 'batch_pdf_upload_dialog.dart';
 import 'status_badges.dart';
 
@@ -412,41 +411,33 @@ class _VpnFulltextSyncDialogState extends ConsumerState<VpnFulltextSyncDialog> {
   Future<void> _analyzeFetchedNow() async {
     if (_triggeringAnalysis || _running || _fetchedCount == 0) return;
 
-    final seedWorkIds = widget.papers
-        .where((IncludedPaperItem p) => p.isPriority1)
-        .map((IncludedPaperItem p) => p.workId)
+    final fetchedWorkIds = _rows
+        .where((_VpnTargetRow r) => r.state == _VpnRowState.uploaded)
+        .map((_VpnTargetRow r) => r.item.workId)
+        .toSet()
         .toList();
-    final allWorkIds =
-        widget.papers.map((IncludedPaperItem p) => p.workId).toList();
-
-    final options = await AnalysisOptionsDialog.show(
-      context,
-      areaName: widget.area.name,
-      queuedCount: _fetchedCount,
-      seedCount: seedWorkIds.length,
-      totalCount: widget.papers.length,
-    );
-    if (options == null || !mounted) return;
 
     setState(() => _triggeringAnalysis = true);
     try {
       final repo = ref.read(skimRepositoryProvider);
-      if (options.scope == AnalysisScopeOption.seedsOnly) {
+      if (fetchedWorkIds.isNotEmpty) {
         await repo.queuePapersForReanalysis(
           areaId: widget.area.id,
-          workIds: seedWorkIds,
-        );
-      } else if (options.scope == AnalysisScopeOption.allIncluded) {
-        await repo.queuePapersForReanalysis(
-          areaId: widget.area.id,
-          workIds: allWorkIds,
+          workIds: fetchedWorkIds,
         );
       }
-      await repo.triggerPipeline(
+      final dispatch = await repo.triggerPipeline(
         mode: 'analyze',
         areaId: widget.area.id,
-        modelOverride: options.modelOverride,
       );
+      ref.read(pipelineActivityProvider.notifier).recordLaunch(
+            areaId: widget.area.id,
+            areaName: widget.area.name,
+            mode: 'analyze',
+            label:
+                '$_fetchedCount fetched full text${_fetchedCount == 1 ? '' : 's'}',
+            dispatchResponse: dispatch,
+          );
       if (!mounted) return;
       ref.invalidate(includedPapersProvider(widget.area.id));
       final messenger = ScaffoldMessenger.of(context);
@@ -454,8 +445,9 @@ class _VpnFulltextSyncDialogState extends ConsumerState<VpnFulltextSyncDialog> {
       messenger.showSnackBar(
         SnackBar(
           content: Text(
-            'Deep analysis triggered for "${widget.area.name}" — '
-            'results will appear in ~1–2 minutes.',
+            'Full-text analysis triggered for $_fetchedCount upgraded '
+            'paper${_fetchedCount == 1 ? '' : 's'} in "${widget.area.name}" — '
+            'results will update automatically.',
           ),
         ),
       );
@@ -662,6 +654,42 @@ class _VpnFulltextSyncDialogState extends ConsumerState<VpnFulltextSyncDialog> {
                       ),
                   ],
                 ),
+                if (_fetchedCount > 0 && !_running) ...<Widget>[
+                  const SizedBox(height: 8),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: skimColors.include.withValues(alpha: 0.1),
+                      borderRadius: const BorderRadius.all(Radius.circular(10)),
+                      border: Border.all(
+                        color: skimColors.include.withValues(alpha: 0.35),
+                      ),
+                    ),
+                    child: Row(
+                      children: <Widget>[
+                        Icon(
+                          Icons.task_alt_rounded,
+                          size: 18,
+                          color: skimColors.include,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            '$_fetchedCount full text${_fetchedCount == 1 ? '' : 's'} saved — ready to upgrade summaries from abstract-only to full text.',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: scheme.onSurface,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 if (awaitingReanalysisCount > 0) ...<Widget>[
                   const SizedBox(height: 8),
                   Container(
@@ -945,7 +973,7 @@ class _VpnFulltextSyncDialogState extends ConsumerState<VpnFulltextSyncDialog> {
               label: Text(
                 _triggeringAnalysis
                     ? 'Triggering...'
-                    : 'Analyze $_fetchedCount fetched paper${_fetchedCount == 1 ? '' : 's'} now',
+                    : 'Analyze upgraded papers now',
               ),
             ),
           FilledButton.icon(
