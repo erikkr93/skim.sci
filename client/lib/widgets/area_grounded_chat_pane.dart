@@ -509,7 +509,7 @@ class _AreaGroundedChatPaneState extends ConsumerState<AreaGroundedChatPane> {
                             ],
                           ),
                         ),
-                      if (hasLocalModelOverride) ...<Widget>[
+                      if (hasLocalModelOverride) ...<PopupMenuEntry<String>>[
                         const PopupMenuDivider(),
                         PopupMenuItem<String>(
                           value: _kResetModelSentinel,
