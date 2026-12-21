@@ -264,6 +264,55 @@ void main() {
       expect(settings.proxyUriForWork(alreadyProxied), isNull);
     });
 
+    test('skips open-access preprint DOIs and bioRxiv/medRxiv hosts', () {
+      const settings = InstitutionalAccessSettings();
+      final biorxivLegacy = Work(
+        id: 'w-bx1',
+        title: 'bioRxiv 10.1101',
+        doi: '10.1101/2024.08.27.609848',
+        createdAt: now,
+        updatedAt: now,
+      );
+      final biorxivNew = Work(
+        id: 'w-bx2',
+        title: 'bioRxiv 10.64898',
+        doi: '10.64898/2026.08.12.744350',
+        createdAt: now,
+        updatedAt: now,
+      );
+      final arxivDoi = Work(
+        id: 'w-ax-doi',
+        title: 'arXiv DOI',
+        doi: '10.48550/arXiv.2612.01234',
+        createdAt: now,
+        updatedAt: now,
+      );
+      final biorxivUrl = Work(
+        id: 'w-bx-url',
+        title: 'bioRxiv URL only',
+        oaUrl: 'https://www.biorxiv.org/content/10.64898/2026.08.12.744350v1.full.pdf',
+        createdAt: now,
+        updatedAt: now,
+      );
+      final elsevierWork = Work(
+        id: 'w-els',
+        title: 'Elsevier Article',
+        doi: '10.1016/j.cell.2026.01.001',
+        createdAt: now,
+        updatedAt: now,
+      );
+
+      expect(settings.proxyUriForWork(biorxivLegacy), isNull);
+      expect(settings.proxyUriForWork(biorxivNew), isNull);
+      expect(settings.proxyUriForWork(arxivDoi), isNull);
+      expect(settings.proxyUriForWork(biorxivUrl), isNull);
+      expect(
+        settings.proxyUriForWork(elsevierWork).toString(),
+        'https://proxy.lib.chalmers.se/login?url='
+        '${Uri.encodeComponent('https://doi.org/10.1016/j.cell.2026.01.001')}',
+      );
+    });
+
     test('returns null when disabled and supports prefix without url=', () {
       final work = Work(
         id: 'w4',

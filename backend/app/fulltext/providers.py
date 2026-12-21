@@ -23,6 +23,11 @@ logger = logging.getLogger(__name__)
 
 EUROPE_PMC_SEARCH_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
 EUROPE_PMC_FULLTEXT_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML"
+EUROPE_PMC_PPR_FULLTEXT_URL = (
+    "https://www.ebi.ac.uk/europepmc/webservices/rest/PPR/{ppr_id}/fullTextXML"
+)
+EUROPE_PMC_BOOK_XML_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/{doc_id}/bookXML"
+BIORXIV_DETAILS_URL = "https://api.biorxiv.org/details/{server}/{doi}/na/json"
 ARXIV_PDF_URL = "https://arxiv.org/pdf/{arxiv_id}.pdf"
 UNPAYWALL_API_URL = "https://api.unpaywall.org/v2/{doi}"
 ELSEVIER_ARTICLE_URL = "https://api.elsevier.com/content/article/doi/{doi}"
@@ -178,8 +183,16 @@ def _render_section_blocks(elem: ET.Element, depth: int, blocks: list[str]) -> N
             _render_section_blocks(child, depth, blocks)
 
 
+_BIORXIV_DOI_RE = re.compile(r"(10\.(?:1101|64898)/[^\s?#]+)", re.IGNORECASE)
+_BIORXIV_VERSION_SUFFIX_RE = re.compile(r"(?:v\d+)?(?:\.full(?:\.pdf)?)?$", re.IGNORECASE)
+
+
 def parse_jats_xml_to_markdown(xml_text: str) -> str:
-    """Parse Europe PMC JATS full-text XML into clean structured Markdown."""
+    """Parse Europe PMC / bioRxiv JATS or book full-text XML into clean Markdown.
+
+    Returns an empty string when no non-empty <body> or <book-body> prose exists,
+    so metadata-only XML is never mistaken for full text.
+    """
     if not xml_text or not xml_text.strip():
         return ""
 
@@ -189,9 +202,38 @@ def parse_jats_xml_to_markdown(xml_text: str) -> str:
         logger.warning("Failed to parse Europe PMC JATS XML", exc_info=True)
         return ""
 
+    body_elem = next(
+        (el for el in root.iter() if _local_tag(el.tag) in {"body", "book-body"}),
+        None,
+    )
+    if body_elem is None:
+        return ""
+
+    body_blocks: list[str] = []
+    _render_section_blocks(body_elem, 2, body_blocks)
+    if not body_blocks:
+        return ""
+
     blocks: list[str] = []
 
-    title_elem = next((el for el in root.iter() if _local_tag(el.tag) == "article-title"), None)
+    title_elem = next(
+        (el for el in root.iter() if _local_tag(el.tag) == "article-title"),
+        None,
+    )
+    if title_elem is None:
+        title_elem = next(
+            (el for el in root.iter() if _local_tag(el.tag) == "book-title"),
+            None,
+        )
+    if title_elem is None:
+        for container in root.iter():
+            if _local_tag(container.tag) in {"title-group", "book-part-meta", "book-title-group"}:
+                title_elem = next(
+                    (el for el in container.iter() if _local_tag(el.tag) == "title"),
+                    None,
+                )
+                if title_elem is not None:
+                    break
     if title_elem is not None:
         title = _normalize_ws(_extract_inline_text(title_elem))
         if title:
@@ -206,14 +248,11 @@ def parse_jats_xml_to_markdown(xml_text: str) -> str:
             blocks.append("## Abstract")
             blocks.extend(abstract_blocks)
 
-    body_elem = next((el for el in root.iter() if _local_tag(el.tag) == "body"), None)
-    if body_elem is not None:
-        _render_section_blocks(body_elem, 2, blocks)
-
+    blocks.extend(body_blocks)
     return "\n\n".join(blocks).strip()
 
 
-def _normalize_pmcid(value: Any) -> str | None:
+def _normalize_epmc_id(value: Any, *, allow_bare_pmc_digits: bool = False) -> str | None:
     if not isinstance(value, str):
         return None
     cleaned = value.strip().upper()
@@ -221,9 +260,67 @@ def _normalize_pmcid(value: Any) -> str | None:
         return None
     if cleaned.startswith("PMC") and cleaned[3:].isdigit():
         return cleaned
-    if cleaned.isdigit():
+    if cleaned.startswith("PPR") and cleaned[3:].isdigit():
+        return cleaned
+    if allow_bare_pmc_digits and cleaned.isdigit():
         return f"PMC{cleaned}"
     return None
+
+
+def _normalize_pmcid(value: Any) -> str | None:
+    return _normalize_epmc_id(value, allow_bare_pmc_digits=True)
+
+
+def _text_looks_like_html(text: str) -> bool:
+    prefix = text.lstrip()[:64].lower()
+    return prefix.startswith(("<!doctype html", "<html"))
+
+
+def _extract_biorxiv_doi_from_text(raw: Any) -> str | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    match = _BIORXIV_DOI_RE.search(raw.strip())
+    if not match:
+        return None
+    doi = _BIORXIV_VERSION_SUFFIX_RE.sub("", match.group(1)).rstrip(".,;/)")
+    return doi or None
+
+
+def _detect_biorxiv_target(work: dict[str, Any]) -> tuple[str, list[str]] | None:
+    """Return (clean_preprint_doi, ordered_servers) for bioRxiv/medRxiv works."""
+    doi = _normalize_doi(work.get("doi"))
+    oa_url = work.get("oa_url")
+    venue = str(work.get("venue") or "").lower()
+    metadata = work.get("metadata") if isinstance(work.get("metadata"), dict) else {}
+    server_meta = str(metadata.get("server") or "").lower()
+    oa_lower = str(oa_url or "").lower()
+
+    is_biorxiv_prefix = bool(
+        doi and (doi.lower().startswith("10.1101/") or doi.lower().startswith("10.64898/"))
+    )
+    mentions_server = (
+        "biorxiv" in venue
+        or "medrxiv" in venue
+        or "biorxiv.org" in oa_lower
+        or "medrxiv.org" in oa_lower
+        or server_meta in {"biorxiv", "medrxiv"}
+    )
+    if not is_biorxiv_prefix and not mentions_server:
+        return None
+
+    clean_doi: str | None = None
+    if doi and (doi.lower().startswith("10.1101/") or doi.lower().startswith("10.64898/")):
+        clean_doi = _BIORXIV_VERSION_SUFFIX_RE.sub("", doi).rstrip("/")
+    if not clean_doi:
+        clean_doi = _extract_biorxiv_doi_from_text(oa_url)
+    if not clean_doi:
+        return None
+
+    is_medrxiv = (
+        "medrxiv" in venue or "medrxiv.org" in oa_lower or server_meta == "medrxiv"
+    )
+    ordered_servers = ["medrxiv", "biorxiv"] if is_medrxiv else ["biorxiv", "medrxiv"]
+    return clean_doi, ordered_servers
 
 
 def _normalize_arxiv_id(value: Any) -> str | None:
@@ -337,7 +434,7 @@ class StorageUploadProvider(FullTextProvider):
 
 
 class EuropePmcXmlProvider(FullTextProvider):
-    """Fetches open-access JATS full-text XML from Europe PMC."""
+    """Fetches open-access JATS/book full-text XML from Europe PMC (PMC and PPR preprints)."""
 
     name = "epmc_xml"
 
@@ -352,65 +449,247 @@ class EuropePmcXmlProvider(FullTextProvider):
         with httpx.Client(timeout=self.timeout, follow_redirects=True) as owned_client:
             return owned_client.get(url, params=params, headers=headers, follow_redirects=True)
 
-    def _resolve_pmcid(self, work: dict[str, Any]) -> str | None:
+    def _resolve_epmc_candidates(self, work: dict[str, Any]) -> tuple[list[str], list[str]]:
         metadata = work.get("metadata")
+        cached_ids: list[str] = []
         if isinstance(metadata, dict):
             for key in ("pmcid", "pmc_id", "PMCID"):
-                pmcid = _normalize_pmcid(metadata.get(key))
-                if pmcid:
-                    return pmcid
+                cid = _normalize_epmc_id(metadata.get(key), allow_bare_pmc_digits=True)
+                if cid and cid not in cached_ids:
+                    cached_ids.append(cid)
+            for key in ("epmc_id", "ppr_id", "preprint_id"):
+                cid = _normalize_epmc_id(metadata.get(key), allow_bare_pmc_digits=False)
+                if cid and cid not in cached_ids:
+                    cached_ids.append(cid)
+        if cached_ids:
+            return cached_ids, []
 
+        queries: list[str] = []
         pmid = work.get("pmid")
-        doi = work.get("doi")
         if isinstance(pmid, str) and pmid.strip():
-            query = f"EXT_ID:{pmid.strip()} AND SRC:MED"
-        elif isinstance(doi, str) and doi.strip():
-            query = f'DOI:"{doi.strip()}"'
-        else:
-            return None
+            queries.append(f"EXT_ID:{pmid.strip()} AND SRC:MED")
+        clean_doi = _normalize_doi(work.get("doi"))
+        if clean_doi:
+            queries.append(f'DOI:"{clean_doi}"')
+        if not queries:
+            return [], []
 
-        try:
-            resp = self._get(
-                EUROPE_PMC_SEARCH_URL,
-                params={"query": query, "format": "json", "pageSize": 1},
-            )
-            if resp.status_code != 200:
-                return None
-            payload = resp.json()
-            results = payload.get("resultList", {}).get("result", [])
-            if not results:
-                return None
-            return _normalize_pmcid(results[0].get("pmcid"))
-        except (httpx.HTTPError, ValueError):
-            logger.debug(
-                "Europe PMC PMCID lookup failed for work %s", work.get("id"), exc_info=True
-            )
-            return None
+        candidate_ids: list[str] = []
+        direct_xml_urls: list[str] = []
+        for query in queries:
+            try:
+                resp = self._get(
+                    EUROPE_PMC_SEARCH_URL,
+                    params={"query": query, "format": "json", "resultType": "core", "pageSize": 5},
+                )
+                if resp.status_code != 200:
+                    continue
+                payload = resp.json()
+                results = payload.get("resultList", {}).get("result", [])
+            except (httpx.HTTPError, ValueError):
+                logger.debug(
+                    "Europe PMC lookup failed for work %s (%s)",
+                    work.get("id"),
+                    query,
+                    exc_info=True,
+                )
+                continue
+
+            for item in results:
+                if not isinstance(item, dict):
+                    continue
+                pmcid = _normalize_epmc_id(item.get("pmcid"), allow_bare_pmc_digits=True)
+                if pmcid and pmcid not in candidate_ids:
+                    candidate_ids.append(pmcid)
+
+                raw_id = item.get("id")
+                source_code = str(item.get("source") or "").upper()
+                if isinstance(raw_id, str) and (
+                    source_code == "PPR" or raw_id.strip().upper().startswith("PPR")
+                ):
+                    ppr_id = _normalize_epmc_id(raw_id, allow_bare_pmc_digits=False)
+                    if ppr_id and ppr_id not in candidate_ids:
+                        candidate_ids.append(ppr_id)
+
+                url_list = (item.get("fullTextUrlList") or {}).get("fullTextUrl") or []
+                for url_obj in url_list:
+                    if not isinstance(url_obj, dict):
+                        continue
+                    doc_style = str(url_obj.get("documentStyle") or "").lower()
+                    url = url_obj.get("url")
+                    if (
+                        doc_style in {"xml", "jats"}
+                        and isinstance(url, str)
+                        and url.startswith(("http://", "https://"))
+                        and url not in direct_xml_urls
+                    ):
+                        direct_xml_urls.append(url)
+
+            if candidate_ids or direct_xml_urls:
+                break
+
+        return candidate_ids, direct_xml_urls
+
+    def _resolve_pmcid(self, work: dict[str, Any]) -> str | None:
+        ids, _ = self._resolve_epmc_candidates(work)
+        return ids[0] if ids else None
+
+    def _candidate_xml_urls(self, candidate_ids: list[str], direct_xml_urls: list[str]) -> list[str]:
+        urls: list[str] = []
+        for cid in candidate_ids:
+            if cid.startswith("PMC"):
+                candidates = [EUROPE_PMC_FULLTEXT_URL.format(pmcid=cid)]
+            elif cid.startswith("PPR"):
+                candidates = [
+                    EUROPE_PMC_FULLTEXT_URL.format(pmcid=cid),
+                    EUROPE_PMC_PPR_FULLTEXT_URL.format(ppr_id=cid),
+                    EUROPE_PMC_BOOK_XML_URL.format(doc_id=cid),
+                ]
+            else:
+                candidates = []
+            for url in candidates:
+                if url not in urls:
+                    urls.append(url)
+        for url in direct_xml_urls:
+            if url not in urls:
+                urls.append(url)
+        return urls
 
     def fetch(self, work: dict[str, Any], repo: Any) -> FullTextResult | None:
-        pmcid = self._resolve_pmcid(work)
-        if not pmcid:
+        candidate_ids, direct_xml_urls = self._resolve_epmc_candidates(work)
+        xml_urls = self._candidate_xml_urls(candidate_ids, direct_xml_urls)
+        if not xml_urls:
             return None
 
-        url = EUROPE_PMC_FULLTEXT_URL.format(pmcid=pmcid)
-        try:
-            resp = self._get(url)
-        except httpx.HTTPError:
-            logger.warning("Europe PMC fullTextXML request failed for %s", pmcid, exc_info=True)
+        for url in xml_urls:
+            try:
+                resp = self._get(url)
+            except httpx.HTTPError:
+                logger.warning("Europe PMC fullTextXML request failed for %s", url, exc_info=True)
+                continue
+
+            if resp.status_code != 200 or not resp.text or _text_looks_like_html(resp.text):
+                continue
+
+            markdown = parse_jats_xml_to_markdown(resp.text)
+            if markdown:
+                return FullTextResult(
+                    source="epmc_xml",
+                    text=markdown,
+                    mime_type="text/markdown",
+                )
+
+        return None
+
+
+class BioRxivPreprintProvider(FullTextProvider):
+    """Fetches bioRxiv / medRxiv full text via the official api.biorxiv.org details API."""
+
+    name = "biorxiv_api"
+
+    def __init__(
+        self,
+        timeout: float = 30.0,
+        max_bytes: int = MAX_PDF_BYTES,
+        client: httpx.Client | None = None,
+    ) -> None:
+        self.timeout = timeout
+        self.max_bytes = max_bytes
+        self._client = client
+
+    def _get(self, url: str, *, accept: str = "*/*") -> httpx.Response:
+        headers = {"User-Agent": USER_AGENT, "Accept": accept}
+        if self._client is not None:
+            return self._client.get(url, headers=headers, follow_redirects=True)
+        with httpx.Client(timeout=self.timeout, follow_redirects=True) as owned_client:
+            return owned_client.get(url, headers=headers, follow_redirects=True)
+
+    def fetch(self, work: dict[str, Any], repo: Any) -> FullTextResult | None:
+        target = _detect_biorxiv_target(work)
+        if target is None:
+            return None
+        clean_doi, ordered_servers = target
+        slash_safe_doi = quote(clean_doi, safe="/")
+
+        matched_server: str | None = None
+        latest: dict[str, Any] | None = None
+        for server in ordered_servers:
+            details_url = BIORXIV_DETAILS_URL.format(server=server, doi=slash_safe_doi)
+            try:
+                resp = self._get(details_url, accept="application/json")
+            except httpx.HTTPError:
+                logger.debug("bioRxiv details lookup failed for %s", details_url, exc_info=True)
+                continue
+            if resp.status_code != 200:
+                continue
+            try:
+                payload = resp.json()
+            except ValueError:
+                continue
+            collection = payload.get("collection") if isinstance(payload, dict) else None
+            if isinstance(collection, list) and collection and isinstance(collection[-1], dict):
+                matched_server = server
+                latest = collection[-1]
+                break
+
+        if not matched_server or latest is None:
             return None
 
-        if resp.status_code != 200 or not resp.text:
-            return None
+        # Step A: Official jatsxml URL from api.biorxiv.org details payload
+        jats_url = latest.get("jatsxml")
+        if isinstance(jats_url, str) and jats_url.strip().startswith(("http://", "https://")):
+            try:
+                xml_resp = self._get(
+                    jats_url.strip(), accept="application/xml, text/xml;q=0.9, */*;q=0.5"
+                )
+                if (
+                    xml_resp.status_code == 200
+                    and xml_resp.text
+                    and not _text_looks_like_html(xml_resp.text)
+                ):
+                    markdown = parse_jats_xml_to_markdown(xml_resp.text)
+                    if markdown:
+                        return FullTextResult(
+                            source="oa_pdf",
+                            text=markdown,
+                            mime_type="text/markdown",
+                        )
+            except httpx.HTTPError:
+                logger.debug("bioRxiv jatsxml fetch failed for %s", jats_url, exc_info=True)
 
-        markdown = parse_jats_xml_to_markdown(resp.text)
-        if not markdown:
-            return None
+        # Step B: If published in a peer-reviewed journal, try Europe PMC for the journal DOI
+        published_doi = _normalize_doi(latest.get("published"))
+        if (
+            published_doi
+            and published_doi.startswith("10.")
+            and published_doi.lower() != clean_doi.lower()
+        ):
+            epmc_result = EuropePmcXmlProvider(timeout=self.timeout, client=self._client).fetch(
+                {"id": work.get("id"), "doi": published_doi},
+                repo,
+            )
+            if epmc_result is not None:
+                return epmc_result
 
-        return FullTextResult(
-            source="epmc_xml",
-            text=markdown,
-            mime_type="text/markdown",
+        # Step C: Versioned .full.pdf URL fallback
+        raw_version = str(latest.get("version") or "1").strip().lstrip("vV")
+        version = raw_version if raw_version.isdigit() else "1"
+        pdf_url = f"https://www.{matched_server}.org/content/{slash_safe_doi}v{version}.full.pdf"
+        pdf_bytes = _download_pdf_bytes(
+            pdf_url,
+            client=self._client,
+            timeout=self.timeout,
+            max_bytes=self.max_bytes,
         )
+        if pdf_bytes:
+            return FullTextResult(
+                source="oa_pdf",
+                text=extract_pdf_markdown(pdf_bytes),
+                pdf_bytes=pdf_bytes,
+                mime_type="application/pdf",
+            )
+
+        return None
 
 
 class ArxivSourceProvider(FullTextProvider):

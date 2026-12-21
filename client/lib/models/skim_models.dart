@@ -1349,6 +1349,12 @@ class InstitutionalAccessSettings {
           )
           .trim();
       if (cleanDoi.isNotEmpty) {
+        final lowerDoi = cleanDoi.toLowerCase();
+        if (lowerDoi.startsWith('10.1101/') ||
+            lowerDoi.startsWith('10.64898/') ||
+            lowerDoi.startsWith('10.48550/')) {
+          return null;
+        }
         target = 'https://doi.org/$cleanDoi';
       }
     }
@@ -1357,7 +1363,12 @@ class InstitutionalAccessSettings {
       final primary = work.primaryUrl;
       if (primary == null) return null;
       final host = primary.host.toLowerCase();
-      if (host == 'arxiv.org' || host.endsWith('.arxiv.org')) {
+      if (host == 'arxiv.org' ||
+          host.endsWith('.arxiv.org') ||
+          host == 'biorxiv.org' ||
+          host.endsWith('.biorxiv.org') ||
+          host == 'medrxiv.org' ||
+          host.endsWith('.medrxiv.org')) {
         return null;
       }
       if (proxyHost.isNotEmpty &&

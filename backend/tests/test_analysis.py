@@ -308,6 +308,7 @@ def test_default_cascade_priority_order() -> None:
         "storage_upload",
         "epmc_xml",
         "arxiv_src",
+        "biorxiv_api",
         "oa_pdf",
         "bibsam_institutional",
     ]

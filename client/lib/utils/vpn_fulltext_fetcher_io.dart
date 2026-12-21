@@ -159,7 +159,7 @@ String _extractBodyMarkdownFromXml(String xml, {required bool isElsevier}) {
     bodyXml = ceSectionsMatch.group(1) ?? '';
   } else {
     final jatsBodyMatch = RegExp(
-      r'<body[^>]*>([\s\S]*?)</body>',
+      r'<(?:book-)?body[^>]*>([\s\S]*?)</(?:book-)?body>',
       caseSensitive: false,
     ).firstMatch(xml);
     if (jatsBodyMatch != null) {
@@ -545,39 +545,257 @@ Future<VpnFetchOutcome> fetchWorkFulltextOverVpn({
       }
     }
 
-    // 5. EuropePMC JATS XML when PMCID is known
-    final pmcid = work.metadata['pmcid']?.toString().trim() ?? '';
-    if (pmcid.isNotEmpty && pmcid.toUpperCase().startsWith('PMC')) {
-      final epmcUri = Uri.parse(
-        'https://www.ebi.ac.uk/europepmc/webservices/rest/${Uri.encodeComponent(pmcid)}/fullTextXML',
-      );
-      final resp = await _getWithHostScopedCredentials(
-        client,
-        initialUri: epmcUri,
-        accept: 'application/xml, text/xml',
-        credentials: credentials,
-      );
-      if (resp.error == null && resp.statusCode >= 200 && resp.statusCode < 300) {
-        if (_isHtmlPayload(resp.contentType, resp.bytes)) {
-          attempts.add('EuropePMC: returned HTML instead of XML');
-        } else {
-          final xml = utf8.decode(resp.bytes, allowMalformed: true);
-          final md = _extractBodyMarkdownFromXml(xml, isElsevier: false);
-          if (md.isNotEmpty) {
-            final fullMd = '# ${work.title}\n\n$md';
-            return VpnFetchOutcome(
-              workId: work.id,
-              fetched: true,
-              bytes: Uint8List.fromList(utf8.encode(fullMd)),
-              isPdf: false,
-              source: 'epmc_xml',
-              detail:
-                  'Fetched full-text XML via Europe PMC (${md.length} chars).',
-            );
+    // 5. EuropePMC JATS / book XML (supports both PMC and PPR preprint IDs)
+    Future<VpnFetchOutcome?> tryEuropePmcByDoi(String targetDoi) async {
+      final candidateIds = <String>[];
+      final seenIds = <String>{};
+      void addCandidateId(String? raw) {
+        if (raw == null) return;
+        final upper = raw.trim().toUpperCase();
+        if (upper.isEmpty) return;
+        if (RegExp(r'^(?:PMC|PPR)\d+$').hasMatch(upper) &&
+            seenIds.add(upper)) {
+          candidateIds.add(upper);
+        }
+      }
+
+      if (targetDoi == doi) {
+        addCandidateId(work.metadata['pmcid']?.toString());
+        addCandidateId(work.metadata['epmc_id']?.toString());
+        addCandidateId(work.metadata['ppr_id']?.toString());
+      }
+
+      if (candidateIds.isEmpty && targetDoi.isNotEmpty) {
+        final searchUri = Uri.parse(
+          'https://www.ebi.ac.uk/europepmc/webservices/rest/search',
+        ).replace(
+          queryParameters: <String, String>{
+            'query': 'DOI:"$targetDoi"',
+            'format': 'json',
+            'pageSize': '3',
+          },
+        );
+        final searchResp = await _getWithHostScopedCredentials(
+          client,
+          initialUri: searchUri,
+          accept: 'application/json',
+          credentials: credentials,
+        );
+        if (searchResp.error == null &&
+            searchResp.statusCode >= 200 &&
+            searchResp.statusCode < 300) {
+          try {
+            final decoded = jsonDecode(utf8.decode(searchResp.bytes));
+            if (decoded is Map<String, dynamic>) {
+              final resultList = decoded['resultList'];
+              final results = resultList is Map<String, dynamic>
+                  ? resultList['result']
+                  : null;
+              if (results is List<Object?>) {
+                for (final entry in results) {
+                  if (entry is! Map<String, dynamic>) continue;
+                  addCandidateId(entry['pmcid']?.toString());
+                  final src = entry['source']?.toString().toUpperCase() ?? '';
+                  final rawId = entry['id']?.toString() ?? '';
+                  if (src == 'PPR' || rawId.toUpperCase().startsWith('PPR')) {
+                    addCandidateId(rawId);
+                  }
+                }
+              }
+            }
+          } catch (_) {
+            attempts.add('EuropePMC search: malformed JSON');
           }
         }
+      }
+
+      for (final cid in candidateIds) {
+        final encId = Uri.encodeComponent(cid);
+        final xmlUris = cid.startsWith('PPR')
+            ? <Uri>[
+                Uri.parse(
+                  'https://www.ebi.ac.uk/europepmc/webservices/rest/$encId/fullTextXML',
+                ),
+                Uri.parse(
+                  'https://www.ebi.ac.uk/europepmc/webservices/rest/PPR/$encId/fullTextXML',
+                ),
+                Uri.parse(
+                  'https://www.ebi.ac.uk/europepmc/webservices/rest/$encId/bookXML',
+                ),
+              ]
+            : <Uri>[
+                Uri.parse(
+                  'https://www.ebi.ac.uk/europepmc/webservices/rest/$encId/fullTextXML',
+                ),
+              ];
+        for (final epmcUri in xmlUris) {
+          final resp = await _getWithHostScopedCredentials(
+            client,
+            initialUri: epmcUri,
+            accept: 'application/xml, text/xml',
+            credentials: credentials,
+          );
+          if (resp.error == null &&
+              resp.statusCode >= 200 &&
+              resp.statusCode < 300) {
+            if (_isHtmlPayload(resp.contentType, resp.bytes)) {
+              attempts.add('EuropePMC ($cid): returned HTML instead of XML');
+              continue;
+            }
+            final xml = utf8.decode(resp.bytes, allowMalformed: true);
+            final md = _extractBodyMarkdownFromXml(xml, isElsevier: false);
+            if (md.isNotEmpty) {
+              final fullMd = '# ${work.title}\n\n$md';
+              return VpnFetchOutcome(
+                workId: work.id,
+                fetched: true,
+                bytes: Uint8List.fromList(utf8.encode(fullMd)),
+                isPdf: false,
+                source: 'epmc_xml',
+                detail:
+                    'Fetched full-text XML via Europe PMC ($cid, ${md.length} chars).',
+              );
+            }
+          }
+        }
+      }
+      return null;
+    }
+
+    final epmcHit = await tryEuropePmcByDoi(doi);
+    if (epmcHit != null) return epmcHit;
+
+    // 5b. bioRxiv / medRxiv official details API (jatsxml, published DOI, versioned PDF)
+    final lowerVenue = (work.venue ?? '').toLowerCase();
+    final lowerOa = (work.oaUrl ?? '').toLowerCase();
+    final lowerServerMeta =
+        work.metadata['server']?.toString().toLowerCase() ?? '';
+    final lowerDoi = doi.toLowerCase();
+    final isBiorxivLike = lowerDoi.startsWith('10.1101/') ||
+        lowerDoi.startsWith('10.64898/') ||
+        lowerVenue.contains('biorxiv') ||
+        lowerVenue.contains('medrxiv') ||
+        lowerOa.contains('biorxiv.org') ||
+        lowerOa.contains('medrxiv.org') ||
+        lowerServerMeta == 'biorxiv' ||
+        lowerServerMeta == 'medrxiv';
+    if (isBiorxivLike) {
+      var preprintDoi = '';
+      if (lowerDoi.startsWith('10.1101/') || lowerDoi.startsWith('10.64898/')) {
+        preprintDoi = doi;
       } else {
-        attempts.add('EuropePMC: ${resp.error ?? "HTTP ${resp.statusCode}"}');
+        final m = RegExp(
+          r'(10\.(?:1101|64898)/[^\s?#]+)',
+          caseSensitive: false,
+        ).firstMatch(work.oaUrl ?? '');
+        if (m != null) {
+          preprintDoi = m.group(1) ?? '';
+        }
+      }
+      preprintDoi = preprintDoi
+          .replaceFirst(
+            RegExp(r'(?:v\d+)?(?:\.full(?:\.pdf)?)?$', caseSensitive: false),
+            '',
+          )
+          .replaceFirst(RegExp(r'[.,;/)]+$'), '');
+
+      if (preprintDoi.isNotEmpty) {
+        final slashSafePreprintDoi =
+            preprintDoi.split('/').map(Uri.encodeComponent).join('/');
+        final preferMedrxiv = lowerVenue.contains('medrxiv') ||
+            lowerOa.contains('medrxiv.org') ||
+            lowerServerMeta == 'medrxiv';
+        final servers = preferMedrxiv
+            ? const <String>['medrxiv', 'biorxiv']
+            : const <String>['biorxiv', 'medrxiv'];
+
+        for (final server in servers) {
+          final detailsUri = Uri.parse(
+            'https://api.biorxiv.org/details/$server/$slashSafePreprintDoi/na/json',
+          );
+          final resp = await _getWithHostScopedCredentials(
+            client,
+            initialUri: detailsUri,
+            accept: 'application/json',
+            credentials: credentials,
+          );
+          if (resp.error != null ||
+              resp.statusCode < 200 ||
+              resp.statusCode >= 300) {
+            continue;
+          }
+          try {
+            final decoded = jsonDecode(utf8.decode(resp.bytes));
+            if (decoded is! Map<String, dynamic>) continue;
+            final collection = decoded['collection'];
+            if (collection is! List<Object?> || collection.isEmpty) continue;
+            final latest = collection.last;
+            if (latest is! Map<String, dynamic>) continue;
+
+            // (a) Official jatsxml URL
+            final rawJats = latest['jatsxml']?.toString().trim() ?? '';
+            final jatsUri = Uri.tryParse(rawJats);
+            if (jatsUri != null &&
+                (jatsUri.scheme == 'http' || jatsUri.scheme == 'https')) {
+              final xmlResp = await _getWithHostScopedCredentials(
+                client,
+                initialUri: jatsUri,
+                accept: 'application/xml, text/xml',
+                credentials: credentials,
+              );
+              if (xmlResp.error == null &&
+                  xmlResp.statusCode >= 200 &&
+                  xmlResp.statusCode < 300 &&
+                  !_isHtmlPayload(xmlResp.contentType, xmlResp.bytes)) {
+                final xml = utf8.decode(xmlResp.bytes, allowMalformed: true);
+                final md = _extractBodyMarkdownFromXml(xml, isElsevier: false);
+                if (md.isNotEmpty) {
+                  final fullMd = '# ${work.title}\n\n$md';
+                  return VpnFetchOutcome(
+                    workId: work.id,
+                    fetched: true,
+                    bytes: Uint8List.fromList(utf8.encode(fullMd)),
+                    isPdf: false,
+                    source: 'oa_pdf',
+                    detail:
+                        'Fetched JATS XML via $server API (${md.length} chars).',
+                  );
+                }
+              }
+            }
+
+            // (b) Published peer-reviewed journal DOI via Europe PMC
+            final rawPublished =
+                _cleanDoi(latest['published']?.toString() ?? '');
+            if (rawPublished.startsWith('10.') &&
+                rawPublished.toLowerCase() != preprintDoi.toLowerCase()) {
+              final pubHit = await tryEuropePmcByDoi(rawPublished);
+              if (pubHit != null) return pubHit;
+            }
+
+            // (c) Versioned .full.pdf URL fallback
+            final rawVer = latest['version']
+                    ?.toString()
+                    .trim()
+                    .replaceFirst(RegExp(r'^[vV]'), '') ??
+                '1';
+            final version = RegExp(r'^\d+$').hasMatch(rawVer) ? rawVer : '1';
+            final pdfUri = Uri.tryParse(
+              'https://www.$server.org/content/${slashSafePreprintDoi}v$version.full.pdf',
+            );
+            if (pdfUri != null) {
+              final hit = await tryDownloadPdf(
+                uri: pdfUri,
+                label: '$server PDF',
+                source: 'oa_pdf',
+              );
+              if (hit != null) return hit;
+            }
+            break;
+          } catch (_) {
+            attempts.add('$server API: malformed JSON');
+          }
+        }
       }
     }
 

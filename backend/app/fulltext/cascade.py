@@ -10,6 +10,7 @@ from app.fulltext.base import FullTextProvider
 from app.fulltext.providers import (
     ArxivSourceProvider,
     BibsamInstitutionalProvider,
+    BioRxivPreprintProvider,
     EuropePmcXmlProvider,
     OpenAccessPdfProvider,
     StorageUploadProvider,
@@ -92,6 +93,7 @@ def build_default_cascade(settings: Settings, *, force_bibsam: bool = False) -> 
             StorageUploadProvider(),
             EuropePmcXmlProvider(),
             ArxivSourceProvider(),
+            BioRxivPreprintProvider(),
             OpenAccessPdfProvider(unpaywall_email=settings.unpaywall_email),
             BibsamInstitutionalProvider(
                 enabled=bool(settings.bibsam_enabled or force_bibsam),

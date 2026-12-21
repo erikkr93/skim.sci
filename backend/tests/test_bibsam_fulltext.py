@@ -14,11 +14,15 @@ from app.db import SkimRepository
 from app.fulltext.cascade import FullTextCascade, build_default_cascade
 from app.fulltext.providers import (
     BibsamInstitutionalProvider,
+    BioRxivPreprintProvider,
+    EuropePmcXmlProvider,
     _normalize_doi,
     parse_elsevier_xml_to_markdown,
+    parse_jats_xml_to_markdown,
 )
 from app.models import FullTextResult
 from app.pipelines.analysis import sync_missing_fulltexts
+from app.sources.preprints import normalize_epmc_item
 
 SAMPLE_PDF = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n"
 LONG_BODY = "This paragraph presents detailed experimental results and mechanistic analysis. " * 18
@@ -654,3 +658,194 @@ def test_sync_missing_fulltexts_and_cli_fetch_fulltext(capsys: Any) -> None:
     assert payload["processed"] == 2
     assert payload["fetched"] == 1
     assert payload["skipped"] == 1
+
+
+def test_parse_jats_xml_rejects_metadata_only_and_supports_book_body() -> None:
+    metadata_only = (
+        "<article><front><article-meta><title-group>"
+        "<article-title>Only Metadata</article-title></title-group>"
+        "<abstract><p>Just an abstract with no body element.</p></abstract>"
+        "</article-meta></front></article>"
+    )
+    assert parse_jats_xml_to_markdown(metadata_only) == ""
+
+    book_xml = (
+        "<book-part><book-part-meta><title-group>"
+        "<title>Preprint Book Format</title></title-group></book-part-meta>"
+        "<book-body><sec><title>Results</title>"
+        "<p>Substantive preprint results extracted from book-body.</p>"
+        "</sec></book-body></book-part>"
+    )
+    md = parse_jats_xml_to_markdown(book_xml)
+    assert "# Preprint Book Format" in md
+    assert "## Results" in md
+    assert "Substantive preprint results extracted from book-body." in md
+
+
+def test_normalize_epmc_item_preserves_ppr_id_and_has_fulltext_flag() -> None:
+    work = normalize_epmc_item(
+        {
+            "id": "PPR912345",
+            "source": "PPR",
+            "title": "Sample bioRxiv Preprint",
+            "doi": "10.1101/2024.08.27.609848",
+            "pmcid": None,
+            "inEPMC": "Y",
+            "isOpenAccess": "Y",
+        }
+    )
+    assert work is not None
+    assert work.metadata["epmc_id"] == "PPR912345"
+    assert work.metadata["has_fulltext_xml"] is True
+
+
+def test_epmc_provider_resolves_ppr_preprints_and_book_xml_fallback() -> None:
+    book_xml = (
+        "<book-part><book-part-meta><title-group>"
+        "<title>bioRxiv Preprint via PPR</title></title-group></book-part-meta>"
+        "<book-body><sec><title>Introduction</title>"
+        "<p>Full preprint content hosted by Europe PMC.</p>"
+        "</sec></book-body></book-part>"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/search"):
+            query = request.url.params.get("query", "")
+            if "10.1101/2024.08.27.609848" in query:
+                return httpx.Response(
+                    200,
+                    json={
+                        "resultList": {
+                            "result": [{"id": "PPR912345", "source": "PPR", "pmcid": None}]
+                        }
+                    },
+                )
+            if "10.64898/2026.08.12.744350" in query:
+                return httpx.Response(
+                    200,
+                    json={
+                        "resultList": {
+                            "result": [{"id": "PPR998877", "source": "PPR", "pmcid": None}]
+                        }
+                    },
+                )
+            return httpx.Response(200, json={"resultList": {"result": []}})
+        if request.url.path.endswith("/PPR912345/fullTextXML"):
+            return httpx.Response(200, text=JATS_XML)
+        if request.url.path.endswith("/PPR998877/fullTextXML"):
+            return httpx.Response(404)
+        if request.url.path.endswith("/PPR/PPR998877/fullTextXML"):
+            return httpx.Response(404)
+        if request.url.path.endswith("/PPR998877/bookXML"):
+            return httpx.Response(200, text=book_xml)
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        provider = EuropePmcXmlProvider(client=client)
+        r1 = provider.fetch({"id": "w1", "doi": "10.1101/2024.08.27.609848"}, None)
+        r2 = provider.fetch({"id": "w2", "doi": "10.64898/2026.08.12.744350"}, None)
+
+    assert r1 is not None and r1.source == "epmc_xml"
+    assert "# Springer JATS Article" in (r1.text or "")
+    assert r2 is not None and r2.source == "epmc_xml"
+    assert "# bioRxiv Preprint via PPR" in (r2.text or "")
+
+
+def test_biorxiv_provider_jatsxml_published_doi_and_pdf_fallback() -> None:
+    def jats_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.biorxiv.org":
+            return httpx.Response(
+                200,
+                json={
+                    "collection": [
+                        {
+                            "version": "2",
+                            "jatsxml": "https://www.biorxiv.org/content/10.64898/2026.1.full.xml",
+                            "published": "NA",
+                        }
+                    ]
+                },
+            )
+        if request.url.path.endswith(".xml"):
+            return httpx.Response(200, text=JATS_XML)
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(jats_handler)) as client:
+        res_jats = BioRxivPreprintProvider(client=client).fetch(
+            {"id": "w-bx1", "doi": "10.64898/2026.1", "venue": "bioRxiv"},
+            None,
+        )
+    assert res_jats is not None and res_jats.source == "oa_pdf"
+    assert "# Springer JATS Article" in (res_jats.text or "")
+
+    # Published journal DOI fallback via Europe PMC when jatsxml returns Cloudflare 403.
+    def published_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.biorxiv.org":
+            return httpx.Response(
+                200,
+                json={
+                    "collection": [
+                        {
+                            "version": "1",
+                            "jatsxml": "https://www.biorxiv.org/content/10.1101/2025.1.full.xml",
+                            "published": "10.1038/s41586-025-12345-6",
+                        }
+                    ]
+                },
+            )
+        if request.url.path.endswith(".xml"):
+            return httpx.Response(403, text="<html>Just a moment...</html>")
+        if request.url.host == "www.ebi.ac.uk" and request.url.path.endswith("/search"):
+            return httpx.Response(
+                200,
+                json={"resultList": {"result": [{"pmcid": "PMC7654321"}]}},
+            )
+        if request.url.host == "www.ebi.ac.uk" and request.url.path.endswith("/PMC7654321/fullTextXML"):
+            return httpx.Response(200, text=JATS_XML)
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(published_handler)) as client:
+        res_pub = BioRxivPreprintProvider(client=client).fetch(
+            {"id": "w-bx2", "doi": "10.1101/2025.1", "venue": "bioRxiv"},
+            None,
+        )
+    assert res_pub is not None and res_pub.source == "epmc_xml"
+
+    # Versioned PDF fallback when no jatsxml and not published yet.
+    def pdf_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.biorxiv.org":
+            return httpx.Response(
+                200,
+                json={"collection": [{"version": "3", "jatsxml": None, "published": "NA"}]},
+            )
+        if str(request.url) == "https://www.biorxiv.org/content/10.1101/2025.2v3.full.pdf":
+            return httpx.Response(200, content=SAMPLE_PDF)
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(pdf_handler)) as client:
+        res_pdf = BioRxivPreprintProvider(client=client).fetch(
+            {"id": "w-bx3", "doi": "10.1101/2025.2", "venue": "bioRxiv"},
+            None,
+        )
+    assert res_pdf is not None and res_pdf.source == "oa_pdf"
+    assert res_pdf.pdf_bytes == SAMPLE_PDF
+
+    # Cloudflare 403 HTML on PDF returns None cleanly.
+    def blocked_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.biorxiv.org":
+            return httpx.Response(
+                200,
+                json={"collection": [{"version": "1", "jatsxml": None, "published": "NA"}]},
+            )
+        return httpx.Response(
+            403, headers={"content-type": "text/html"}, text="<html>Cloudflare</html>"
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(blocked_handler)) as client:
+        assert (
+            BioRxivPreprintProvider(client=client).fetch(
+                {"id": "w-bx4", "doi": "10.1101/2025.3", "venue": "bioRxiv"},
+                None,
+            )
+            is None
+        )

@@ -366,12 +366,18 @@ def normalize_epmc_item(
                 break
 
     pmcid = item.get("pmcid")
+    epmc_id = item.get("id")
+    source_code = str(item.get("source") or "").upper()
+    in_epmc = str(item.get("inEPMC") or "").upper() == "Y"
     metadata: dict[str, Any] = {
         "pmcid": pmcid,
+        "epmc_id": epmc_id,
         "is_oa": str(item.get("isOpenAccess") or "").upper() == "Y",
         "source": item.get("source"),
         "cited_by_count": int(item.get("citedByCount") or 0),
-        "has_fulltext_xml": bool(pmcid and str(item.get("inEPMC") or "").upper() == "Y"),
+        "has_fulltext_xml": bool(
+            in_epmc and (pmcid or (source_code == "PPR" and bool(epmc_id)))
+        ),
     }
 
     return NormalizedWork(
