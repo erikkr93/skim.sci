@@ -1046,3 +1046,36 @@ def test_cli_analyze_and_run_daily_do_not_call_synthesis(capsys: Any) -> None:
         assert daily_out["synthesize"] == {"runs_count": 0, "runs": []}
 
     synth_mock.assert_not_called()
+
+
+def test_gemini_client_omits_temperature_for_gemini_4_models() -> None:
+    fake_sdk = MagicMock()
+    captured_configs: list[tuple[str, Any]] = []
+
+    def _fake_generate_content(**kwargs: Any) -> Any:
+        captured_configs.append((kwargs["model"], kwargs["config"]))
+        return SimpleNamespace(parsed=AreaSynthesisBatchOutput(answers=[]))
+
+    fake_sdk.models.generate_content.side_effect = _fake_generate_content
+    client = GeminiClient(_make_settings(), client=fake_sdk)
+
+    for model_id in ("gemini-4-carbon", "gemini-4-neon", "gemini-helium", "gemini-3.5-flash-lite"):
+        client.synthesize_area(
+            area_name="ML",
+            area_description="Machine learning",
+            seed_papers=[],
+            priority2_papers=[],
+            synthesis_questions=[{"id": "sq-1", "question_text": "Major findings?"}],
+            active_frontier_questions=[],
+            model=model_id,
+        )
+
+    assert len(captured_configs) == 4
+    assert captured_configs[0][0] == "gemini-4-carbon"
+    assert captured_configs[0][1].temperature is None
+    assert captured_configs[1][0] == "gemini-4-neon"
+    assert captured_configs[1][1].temperature is None
+    assert captured_configs[2][0] == "gemini-helium"
+    assert captured_configs[2][1].temperature is None
+    assert captured_configs[3][0] == "gemini-3.5-flash-lite"
+    assert captured_configs[3][1].temperature == 0.2

@@ -15,41 +15,71 @@ class LlmModelOption {
 }
 
 const String kDefaultFastModel = 'gemini-3.5-flash-lite';
-const String kRecommendedAdvancedModel = 'gemini-3.1-pro-preview';
+const String kRecommendedAdvancedModel = 'gemini-4-carbon';
+const String kRecommendedNeonModel = 'gemini-4-neon';
 
 final RegExp kGeminiModelIdRegex = RegExp(r'^[a-zA-Z0-9._-]{3,80}$');
 
 const List<LlmModelOption> kPresetGeminiModels = <LlmModelOption>[
   LlmModelOption(
+    id: 'gemini-4-carbon',
+    label: 'Gemini 4 Carbon',
+    tier: 'Gemini 4 · Deliberate',
+    description:
+        'Highest scientific & deliberate reasoning; ideal for Area Synthesis & Frontier questions.',
+  ),
+  LlmModelOption(
+    id: 'gemini-4-neon',
+    label: 'Gemini 4 Neon',
+    tier: 'Gemini 4 · Frontier',
+    description:
+        'Frontier intelligence with moderate turnaround; great for interactive synthesis & chat.',
+  ),
+  LlmModelOption(
+    id: 'gemini-helium',
+    label: 'Gemini Helium',
+    tier: 'Gemini 4 · Fast',
+    description:
+        'High-speed Gemini 4-era workhorse for rapid analysis, extraction & chat.',
+  ),
+  LlmModelOption(
+    id: 'gemini-4-hydrogen',
+    label: 'Gemini 4 Hydrogen',
+    tier: 'Gemini 4 · Efficient',
+    description:
+        'High-efficiency Gemini 4 model for everyday literature analysis & Q&A.',
+  ),
+  LlmModelOption(
     id: 'gemini-3.5-flash-lite',
     label: 'Gemini 3.5 Flash-Lite',
-    tier: 'Fast',
-    description: 'Lowest latency and cost; default for daily triage & quick tasks.',
+    tier: 'Gemini 3.5 · Fast',
+    description:
+        'Lowest latency and cost; default for daily triage & quick tasks.',
   ),
   LlmModelOption(
     id: 'gemini-3.5-flash',
     label: 'Gemini 3.5 Flash',
-    tier: 'Balanced',
+    tier: 'Gemini 3.5 · Balanced',
     description: 'Strong reasoning and tool reliability with fast turnaround.',
   ),
   LlmModelOption(
     id: 'gemini-3.6-flash',
     label: 'Gemini 3.6 Flash',
-    tier: 'Balanced',
+    tier: 'Gemini 3.6 · Balanced',
     description: 'Enhanced Flash generation with sharper multi-paper synthesis.',
   ),
   LlmModelOption(
     id: 'gemini-3.1-pro-preview',
     label: 'Gemini 3.1 Pro',
-    tier: 'Advanced',
+    tier: 'Gemini 3.1 · Pro',
     description:
-        'Deep scientific reasoning; recommended for Synthesis & Frontier questions.',
+        'Deep scientific reasoning on the Gemini 3.1 Pro tier.',
   ),
   LlmModelOption(
     id: 'gemini-3.5-pro',
     label: 'Gemini 3.5 Pro',
-    tier: 'Flagship',
-    description: 'Maximum analytical depth for complex cross-paper synthesis.',
+    tier: 'Gemini 3.5 · Flagship',
+    description: 'Maximum analytical depth in the Gemini 3.5 family.',
   ),
 ];
 

@@ -96,7 +96,7 @@ class _SynthesisOptionsDialogState
     if (activeSelection != _kCustomModelSentinel) return null;
     final trimmed = _customModelController.text.trim();
     if (trimmed.isEmpty) {
-      return 'Enter a Gemini model ID (e.g. gemini-3.1-pro-preview).';
+      return 'Enter a Gemini model ID (e.g. gemini-4-carbon or gemini-4-neon).';
     }
     if (!kGeminiModelIdRegex.hasMatch(trimmed)) {
       return 'Use 3-80 chars: letters, digits, ".", "_", or "-".';
@@ -279,7 +279,7 @@ class _SynthesisOptionsDialogState
                   style: const TextStyle(fontFamily: SkimTheme.monoFontFamily),
                   decoration: InputDecoration(
                     labelText: 'Custom Gemini model ID',
-                    hintText: 'e.g. gemini-3.1-pro-preview',
+                    hintText: 'e.g. gemini-4-carbon or gemini-4-neon',
                     errorText: customError,
                   ),
                   onChanged: (String _) {
@@ -292,17 +292,36 @@ class _SynthesisOptionsDialogState
                   },
                 ),
               ],
-              if (effectiveModelId != kRecommendedAdvancedModel) ...<Widget>[
+              if (effectiveModelId != kRecommendedAdvancedModel ||
+                  effectiveModelId != kRecommendedNeonModel) ...<Widget>[
                 const SizedBox(height: 6),
-                TextButton.icon(
-                  onPressed: () {
-                    setState(() {
-                      _modelTouched = true;
-                      _selectedModel = kRecommendedAdvancedModel;
-                    });
-                  },
-                  icon: const Icon(Icons.bolt_outlined, size: 16),
-                  label: const Text('Use Gemini 3.1 Pro (recommended)'),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  children: <Widget>[
+                    if (effectiveModelId != kRecommendedAdvancedModel)
+                      TextButton.icon(
+                        onPressed: () {
+                          setState(() {
+                            _modelTouched = true;
+                            _selectedModel = kRecommendedAdvancedModel;
+                          });
+                        },
+                        icon: const Icon(Icons.bolt_outlined, size: 16),
+                        label: const Text('Use Gemini 4 Carbon'),
+                      ),
+                    if (effectiveModelId != kRecommendedNeonModel)
+                      TextButton.icon(
+                        onPressed: () {
+                          setState(() {
+                            _modelTouched = true;
+                            _selectedModel = kRecommendedNeonModel;
+                          });
+                        },
+                        icon: const Icon(Icons.auto_awesome_outlined, size: 16),
+                        label: const Text('Use Gemini 4 Neon'),
+                      ),
+                  ],
                 ),
               ],
               const SizedBox(height: 12),

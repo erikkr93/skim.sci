@@ -611,24 +611,43 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
                 style: const TextStyle(fontFamily: SkimTheme.monoFontFamily),
                 decoration: InputDecoration(
                   labelText: 'Custom Gemini model ID',
-                  hintText: 'e.g. gemini-3.1-pro-preview',
+                  hintText: 'e.g. gemini-4-carbon or gemini-4-neon',
                   errorText: customError,
                 ),
                 onChanged: (String _) => setState(() {}),
               ),
             ],
             if (slot.recommendsAdvanced &&
-                resolvedModel != kRecommendedAdvancedModel) ...<Widget>[
+                (resolvedModel != kRecommendedAdvancedModel ||
+                    resolvedModel != kRecommendedNeonModel)) ...<Widget>[
               const SizedBox(height: 8),
-              TextButton.icon(
-                onPressed: () {
-                  setState(() {
-                    _slotSelection[slot.key] = kRecommendedAdvancedModel;
-                    customController.text = '';
-                  });
-                },
-                icon: const Icon(Icons.bolt_outlined, size: 16),
-                label: const Text('Use Gemini 3.1 Pro'),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                children: <Widget>[
+                  if (resolvedModel != kRecommendedAdvancedModel)
+                    TextButton.icon(
+                      onPressed: () {
+                        setState(() {
+                          _slotSelection[slot.key] = kRecommendedAdvancedModel;
+                          customController.text = '';
+                        });
+                      },
+                      icon: const Icon(Icons.bolt_outlined, size: 16),
+                      label: const Text('Use Gemini 4 Carbon'),
+                    ),
+                  if (resolvedModel != kRecommendedNeonModel)
+                    TextButton.icon(
+                      onPressed: () {
+                        setState(() {
+                          _slotSelection[slot.key] = kRecommendedNeonModel;
+                          customController.text = '';
+                        });
+                      },
+                      icon: const Icon(Icons.auto_awesome_outlined, size: 16),
+                      label: const Text('Use Gemini 4 Neon'),
+                    ),
+                ],
               ),
             ],
           ],

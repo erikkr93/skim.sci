@@ -331,6 +331,25 @@ async function callGeminiChat(params: {
     ],
   });
 
+  const generationConfig: Record<string, unknown> = {
+    responseMimeType: "application/json",
+    responseSchema: {
+      type: "OBJECT",
+      properties: {
+        answer_markdown: { type: "STRING" },
+        cited_work_ids: {
+          type: "ARRAY",
+          items: { type: "STRING" },
+        },
+      },
+      required: ["answer_markdown", "cited_work_ids"],
+    },
+  };
+  // Gemini 4-era models ignore legacy sampling temperature; omit it cleanly.
+  if (!/^gemini-(4|helium)/i.test(chatModel)) {
+    generationConfig.temperature = 0.2;
+  }
+
   const url =
     `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(chatModel)}:generateContent`;
   const resp = await fetch(url, {
@@ -344,21 +363,7 @@ async function callGeminiChat(params: {
         parts: [{ text: systemInstruction }],
       },
       contents,
-      generationConfig: {
-        temperature: 0.2,
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: "OBJECT",
-          properties: {
-            answer_markdown: { type: "STRING" },
-            cited_work_ids: {
-              type: "ARRAY",
-              items: { type: "STRING" },
-            },
-          },
-          required: ["answer_markdown", "cited_work_ids"],
-        },
-      },
+      generationConfig,
     }),
   });
 

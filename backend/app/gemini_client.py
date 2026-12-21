@@ -131,12 +131,15 @@ class GeminiClient:
         system_instruction: str,
         temperature: float = 0.2,
     ) -> T:
-        config = types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=schema,
-            system_instruction=system_instruction,
-            temperature=temperature,
-        )
+        config_kwargs: dict[str, Any] = {
+            "response_mime_type": "application/json",
+            "response_schema": schema,
+            "system_instruction": system_instruction,
+        }
+        # Gemini 4-era models ignore legacy sampling temperature; omit it cleanly.
+        if not model.lower().startswith(("gemini-4", "gemini-helium")):
+            config_kwargs["temperature"] = temperature
+        config = types.GenerateContentConfig(**config_kwargs)
         response = self._client.models.generate_content(
             model=model,
             contents=contents,
