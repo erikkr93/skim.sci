@@ -78,6 +78,7 @@ class QuestionMutation(BaseModel):
     question_text: str
     rationale: str | None = None
     summary: str
+    supporting_work_id: str | None = None
 
 
 class PaperQuestionAnswerOutput(BaseModel):
@@ -99,6 +100,10 @@ class AreaSynthesisAnswerOutput(BaseModel):
 
 class AreaSynthesisBatchOutput(BaseModel):
     answers: list[AreaSynthesisAnswerOutput] = Field(default_factory=list)
+
+
+class FrontierSynthesisOutput(BaseModel):
+    question_mutations: list[QuestionMutation] = Field(default_factory=list)
 
 
 class DeepAnalysisOutput(BaseModel):

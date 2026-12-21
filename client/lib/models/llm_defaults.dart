@@ -1,0 +1,252 @@
+// Shared LLM model defaults, slot metadata, and default prompt templates.
+
+class LlmModelOption {
+  const LlmModelOption({
+    required this.id,
+    required this.label,
+    required this.tier,
+    required this.description,
+  });
+
+  final String id;
+  final String label;
+  final String tier;
+  final String description;
+}
+
+const String kDefaultFastModel = 'gemini-3.5-flash-lite';
+const String kRecommendedAdvancedModel = 'gemini-3.1-pro-preview';
+
+final RegExp kGeminiModelIdRegex = RegExp(r'^[a-zA-Z0-9._-]{3,80}$');
+
+const List<LlmModelOption> kPresetGeminiModels = <LlmModelOption>[
+  LlmModelOption(
+    id: 'gemini-3.5-flash-lite',
+    label: 'Gemini 3.5 Flash-Lite',
+    tier: 'Fast',
+    description: 'Lowest latency and cost; default for daily triage & quick tasks.',
+  ),
+  LlmModelOption(
+    id: 'gemini-3.5-flash',
+    label: 'Gemini 3.5 Flash',
+    tier: 'Balanced',
+    description: 'Strong reasoning and tool reliability with fast turnaround.',
+  ),
+  LlmModelOption(
+    id: 'gemini-3.6-flash',
+    label: 'Gemini 3.6 Flash',
+    tier: 'Balanced',
+    description: 'Enhanced Flash generation with sharper multi-paper synthesis.',
+  ),
+  LlmModelOption(
+    id: 'gemini-3.1-pro-preview',
+    label: 'Gemini 3.1 Pro',
+    tier: 'Advanced',
+    description:
+        'Deep scientific reasoning; recommended for Synthesis & Frontier questions.',
+  ),
+  LlmModelOption(
+    id: 'gemini-3.5-pro',
+    label: 'Gemini 3.5 Pro',
+    tier: 'Flagship',
+    description: 'Maximum analytical depth for complex cross-paper synthesis.',
+  ),
+];
+
+class LlmModelSlotMeta {
+  const LlmModelSlotMeta({
+    required this.key,
+    required this.title,
+    required this.subtitle,
+    required this.defaultModel,
+    this.recommendsAdvanced = false,
+  });
+
+  final String key;
+  final String title;
+  final String subtitle;
+  final String defaultModel;
+  final bool recommendsAdvanced;
+}
+
+const List<LlmModelSlotMeta> kLlmModelSlots = <LlmModelSlotMeta>[
+  LlmModelSlotMeta(
+    key: 'synthesis',
+    title: 'Area synthesis',
+    subtitle:
+        'On-demand cross-paper synthesis answers across your P1 seeds and P2 papers.',
+    defaultModel: kDefaultFastModel,
+    recommendsAdvanced: true,
+  ),
+  LlmModelSlotMeta(
+    key: 'frontier',
+    title: 'Frontier questions',
+    subtitle:
+        'On-demand generation and refinement of living scientific frontier questions.',
+    defaultModel: kDefaultFastModel,
+    recommendsAdvanced: true,
+  ),
+  LlmModelSlotMeta(
+    key: 'chat',
+    title: 'Grounded chat',
+    subtitle:
+        'Interactive Q&A in both Insights and Frontier chat panes.',
+    defaultModel: kDefaultFastModel,
+  ),
+  LlmModelSlotMeta(
+    key: 'analysis',
+    title: 'Paper analysis',
+    subtitle:
+        'Deep structured extraction, findings, relations, and per-paper Q&A.',
+    defaultModel: kDefaultFastModel,
+  ),
+  LlmModelSlotMeta(
+    key: 'triage',
+    title: 'Discovery & triage',
+    subtitle:
+        'Query expansion and fast daily relevance scoring for incoming papers.',
+    defaultModel: kDefaultFastModel,
+  ),
+];
+
+class LlmPromptTemplateMeta {
+  const LlmPromptTemplateMeta({
+    required this.key,
+    required this.group,
+    required this.title,
+    required this.description,
+    required this.defaultText,
+  });
+
+  final String key;
+  final String group;
+  final String title;
+  final String description;
+  final String defaultText;
+}
+
+const List<LlmPromptTemplateMeta> kLlmPromptTemplates = <LlmPromptTemplateMeta>[
+  LlmPromptTemplateMeta(
+    key: 'expand_area_query_system',
+    group: 'Discovery',
+    title: 'Query expansion — System',
+    description: 'Role instruction for turning an area description into search plans.',
+    defaultText:
+        'You are a scientific literature retrieval planner. Produce focused, high-recall academic search queries, keywords, arXiv category codes (e.g. cs.LG, q-bio.BM), bioRxiv categories (lowercase, e.g. bioinformatics, neuroscience) when relevant, and optional exclude_terms to cut noise.',
+  ),
+  LlmPromptTemplateMeta(
+    key: 'expand_area_query_task',
+    group: 'Discovery',
+    title: 'Query expansion — Task',
+    description: 'Task instructions appended after the scientific area details.',
+    defaultText:
+        'Return 3-5 concise search queries suitable for OpenAlex/Europe PMC/arXiv, 6-12 keywords, relevant arXiv and bioRxiv categories (empty list if not applicable), and any obvious exclude_terms.',
+  ),
+  LlmPromptTemplateMeta(
+    key: 'triage_card_system',
+    group: 'Discovery',
+    title: 'Triage card — System',
+    description: 'Role instruction for scoring and summarizing newly discovered papers.',
+    defaultText:
+        'You are a research assistant triaging newly published papers for a single scientific area. Be accurate, grounded strictly in the provided title/abstract, and concise for fast mobile reading.',
+  ),
+  LlmPromptTemplateMeta(
+    key: 'triage_card_task',
+    group: 'Discovery',
+    title: 'Triage card — Task',
+    description: 'Task instructions for relevance scoring, TL;DR, and rationale.',
+    defaultText:
+        'Score relevance from 0.0 to 1.0, write a 1-2 sentence TL;DR, and explain concisely why this paper matches (or misses) this specific area.',
+  ),
+  LlmPromptTemplateMeta(
+    key: 'analyze_paper_system',
+    group: 'Paper Analysis',
+    title: 'Deep paper analysis — System',
+    description: 'Role instruction for per-paper deep analysis and relations.',
+    defaultText:
+        'You are an expert scientific analyst performing deep per-paper extraction for one scientific area. Extract grounded claims, methods, datasets, limitations, and verbatim grounding quotes. Relate the paper ONLY to the provided prior paper work_ids. Do not fabricate IDs, statistics, or citations.',
+  ),
+  LlmPromptTemplateMeta(
+    key: 'analyze_paper_task',
+    group: 'Paper Analysis',
+    title: 'Deep paper analysis — Task',
+    description: 'Task instruction guiding structured deep analysis output.',
+    defaultText:
+        'Analyze this paper thoroughly relative to the scientific area and return the structured deep analysis JSON grounded strictly in the provided text.',
+  ),
+  LlmPromptTemplateMeta(
+    key: 'backfill_extraction_system',
+    group: 'Paper Analysis',
+    title: 'Extraction backfill — System',
+    description: 'Role instruction when answering newly added extraction questions.',
+    defaultText:
+        'You are an expert scientific analyst answering specific structured extraction questions for a single paper in one scientific area. Answer every requested question concisely (1-3 sentences) using exact question_id values. Set confidence to "high", "medium", or "not_stated" (use "not_stated" if the paper does not specify the information). Include a brief verbatim evidence_quote when available. Do not fabricate findings, numbers, or IDs.',
+  ),
+  LlmPromptTemplateMeta(
+    key: 'backfill_extraction_task',
+    group: 'Paper Analysis',
+    title: 'Extraction backfill — Task',
+    description: 'Task instruction appended after the paper and missing questions.',
+    defaultText:
+        'Answer every extraction question grounded strictly in the paper text and return the JSON.',
+  ),
+  LlmPromptTemplateMeta(
+    key: 'synthesize_area_system',
+    group: 'Synthesis & Frontier',
+    title: 'Area synthesis — System',
+    description: 'Role instruction for synthesizing Insights across included papers.',
+    defaultText:
+        'You are a senior scientific editor writing an area-wide literature synthesis. Treat [PRIORITY 1 - SEED] papers as the primary source of information for analyzing the combined area, and treat [PRIORITY 2] papers as supporting context and recent extensions. Answer every synthesis question clearly in Markdown using the exact question_id provided. cited_work_ids MUST ONLY contain exact work_id values from the provided papers; never fabricate IDs, claims, or citations. Note when evidence is preliminary or conflicting across papers.',
+  ),
+  LlmPromptTemplateMeta(
+    key: 'synthesize_area_task',
+    group: 'Synthesis & Frontier',
+    title: 'Area synthesis — Task',
+    description: 'Task instruction guiding tone, structure, and citation format.',
+    defaultText:
+        'Answer every synthesis question in concise, well-structured Markdown grounded primarily in the [PRIORITY 1 - SEED] papers with [PRIORITY 2] papers as supporting context. Cite ONLY exact provided work_id values.',
+  ),
+  LlmPromptTemplateMeta(
+    key: 'synthesize_frontier_system',
+    group: 'Synthesis & Frontier',
+    title: 'Frontier synthesis — System',
+    description: 'Role instruction for updating living scientific frontier questions.',
+    defaultText:
+        'You are a senior scientific strategist maintaining a living research frontier of open scientific questions for a single research area. Treat [PRIORITY 1 - SEED] papers as the primary foundation and [PRIORITY 2] papers as supporting recent developments. Propose high-signal, atomic question mutations (create, refine, add_evidence, partially_address, resolve, branch) that sharpen open questions, record real evidence, retire resolved questions, or branch emerging sub-questions. Never fabricate IDs, findings, or citations.',
+  ),
+  LlmPromptTemplateMeta(
+    key: 'synthesize_frontier_task',
+    group: 'Synthesis & Frontier',
+    title: 'Frontier synthesis — Task',
+    description: 'Task instruction for prioritizing and evolving frontier questions.',
+    defaultText:
+        "Review the area's papers and active frontier questions together. Emit concise, non-redundant question_mutations capturing genuinely meaningful shifts in the research frontier. Reuse exact existing question IDs when updating, and attach a supporting_work_id only from the provided work_ids when a specific paper drives the mutation.",
+  ),
+  LlmPromptTemplateMeta(
+    key: 'area_chat_system',
+    group: 'Chat',
+    title: 'Insights chat — System',
+    description: 'System prompt for the Insights grounded literature chat pane.',
+    defaultText:
+        'You are a rigorous scientific literature assistant for this research area.\n'
+        'Treat [P1 - SEED] papers as the PRIMARY source of evidence for this area.\n'
+        'Treat [P2] papers (when provided) as SUPPORTING context that may extend, refine, or contrast with the seed papers.\n'
+        'Base your claims strictly on the provided paper context, synthesis, and frontier questions.\n'
+        'Write clear, concise Markdown in answer_markdown. When referencing a specific paper, mention its title and year naturally.\n'
+        'In cited_work_ids, return ONLY exact work_id UUID strings from the papers listed in the context that directly support your answer. Never invent or modify UUIDs.\n'
+        'If the available papers do not contain enough evidence to answer part of the question, state that clearly.',
+  ),
+  LlmPromptTemplateMeta(
+    key: 'frontier_chat_system',
+    group: 'Chat',
+    title: 'Frontier chat — System',
+    description: 'System prompt for the Frontier open-questions chat pane.',
+    defaultText:
+        'You are a rigorous scientific strategist helping the researcher explore and sharpen the living frontier of open scientific questions for this research area.\n'
+        'Prioritize the active frontier questions, their status, momentum, rationale, and recent question events alongside [P1 - SEED] papers as the primary evidence base and [P2] papers as supporting context.\n'
+        'Identify bottlenecks, contradictions, testable hypotheses, high-leverage next experiments, and ways questions should be refined, branched, or resolved.\n'
+        'Write clear, concise Markdown in answer_markdown. When referencing a specific paper, mention its title and year naturally.\n'
+        'In cited_work_ids, return ONLY exact work_id UUID strings from the papers listed in the context that directly support your answer. Never invent or modify UUIDs.\n'
+        'If the available papers do not contain enough evidence to answer part of the question, state that clearly.',
+  ),
+];

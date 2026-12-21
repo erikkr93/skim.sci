@@ -13,10 +13,12 @@ from app.models import (
     AreaSynthesisBatchOutput,
     BackfillAnswersOutput,
     DeepAnalysisOutput,
+    FrontierSynthesisOutput,
     FullTextResult,
     NormalizedWork,
     TriageCardOutput,
 )
+from app.prompts import resolve_prompt
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -33,6 +35,39 @@ def _l2_normalize(vec: list[float]) -> list[float]:
 
 def _clamp_score(value: float) -> float:
     return max(0.0, min(1.0, float(value)))
+
+
+def _format_synthesis_paper(item: dict[str, Any], tier_label: str) -> dict[str, Any]:
+    work = item.get("work") if isinstance(item.get("work"), dict) else {}
+    analysis = item.get("analysis") if isinstance(item.get("analysis"), dict) else {}
+    answers = item.get("answers") or []
+    formatted_answers = [
+        {
+            "label": a.get("label") or a.get("question_id"),
+            "answer": a.get("answer_text"),
+            "confidence": a.get("confidence"),
+        }
+        for a in answers
+        if a.get("answer_text")
+    ]
+    return {
+        "tier": tier_label,
+        "work_id": item.get("work_id") or work.get("id"),
+        "title": work.get("title"),
+        "published_at": str(work.get("published_at") or ""),
+        "venue": work.get("venue"),
+        "summary": (
+            analysis.get("main_findings_summary")
+            or item.get("tldr")
+            or work.get("abstract")
+            or ""
+        ),
+        "frontier_movement": analysis.get("frontier_movement_summary") or "",
+        "methods_tags": analysis.get("methods_tags") or [],
+        "datasets_tags": analysis.get("datasets_tags") or [],
+        "novelty_score": analysis.get("novelty_score"),
+        "extraction_answers": formatted_answers,
+    }
 
 
 class GeminiClient:
@@ -120,24 +155,22 @@ class GeminiClient:
         area_name: str,
         description: str,
         existing_config: dict[str, Any],
+        *,
+        model: str | None = None,
+        prompts: dict[str, str] | None = None,
     ) -> AreaQueryPlan:
         """Expand a natural-language scientific area into search queries and filters."""
-        system = (
-            "You are a scientific literature retrieval planner. Produce focused, high-recall "
-            "academic search queries, keywords, arXiv category codes (e.g. cs.LG, q-bio.BM), "
-            "bioRxiv categories (lowercase, e.g. bioinformatics, neuroscience) when relevant, "
-            "and optional exclude_terms to cut noise."
-        )
+        system = resolve_prompt(prompts, "expand_area_query_system")
+        task = resolve_prompt(prompts, "expand_area_query_task")
         prompt = (
             f"Scientific area name: {area_name}\n"
             f"Description: {description}\n"
             f"Existing query_config: {json.dumps(existing_config, ensure_ascii=False)}\n\n"
-            "Return 3-5 concise search queries suitable for OpenAlex/Europe PMC/arXiv, "
-            "6-12 keywords, relevant arXiv and bioRxiv categories (empty list if not applicable), "
-            "and any obvious exclude_terms."
+            f"{task}\n\n"
+            "Return valid JSON matching the AreaQueryPlan schema."
         )
         return self._generate_structured(
-            model=self.settings.gemini_triage_model,
+            model=model or self.settings.gemini_triage_model,
             contents=prompt,
             schema=AreaQueryPlan,
             system_instruction=system,
@@ -151,13 +184,13 @@ class GeminiClient:
         work: NormalizedWork,
         channels: list[str],
         similar_included_titles: list[str],
+        *,
+        model: str | None = None,
+        prompts: dict[str, str] | None = None,
     ) -> TriageCardOutput:
         """Generate a fast mobile triage card (relevance score, TL;DR, rationale)."""
-        system = (
-            "You are a research assistant triaging newly published papers for a single "
-            "scientific area. Be accurate, grounded strictly in the provided title/abstract, "
-            "and concise for fast mobile reading."
-        )
+        system = resolve_prompt(prompts, "triage_card_system")
+        task = resolve_prompt(prompts, "triage_card_task")
         authors_str = ", ".join(a.name for a in work.authors[:6])
         if len(work.authors) > 6:
             authors_str += f" (+{len(work.authors) - 6} more)"
@@ -177,11 +210,11 @@ class GeminiClient:
             f"Venue: {work.venue or 'Unknown'}\n"
             f"Published: {work.published_at.isoformat() if work.published_at else 'Unknown'}\n"
             f"Abstract: {work.abstract or 'No abstract available.'}\n\n"
-            "Score relevance from 0.0 to 1.0, write a 1-2 sentence TL;DR, and explain concisely "
-            "why this paper matches (or misses) this specific area."
+            f"{task}\n\n"
+            "Return valid JSON matching the TriageCardOutput schema."
         )
         output = self._generate_structured(
-            model=self.settings.gemini_triage_model,
+            model=model or self.settings.gemini_triage_model,
             contents=prompt,
             schema=TriageCardOutput,
             system_instruction=system,
@@ -225,17 +258,15 @@ class GeminiClient:
         work: dict[str, Any],
         fulltext: FullTextResult,
         prior_papers: list[dict[str, Any]],
-        active_questions: list[dict[str, Any]],
+        active_questions: list[dict[str, Any]] | None = None,
         extraction_questions: list[dict[str, Any]] | None = None,
+        *,
+        model: str | None = None,
+        prompts: dict[str, str] | None = None,
     ) -> DeepAnalysisOutput:
         """Run deep structured synthesis on a paper relative to one scientific area."""
-        system = (
-            "You are an expert scientific analyst maintaining a per-area knowledge frontier. "
-            "Extract grounded claims, methods, datasets, limitations, and verbatim grounding "
-            "quotes. Relate the paper ONLY to the provided prior paper work_ids, and emit "
-            "atomic question mutations referencing existing question ids when updating them. "
-            "Do not fabricate IDs, statistics, or citations."
-        )
+        system = resolve_prompt(prompts, "analyze_paper_system")
+        task = resolve_prompt(prompts, "analyze_paper_task")
         prior_summary = [
             {
                 "work_id": p.get("work_id") or p.get("id"),
@@ -247,15 +278,21 @@ class GeminiClient:
             }
             for p in prior_papers
         ]
-        questions_summary = [
-            {
-                "id": q.get("id"),
-                "question_text": q.get("question_text"),
-                "status": q.get("status"),
-                "rationale": q.get("rationale"),
-            }
-            for q in active_questions
-        ]
+        questions_block = ""
+        if active_questions:
+            questions_summary = [
+                {
+                    "id": q.get("id"),
+                    "question_text": q.get("question_text"),
+                    "status": q.get("status"),
+                    "rationale": q.get("rationale"),
+                }
+                for q in active_questions
+            ]
+            questions_block = (
+                "Active scientific questions in this area (use exact id values when mutating):\n"
+                f"{json.dumps(questions_summary, ensure_ascii=False)}\n\n"
+            )
         extraction_block = ""
         if extraction_questions:
             ext_summary = [
@@ -286,21 +323,33 @@ class GeminiClient:
             f"- Full-text source: {fulltext.source}\n\n"
             f"Prior included papers in this area (use exact work_id values for relations):\n"
             f"{json.dumps(prior_summary, ensure_ascii=False)}\n\n"
-            f"Active scientific questions in this area (use exact id values when mutating):\n"
-            f"{json.dumps(questions_summary, ensure_ascii=False)}\n\n"
+            f"{questions_block}"
             f"{extraction_block}"
         )
+
+        guardrail = (
+            "Use ONLY exact provided work_id values for relations and exact provided question_id "
+            "values for question_answers; do not fabricate IDs, statistics, or citations."
+        )
+        if not active_questions:
+            guardrail += " Return an empty question_mutations list."
 
         contents = self._build_source_contents(
             header=header,
             work=work,
             fulltext=fulltext,
-            pdf_instruction="Analyze the attached PDF and return the structured deep analysis JSON.",
-            text_instruction="Return the structured deep analysis JSON grounded strictly in the text.",
+            pdf_instruction=(
+                f"{task}\nAnalyze the attached PDF and return valid JSON matching "
+                f"DeepAnalysisOutput. {guardrail}"
+            ),
+            text_instruction=(
+                f"{task}\nReturn valid JSON matching DeepAnalysisOutput grounded strictly "
+                f"in the text. {guardrail}"
+            ),
         )
 
         output = self._generate_structured(
-            model=self.settings.gemini_analysis_model,
+            model=model or self.settings.gemini_analysis_model,
             contents=contents,
             schema=DeepAnalysisOutput,
             system_instruction=system,
@@ -325,16 +374,13 @@ class GeminiClient:
         fulltext: FullTextResult,
         missing_questions: list[dict[str, Any]],
         analysis_summary: str | None = None,
+        *,
+        model: str | None = None,
+        prompts: dict[str, str] | None = None,
     ) -> BackfillAnswersOutput:
         """Answer newly added extraction questions for an already-analyzed paper."""
-        system = (
-            "You are an expert scientific analyst answering specific structured extraction "
-            "questions for a single paper in one scientific area. Answer every requested "
-            "question concisely (1-3 sentences) using exact question_id values. Set confidence "
-            'to "high", "medium", or "not_stated" (use "not_stated" if the paper does not '
-            "specify the information). Include a brief verbatim evidence_quote when available. "
-            "Do not fabricate findings, numbers, or IDs."
-        )
+        system = resolve_prompt(prompts, "backfill_extraction_system")
+        task = resolve_prompt(prompts, "backfill_extraction_task")
         ext_summary = [
             {
                 "question_id": q.get("id"),
@@ -363,19 +409,24 @@ class GeminiClient:
             "Extraction questions to answer (use exact question_id values):\n"
             f"{json.dumps(ext_summary, ensure_ascii=False)}\n\n"
         )
+        guardrail = (
+            "Use exact provided question_id values and return valid JSON matching "
+            "BackfillAnswersOutput."
+        )
         contents = self._build_source_contents(
             header=header,
             work=work,
             fulltext=fulltext,
             pdf_instruction=(
-                "Answer every extraction question from the attached PDF and return the JSON."
+                f"{task}\nAnswer every extraction question from the attached PDF. {guardrail}"
             ),
             text_instruction=(
-                "Answer every extraction question grounded strictly in the text and return the JSON."
+                f"{task}\nAnswer every extraction question grounded strictly in the text. "
+                f"{guardrail}"
             ),
         )
         return self._generate_structured(
-            model=self.settings.gemini_analysis_model,
+            model=model or self.settings.gemini_analysis_model,
             contents=contents,
             schema=BackfillAnswersOutput,
             system_instruction=system,
@@ -390,52 +441,16 @@ class GeminiClient:
         priority2_papers: list[dict[str, Any]],
         synthesis_questions: list[dict[str, Any]],
         active_frontier_questions: list[dict[str, Any]],
+        *,
+        model: str | None = None,
+        prompts: dict[str, str] | None = None,
     ) -> AreaSynthesisBatchOutput:
         """Synthesize area-wide answers prioritizing Priority 1 Seed papers over Priority 2."""
-        system = (
-            "You are a senior scientific editor writing an area-wide literature synthesis. "
-            "Treat [PRIORITY 1 - SEED] papers as the primary source of information for "
-            "analyzing the combined area, and treat [PRIORITY 2] papers as supporting context "
-            "and recent extensions. Answer every synthesis question clearly in Markdown using "
-            "the exact question_id provided. cited_work_ids MUST ONLY contain exact work_id "
-            "values from the provided papers; never fabricate IDs, claims, or citations. "
-            "Note when evidence is preliminary or conflicting across papers."
-        )
+        system = resolve_prompt(prompts, "synthesize_area_system")
+        task = resolve_prompt(prompts, "synthesize_area_task")
 
-        def _format_paper(item: dict[str, Any], tier_label: str) -> dict[str, Any]:
-            work = item.get("work") if isinstance(item.get("work"), dict) else {}
-            analysis = item.get("analysis") if isinstance(item.get("analysis"), dict) else {}
-            answers = item.get("answers") or []
-            formatted_answers = [
-                {
-                    "label": a.get("label") or a.get("question_id"),
-                    "answer": a.get("answer_text"),
-                    "confidence": a.get("confidence"),
-                }
-                for a in answers
-                if a.get("answer_text")
-            ]
-            return {
-                "tier": tier_label,
-                "work_id": item.get("work_id") or work.get("id"),
-                "title": work.get("title"),
-                "published_at": str(work.get("published_at") or ""),
-                "venue": work.get("venue"),
-                "summary": (
-                    analysis.get("main_findings_summary")
-                    or item.get("tldr")
-                    or work.get("abstract")
-                    or ""
-                ),
-                "frontier_movement": analysis.get("frontier_movement_summary") or "",
-                "methods_tags": analysis.get("methods_tags") or [],
-                "datasets_tags": analysis.get("datasets_tags") or [],
-                "novelty_score": analysis.get("novelty_score"),
-                "extraction_answers": formatted_answers,
-            }
-
-        p1_block = [_format_paper(p, "[PRIORITY 1 - SEED]") for p in seed_papers]
-        p2_block = [_format_paper(p, "[PRIORITY 2]") for p in priority2_papers]
+        p1_block = [_format_synthesis_paper(p, "[PRIORITY 1 - SEED]") for p in seed_papers]
+        p2_block = [_format_synthesis_paper(p, "[PRIORITY 2]") for p in priority2_papers]
         frontier_summary = [
             {
                 "id": q.get("id"),
@@ -463,14 +478,80 @@ class GeminiClient:
             f"{json.dumps(p2_block, ensure_ascii=False)}\n\n"
             f"Living frontier scientific questions in this area:\n"
             f"{json.dumps(frontier_summary, ensure_ascii=False)}\n\n"
-            f"Synthesis questions to answer (use exact question_id values; return concise, "
-            f"well-structured Markdown answers and cite ONLY exact provided work_id values):\n"
-            f"{json.dumps(synth_summary, ensure_ascii=False)}\n"
+            f"Synthesis questions to answer:\n"
+            f"{json.dumps(synth_summary, ensure_ascii=False)}\n\n"
+            f"{task}\n\n"
+            "Structural requirements: Return valid JSON matching AreaSynthesisBatchOutput. "
+            "Use exact provided question_id values and include in cited_work_ids ONLY exact "
+            "work_id values from the provided papers."
+        )
+        effective_model = (
+            model
+            or getattr(self.settings, "gemini_synthesis_model", None)
+            or self.settings.gemini_analysis_model
         )
         return self._generate_structured(
-            model=self.settings.gemini_analysis_model,
+            model=effective_model,
             contents=prompt,
             schema=AreaSynthesisBatchOutput,
+            system_instruction=system,
+            temperature=0.2,
+        )
+
+    def synthesize_frontier_questions(
+        self,
+        area_name: str,
+        area_description: str,
+        seed_papers: list[dict[str, Any]],
+        priority2_papers: list[dict[str, Any]],
+        active_frontier_questions: list[dict[str, Any]],
+        *,
+        model: str | None = None,
+        prompts: dict[str, str] | None = None,
+    ) -> FrontierSynthesisOutput:
+        """Synthesize atomic living frontier question mutations from the area corpus."""
+        system = resolve_prompt(prompts, "synthesize_frontier_system")
+        task = resolve_prompt(prompts, "synthesize_frontier_task")
+
+        p1_block = [_format_synthesis_paper(p, "[PRIORITY 1 - SEED]") for p in seed_papers]
+        p2_block = [_format_synthesis_paper(p, "[PRIORITY 2]") for p in priority2_papers]
+        frontier_summary = [
+            {
+                "id": q.get("id"),
+                "question_text": q.get("question_text"),
+                "status": q.get("status"),
+                "momentum_score": q.get("momentum_score"),
+                "rationale": q.get("rationale"),
+            }
+            for q in active_frontier_questions
+        ]
+
+        prompt = (
+            f"Scientific area: {area_name}\n"
+            f"Area description: {area_description}\n\n"
+            f"[PRIORITY 1 - SEED] Papers (PRIMARY SOURCE — {len(p1_block)} papers):\n"
+            f"{json.dumps(p1_block, ensure_ascii=False)}\n\n"
+            f"[PRIORITY 2] Papers (SUPPORTING CONTEXT — {len(p2_block)} papers):\n"
+            f"{json.dumps(p2_block, ensure_ascii=False)}\n\n"
+            f"Existing active frontier scientific questions:\n"
+            f"{json.dumps(frontier_summary, ensure_ascii=False)}\n\n"
+            f"{task}\n\n"
+            "Structural requirements: Return valid JSON matching FrontierSynthesisOutput with "
+            "question_mutations. For updates (refine, add_evidence, partially_address, resolve, "
+            "branch), use the EXACT existing id value as question_id. Set supporting_work_id ONLY "
+            "to an exact work_id from the provided papers (or null if synthesized across multiple "
+            "papers). Never fabricate IDs, claims, or citations."
+        )
+        effective_model = (
+            model
+            or getattr(self.settings, "gemini_frontier_model", None)
+            or getattr(self.settings, "gemini_synthesis_model", None)
+            or self.settings.gemini_analysis_model
+        )
+        return self._generate_structured(
+            model=effective_model,
+            contents=prompt,
+            schema=FrontierSynthesisOutput,
             system_instruction=system,
             temperature=0.2,
         )

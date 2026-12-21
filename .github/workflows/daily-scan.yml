@@ -31,6 +31,14 @@ on:
         description: Optional relevance threshold (0.0-1.0) below which candidates are auto-declined
         required: false
         type: string
+      synthesis_target:
+        description: Optional synthesis target (all, insights, frontier) when mode is synthesize
+        required: false
+        type: string
+      model_override:
+        description: Optional Gemini model override for synthesize runs
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -68,6 +76,8 @@ jobs:
           INPUT_LOOKBACK_DAYS: ${{ inputs.lookback_days }}
           INPUT_MAX_CANDIDATES: ${{ inputs.max_candidates }}
           INPUT_AUTO_DECLINE_THRESHOLD: ${{ inputs.auto_decline_threshold }}
+          INPUT_SYNTHESIS_TARGET: ${{ inputs.synthesis_target }}
+          INPUT_MODEL_OVERRIDE: ${{ inputs.model_override }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -111,6 +121,15 @@ jobs:
 
           if [ -n "${INPUT_AUTO_DECLINE_THRESHOLD:-}" ] && { [ "${SCAN_MODE}" = "scan" ] || [ "${SCAN_MODE}" = "run-daily" ]; }; then
             args+=(--auto-decline-threshold "${INPUT_AUTO_DECLINE_THRESHOLD}")
+          fi
+
+          if [ "${SCAN_MODE}" = "synthesize" ]; then
+            if [ -n "${INPUT_SYNTHESIS_TARGET:-}" ]; then
+              args+=(--target "${INPUT_SYNTHESIS_TARGET}")
+            fi
+            if [ -n "${INPUT_MODEL_OVERRIDE:-}" ]; then
+              args+=(--model "${INPUT_MODEL_OVERRIDE}")
+            fi
           fi
 
           python -m app.cli "${args[@]}"

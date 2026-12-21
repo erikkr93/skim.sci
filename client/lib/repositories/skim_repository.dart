@@ -531,11 +531,15 @@ class SkimRepository {
 
   // --- Interactive Area Chat ---
 
-  Future<List<AreaChatSession>> listChatSessions(String areaId) async {
+  Future<List<AreaChatSession>> listChatSessions(
+    String areaId, {
+    String chatKind = 'insights',
+  }) async {
     final rows = await _client
         .from('area_chat_sessions')
         .select()
         .eq('area_id', areaId)
+        .eq('chat_kind', chatKind)
         .order('updated_at', ascending: false);
     return rows.map(AreaChatSession.fromJson).toList();
   }
@@ -555,13 +559,19 @@ class SkimRepository {
     String? sessionId,
     required String message,
     String scope = 'all_included',
+    String chatKind = 'insights',
+    String? model,
   }) async {
+    final trimmedModel = model?.trim();
     final body = <String, dynamic>{
       'area_id': areaId,
       'message': message.trim(),
       'scope': scope,
+      'chat_kind': chatKind,
       if (sessionId != null && sessionId.trim().isNotEmpty)
         'session_id': sessionId.trim(),
+      if (trimmedModel != null && trimmedModel.isNotEmpty)
+        'model': trimmedModel,
     };
 
     final response = await _client.functions.invoke(
@@ -588,6 +598,67 @@ class SkimRepository {
     );
   }
 
+  // --- User LLM Settings ---
+
+  Future<UserLlmSettings> getUserLlmSettings() async {
+    final user = currentUser;
+    if (user == null) {
+      return UserLlmSettings.empty();
+    }
+    final row = await _client
+        .from('user_llm_settings')
+        .select()
+        .eq('user_id', user.id)
+        .maybeSingle();
+    if (row == null) {
+      return UserLlmSettings.empty(user.id);
+    }
+    return UserLlmSettings.fromJson(row);
+  }
+
+  Future<UserLlmSettings> saveUserLlmSettings({
+    required Map<String, String> models,
+    required Map<String, String> prompts,
+  }) async {
+    final user = currentUser;
+    if (user == null) {
+      throw const AuthException(
+        'You must be signed in to save LLM settings.',
+      );
+    }
+    final cleanModels = <String, String>{};
+    models.forEach((String key, String value) {
+      final k = key.trim();
+      final v = value.trim();
+      if (k.isNotEmpty && v.isNotEmpty) {
+        cleanModels[k] = v;
+      }
+    });
+    final cleanPrompts = <String, String>{};
+    prompts.forEach((String key, String value) {
+      final k = key.trim();
+      final v = value.trim();
+      if (k.isNotEmpty && v.isNotEmpty) {
+        cleanPrompts[k] = v;
+      }
+    });
+
+    final row = await _client
+        .from('user_llm_settings')
+        .upsert(
+          <String, dynamic>{
+            'user_id': user.id,
+            'models': cleanModels,
+            'prompts': cleanPrompts,
+            'updated_at': DateTime.now().toUtc().toIso8601String(),
+          },
+          onConflict: 'user_id',
+        )
+        .select()
+        .single();
+    return UserLlmSettings.fromJson(row);
+  }
+
   // --- Pipeline Triggers (Edge Function -> GitHub Actions) ---
 
   /// Triggers the `trigger-pipeline` Supabase Edge Function to dispatch
@@ -598,7 +669,11 @@ class SkimRepository {
     int? lookbackDays,
     int? maxCandidates,
     double? autoDeclineThreshold,
+    String? synthesisTarget,
+    String? modelOverride,
   }) async {
+    final trimmedTarget = synthesisTarget?.trim();
+    final trimmedModelOverride = modelOverride?.trim();
     final body = <String, dynamic>{
       'mode': mode,
       if (areaId != null && areaId.trim().isNotEmpty) 'area_id': areaId.trim(),
@@ -606,6 +681,10 @@ class SkimRepository {
       if (maxCandidates != null) 'max_candidates': maxCandidates,
       if (autoDeclineThreshold != null)
         'auto_decline_threshold': autoDeclineThreshold,
+      if (trimmedTarget != null && trimmedTarget.isNotEmpty)
+        'synthesis_target': trimmedTarget,
+      if (trimmedModelOverride != null && trimmedModelOverride.isNotEmpty)
+        'model_override': trimmedModelOverride,
     };
 
     final response = await _client.functions.invoke(

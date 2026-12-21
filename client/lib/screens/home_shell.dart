@@ -8,6 +8,7 @@ import '../widgets/theme_mode_button.dart';
 import 'area_synthesis_screen.dart';
 import 'areas_screen.dart';
 import 'included_papers_screen.dart';
+import 'llm_settings_screen.dart';
 import 'questions_screen.dart';
 import 'triage_deck_screen.dart';
 
@@ -17,6 +18,7 @@ class HomeShell extends ConsumerWidget {
   static const String _menuThemeSystem = 'theme_system';
   static const String _menuThemeLight = 'theme_light';
   static const String _menuThemeDark = 'theme_dark';
+  static const String _menuLlmSettings = 'llm_settings';
   static const String _menuSignOut = 'sign_out';
 
   @override
@@ -187,6 +189,12 @@ class HomeShell extends ConsumerWidget {
         ),
       ),
       actions: <Widget>[
+        IconButton(
+          tooltip: 'LLM models & prompts',
+          icon: const Icon(Icons.tune_rounded),
+          onPressed: () => LlmSettingsScreen.open(context),
+        ),
+        const SizedBox(width: 2),
         const ThemeModeButton(),
         const SizedBox(width: 4),
         PopupMenuButton<String>(
@@ -206,6 +214,8 @@ class HomeShell extends ConsumerWidget {
                 await ref
                     .read(themeModeProvider.notifier)
                     .setThemeMode(ThemeMode.dark);
+              case _menuLlmSettings:
+                LlmSettingsScreen.open(context);
               case _menuSignOut:
                 await ref.read(skimRepositoryProvider).signOut();
             }
@@ -256,6 +266,16 @@ class HomeShell extends ConsumerWidget {
               skimColors: skimColors,
             ),
             const PopupMenuDivider(),
+            const PopupMenuItem<String>(
+              value: _menuLlmSettings,
+              child: Row(
+                children: <Widget>[
+                  Icon(Icons.tune_rounded, size: 18),
+                  SizedBox(width: 10),
+                  Text('LLM models & prompts'),
+                ],
+              ),
+            ),
             const PopupMenuItem<String>(
               value: _menuSignOut,
               child: Row(

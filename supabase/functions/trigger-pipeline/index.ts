@@ -9,6 +9,8 @@ const CORS_HEADERS: Record<string, string> = {
 };
 
 const VALID_MODES = new Set(["run-daily", "scan", "analyze", "synthesize"]);
+const VALID_SYNTHESIS_TARGETS = new Set(["all", "insights", "frontier"]);
+const MODEL_ID_REGEX = /^[a-zA-Z0-9._-]{3,80}$/;
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -194,6 +196,54 @@ Deno.serve(async (req: Request): Promise<Response> => {
     autoDeclineThreshold = Math.min(1.0, Math.max(0.0, parsedThreshold));
   }
 
+  let synthesisTarget: string | null = null;
+  if (
+    payload.synthesis_target !== undefined &&
+    payload.synthesis_target !== null &&
+    payload.synthesis_target !== ""
+  ) {
+    if (typeof payload.synthesis_target !== "string") {
+      return jsonResponse(
+        { ok: false, error: "synthesis_target must be a string" },
+        400,
+      );
+    }
+    const trimmedTarget = payload.synthesis_target.trim();
+    if (trimmedTarget.length > 0) {
+      if (!VALID_SYNTHESIS_TARGETS.has(trimmedTarget)) {
+        return jsonResponse(
+          { ok: false, error: `Invalid synthesis_target: ${trimmedTarget}` },
+          400,
+        );
+      }
+      synthesisTarget = trimmedTarget;
+    }
+  }
+
+  let modelOverride: string | null = null;
+  if (
+    payload.model_override !== undefined &&
+    payload.model_override !== null &&
+    payload.model_override !== ""
+  ) {
+    if (typeof payload.model_override !== "string") {
+      return jsonResponse(
+        { ok: false, error: "model_override must be a string" },
+        400,
+      );
+    }
+    const trimmedModel = payload.model_override.trim();
+    if (trimmedModel.length > 0) {
+      if (!MODEL_ID_REGEX.test(trimmedModel)) {
+        return jsonResponse(
+          { ok: false, error: `Invalid model_override: ${trimmedModel}` },
+          400,
+        );
+      }
+      modelOverride = trimmedModel;
+    }
+  }
+
   const githubToken = Deno.env.get("GITHUB_ACTIONS_TOKEN")?.trim() ?? "";
   if (!githubToken) {
     return jsonResponse(
@@ -214,6 +264,9 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const dispatchUrl =
     `https://api.github.com/repos/${repo}/actions/workflows/${workflowFile}/dispatches`;
   const supportsLookback = modeRaw !== "analyze" && modeRaw !== "synthesize";
+  const supportsSynthesisTarget = modeRaw === "synthesize";
+  const supportsModelOverride =
+    modeRaw === "synthesize" || modeRaw === "analyze";
   const inputs: Record<string, string> = {
     mode: modeRaw,
     area_id: areaId ?? "",
@@ -230,6 +283,12 @@ Deno.serve(async (req: Request): Promise<Response> => {
         ? String(autoDeclineThreshold)
         : "",
   };
+  if (supportsSynthesisTarget && synthesisTarget !== null) {
+    inputs.synthesis_target = synthesisTarget;
+  }
+  if (supportsModelOverride && modelOverride !== null) {
+    inputs.model_override = modelOverride;
+  }
 
   let ghResponse: Response;
   try {
@@ -270,6 +329,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
     lookback_days: supportsLookback ? lookbackDays : null,
     max_candidates: supportsLookback ? maxCandidates : null,
     auto_decline_threshold: supportsLookback ? autoDeclineThreshold : null,
+    synthesis_target: supportsSynthesisTarget ? synthesisTarget : null,
+    model_override: supportsModelOverride ? modelOverride : null,
     workflow_url: `https://github.com/${repo}/actions/workflows/${workflowFile}`,
   });
 });

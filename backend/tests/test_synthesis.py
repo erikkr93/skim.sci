@@ -7,6 +7,8 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from app.cli import _build_parser, main
 from app.db import SkimRepository
 from app.gemini_client import GeminiClient
@@ -16,10 +18,13 @@ from app.models import (
     BackfillAnswersOutput,
     DeepAnalysisOutput,
     FindingsStructured,
+    FrontierSynthesisOutput,
     FullTextResult,
     PaperQuestionAnswerOutput,
+    QuestionMutation,
 )
 from app.pipelines.synthesis import run_area_synthesis, synthesize_area_overview
+from app.prompts import DEFAULT_PROMPTS, resolve_prompt
 
 
 def _make_settings(**overrides: Any) -> Any:
@@ -44,6 +49,32 @@ class _FakeSynthesisRepo:
         self.included_details: dict[str, list[dict[str, Any]]] = {}
         self.frontier_questions: dict[str, list[dict[str, Any]]] = {}
         self.saved_batches: list[dict[str, Any]] = []
+        self.mutation_calls: list[dict[str, Any]] = []
+        self.llm_settings: dict[str, dict[str, dict[str, str]]] = {}
+
+    def get_user_llm_settings(self, user_id: str) -> dict[str, dict[str, str]]:
+        return self.llm_settings.get(user_id, {"models": {}, "prompts": {}})
+
+    def apply_question_mutations(
+        self,
+        area_id: str,
+        work_id: str | None = None,
+        mutations: list[QuestionMutation] | None = None,
+        embed_fn: Any = None,
+        *,
+        valid_work_ids: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        muts = list(mutations or [])
+        self.mutation_calls.append(
+            {
+                "area_id": area_id,
+                "work_id": work_id,
+                "mutations": muts,
+                "embed_fn": embed_fn,
+                "valid_work_ids": valid_work_ids,
+            }
+        )
+        return [{"action": m.action, "question_text": m.question_text} for m in muts]
 
     def list_active_areas(self, area_id: str | None = None) -> list[dict[str, Any]]:
         if area_id is not None:
@@ -210,33 +241,183 @@ def test_synthesize_area_overview_prioritizes_seeds_and_filters_citations() -> N
     assert saved["answers"][0].cited_work_ids == ["seed-new", "p2-new"]
 
 
+def test_default_prompts_has_all_canonical_keys() -> None:
+    expected_keys = {
+        "expand_area_query_system",
+        "expand_area_query_task",
+        "triage_card_system",
+        "triage_card_task",
+        "analyze_paper_system",
+        "analyze_paper_task",
+        "backfill_extraction_system",
+        "backfill_extraction_task",
+        "synthesize_area_system",
+        "synthesize_area_task",
+        "synthesize_frontier_system",
+        "synthesize_frontier_task",
+        "area_chat_system",
+        "frontier_chat_system",
+    }
+    assert set(DEFAULT_PROMPTS.keys()) == expected_keys
+    for key in expected_keys:
+        assert isinstance(DEFAULT_PROMPTS[key], str)
+        assert DEFAULT_PROMPTS[key].strip()
+
+    assert resolve_prompt(None, "area_chat_system") == DEFAULT_PROMPTS["area_chat_system"]
+    assert (
+        resolve_prompt({"area_chat_system": "   "}, "area_chat_system")
+        == DEFAULT_PROMPTS["area_chat_system"]
+    )
+    assert (
+        resolve_prompt({"area_chat_system": "  Custom prompt.  "}, "area_chat_system")
+        == "Custom prompt."
+    )
+
+
 def test_synthesize_area_overview_skips_when_empty() -> None:
     repo = _FakeSynthesisRepo()
     gemini = MagicMock()
     area = {"id": "area-empty", "name": "Empty Area", "description": "None yet."}
 
+    for target in ("all", "insights", "frontier"):
+        res_no_papers = synthesize_area_overview(
+            area,
+            repo,  # type: ignore[arg-type]
+            gemini,
+            _make_settings(),
+            target=target,
+        )
+        assert res_no_papers["status"] == "skipped"
+        assert res_no_papers["reason"] == "no_included_papers"
+        assert res_no_papers["target"] == target
+    gemini.synthesize_area.assert_not_called()
+    gemini.synthesize_frontier_questions.assert_not_called()
+
+    repo.included_details["area-empty"] = [
+        {"area_id": "area-empty", "work_id": "w-1", "priority": 1, "is_seed": True, "work": {}}
+    ]
     res_no_q = synthesize_area_overview(
         area,
         repo,  # type: ignore[arg-type]
         gemini,
         _make_settings(),
+        target="insights",
     )
     assert res_no_q["status"] == "skipped"
     assert res_no_q["reason"] == "no_synthesis_questions"
     gemini.synthesize_area.assert_not_called()
 
-    repo.synthesis_questions["area-empty"] = [
-        {"id": "sq-1", "question_text": "What changed?", "is_active": True}
+    with pytest.raises(ValueError, match="Invalid synthesis target"):
+        synthesize_area_overview(
+            area,
+            repo,  # type: ignore[arg-type]
+            gemini,
+            _make_settings(),
+            target="invalid",
+        )
+    with pytest.raises(ValueError, match="Invalid synthesis target"):
+        run_area_synthesis(repo, gemini, _make_settings(), target="invalid")  # type: ignore[arg-type]
+
+
+def test_synthesize_area_overview_targets_and_llm_settings() -> None:
+    repo = _FakeSynthesisRepo()
+    area = {
+        "id": "area-1",
+        "user_id": "user-1",
+        "name": "Protein Design",
+        "description": "De novo design.",
+    }
+    repo.llm_settings["user-1"] = {
+        "models": {
+            "synthesis": "gemini-synth-custom",
+            "frontier": "gemini-frontier-custom",
+        },
+        "prompts": {
+            "synthesize_area_system": "Custom synth sys",
+            "synthesize_frontier_system": "Custom frontier sys",
+        },
+    }
+    repo.included_details["area-1"] = [
+        {
+            "area_id": "area-1",
+            "work_id": "seed-1",
+            "priority": 1,
+            "is_seed": True,
+            "work": {"id": "seed-1", "title": "Seed 1", "published_at": "2026-01-01"},
+        },
+        {
+            "area_id": "area-1",
+            "work_id": "p2-1",
+            "priority": 2,
+            "is_seed": False,
+            "work": {"id": "p2-1", "title": "P2 1", "published_at": "2026-02-01"},
+        },
     ]
-    res_no_papers = synthesize_area_overview(
+    repo.frontier_questions["area-1"] = [
+        {"id": "fq-1", "question_text": "Open Q?", "status": "open", "momentum_score": 2.0}
+    ]
+
+    gemini = MagicMock()
+    mut = QuestionMutation(
+        action="add_evidence",
+        question_id="fq-1",
+        question_text="Open Q?",
+        summary="Seed 1 adds evidence.",
+        supporting_work_id="seed-1",
+    )
+    gemini.synthesize_frontier_questions.return_value = FrontierSynthesisOutput(
+        question_mutations=[mut]
+    )
+
+    # target="frontier" succeeds even with zero synthesis_questions
+    res_frontier = synthesize_area_overview(
         area,
         repo,  # type: ignore[arg-type]
         gemini,
         _make_settings(),
+        target="frontier",
     )
-    assert res_no_papers["status"] == "skipped"
-    assert res_no_papers["reason"] == "no_included_papers"
+    assert res_frontier["status"] == "completed"
+    assert res_frontier["target"] == "frontier"
+    assert res_frontier["answers_saved"] == 0
+    assert res_frontier["question_mutations_applied"] == 1
+    assert res_frontier["frontier_model_used"] == "gemini-frontier-custom"
     gemini.synthesize_area.assert_not_called()
+    f_kw = gemini.synthesize_frontier_questions.call_args.kwargs
+    assert f_kw["model"] == "gemini-frontier-custom"
+    assert f_kw["prompts"]["synthesize_frontier_system"] == "Custom frontier sys"
+    assert repo.mutation_calls[0]["work_id"] is None
+    assert repo.mutation_calls[0]["valid_work_ids"] == {"seed-1", "p2-1"}
+
+    # model_override beats user_llm_settings for insights target
+    repo.synthesis_questions["area-1"] = [
+        {"id": "sq-1", "question_text": "Summary?", "is_active": True}
+    ]
+    gemini.synthesize_area.return_value = AreaSynthesisBatchOutput(
+        answers=[
+            AreaSynthesisAnswerOutput(
+                question_id="sq-1",
+                answer_markdown="Answer.",
+                cited_work_ids=["seed-1"],
+            )
+        ]
+    )
+    gemini.synthesize_frontier_questions.reset_mock()
+    res_insights = synthesize_area_overview(
+        area,
+        repo,  # type: ignore[arg-type]
+        gemini,
+        _make_settings(),
+        target="insights",
+        model_override="gemini-3.1-pro-preview",
+    )
+    assert res_insights["status"] == "completed"
+    assert res_insights["answers_saved"] == 1
+    assert res_insights["question_mutations_applied"] == 0
+    assert res_insights["model_used"] == "gemini-3.1-pro-preview"
+    gemini.synthesize_frontier_questions.assert_not_called()
+    assert gemini.synthesize_area.call_args.kwargs["model"] == "gemini-3.1-pro-preview"
+    assert repo.saved_batches[-1]["model_used"] == "gemini-3.1-pro-preview"
 
 
 def test_run_area_synthesis_isolates_failures() -> None:
@@ -399,6 +580,118 @@ def test_gemini_client_prompts_for_extraction_backfill_and_synthesis() -> None:
     assert "[PRIORITY 2]" in synth_call["contents"]
     assert "seed-1" in synth_call["contents"]
     assert "p2-1" in synth_call["contents"]
+
+
+def test_gemini_client_synthesize_frontier_and_prompt_overrides() -> None:
+    fake_sdk = MagicMock()
+    captured_calls: list[dict[str, Any]] = []
+
+    def _fake_generate_content(**kwargs: Any) -> Any:
+        captured_calls.append(kwargs)
+        schema = kwargs["config"].response_schema
+        if schema is DeepAnalysisOutput:
+            return SimpleNamespace(
+                parsed=DeepAnalysisOutput(
+                    main_findings_summary="Summary",
+                    findings_structured=FindingsStructured(
+                        core_claim="Claim",
+                        methodology="Method",
+                        key_results=["r1"],
+                        limitations=["l1"],
+                        evidence_strength="moderate",
+                    ),
+                    frontier_movement_summary="Movement",
+                    novelty_score=0.7,
+                )
+            )
+        return SimpleNamespace(
+            parsed=FrontierSynthesisOutput(
+                question_mutations=[
+                    QuestionMutation(
+                        action="add_evidence",
+                        question_id="fq-1",
+                        question_text="Can models generalize?",
+                        summary="New benchmark evidence.",
+                        supporting_work_id="seed-1",
+                    )
+                ]
+            )
+        )
+
+    fake_sdk.models.generate_content.side_effect = _fake_generate_content
+    settings = _make_settings(
+        gemini_synthesis_model="gemini-synth-default",
+        gemini_frontier_model="gemini-frontier-default",
+    )
+    client = GeminiClient(settings, client=fake_sdk)
+
+    # Empty active_questions omits frontier mutation block from analyze_paper
+    client.analyze_paper(
+        area_name="ML",
+        area_description="Machine learning",
+        work={"id": "w-1", "title": "Paper", "abstract": "Abs"},
+        fulltext=FullTextResult(source="none"),
+        prior_papers=[],
+        active_questions=[],
+    )
+    assert "Active scientific questions in this area" not in captured_calls[-1]["contents"][0]
+    assert "empty question_mutations" in captured_calls[-1]["contents"][0]
+
+    # synthesize_frontier_questions resolves gemini_frontier_model & custom prompts
+    out = client.synthesize_frontier_questions(
+        area_name="ML",
+        area_description="Machine learning",
+        seed_papers=[
+            {
+                "work_id": "seed-1",
+                "work": {"title": "Seed Paper"},
+                "analysis": {"main_findings_summary": "Key seed finding."},
+                "answers": [],
+            }
+        ],
+        priority2_papers=[
+            {
+                "work_id": "p2-1",
+                "work": {"title": "P2 Paper"},
+                "analysis": {"main_findings_summary": "Supporting."},
+                "answers": [],
+            }
+        ],
+        active_frontier_questions=[
+            {
+                "id": "fq-1",
+                "question_text": "Can models generalize?",
+                "status": "open",
+                "momentum_score": 3.0,
+                "rationale": "Core open challenge.",
+            }
+        ],
+        prompts={
+            "synthesize_frontier_system": "CUSTOM FRONTIER SYSTEM",
+            "synthesize_frontier_task": "CUSTOM FRONTIER TASK",
+        },
+    )
+    assert len(out.question_mutations) == 1
+    f_call = captured_calls[-1]
+    assert f_call["model"] == "gemini-frontier-default"
+    assert f_call["config"].system_instruction == "CUSTOM FRONTIER SYSTEM"
+    assert "CUSTOM FRONTIER TASK" in f_call["contents"]
+    assert "[PRIORITY 1 - SEED]" in f_call["contents"]
+    assert "[PRIORITY 2]" in f_call["contents"]
+    assert "supporting_work_id" in f_call["contents"]
+    assert "fq-1" in f_call["contents"]
+    assert "momentum_score" in f_call["contents"]
+
+    # Explicit model kwarg overrides settings
+    client.synthesize_frontier_questions(
+        area_name="ML",
+        area_description="Machine learning",
+        seed_papers=[],
+        priority2_papers=[],
+        active_frontier_questions=[],
+        model="gemini-override-model",
+    )
+    assert captured_calls[-1]["model"] == "gemini-override-model"
 
 
 def test_repository_new_methods_query_and_upsert() -> None:
@@ -574,22 +867,148 @@ def test_repository_new_methods_query_and_upsert() -> None:
     assert by_id["w-p2"]["analysis"] is None
 
 
+def test_repository_llm_settings_and_supporting_work_id() -> None:
+    events: list[dict[str, Any]] = []
+    select_calls = 0
+
+    class _Query:
+        def __init__(self, table_name: str) -> None:
+            self.table_name = table_name
+            self._op = "select"
+            self._payload: Any = None
+            self._filters: dict[str, Any] = {}
+
+        def select(self, _cols: str) -> _Query:
+            return self
+
+        def eq(self, col: str, val: Any) -> _Query:
+            self._filters[col] = val
+            return self
+
+        def limit(self, _n: int) -> _Query:
+            return self
+
+        def insert(self, payload: Any) -> _Query:
+            self._op = "insert"
+            self._payload = payload
+            return self
+
+        def update(self, payload: Any) -> _Query:
+            self._op = "update"
+            self._payload = payload
+            return self
+
+        def execute(self) -> Any:
+            nonlocal select_calls
+            if self.table_name == "user_llm_settings":
+                select_calls += 1
+                return SimpleNamespace(
+                    data=[
+                        {
+                            "models": {
+                                "synthesis": "  gemini-3.1-pro-preview  ",
+                                "chat": "   ",
+                                "bad": 123,
+                            },
+                            "prompts": {
+                                "area_chat_system": "  Concise mode. ",
+                                "frontier_chat_system": "",
+                            },
+                        }
+                    ]
+                )
+            if self.table_name == "scientific_questions" and self._op == "insert":
+                row = {"id": "q-new", **self._payload}
+                return SimpleNamespace(data=[row])
+            if self.table_name == "question_events" and self._op == "insert":
+                events.append(dict(self._payload))
+                return SimpleNamespace(data=[self._payload])
+            return SimpleNamespace(data=[])
+
+    fake_sb = MagicMock()
+    fake_sb.table.side_effect = _Query
+    repo = SkimRepository(_make_settings(), client=fake_sb)
+
+    assert repo.get_user_llm_settings("   ") == {"models": {}, "prompts": {}}
+    loaded_1 = repo.get_user_llm_settings("user-1")
+    loaded_2 = repo.get_user_llm_settings("user-1")
+    assert select_calls == 1  # cached
+    assert loaded_1 == loaded_2
+    assert loaded_1 == {
+        "models": {"synthesis": "gemini-3.1-pro-preview"},
+        "prompts": {"area_chat_system": "Concise mode."},
+    }
+
+    # Missing table / exception falls back safely
+    err_sb = MagicMock()
+    err_sb.table.side_effect = RuntimeError("table missing")
+    err_repo = SkimRepository(_make_settings(), client=err_sb)
+    assert err_repo.get_user_llm_settings("user-x") == {"models": {}, "prompts": {}}
+
+    # apply_question_mutations validates supporting_work_id against valid_work_ids
+    repo.apply_question_mutations(
+        "area-1",
+        work_id=None,
+        mutations=[
+            QuestionMutation(
+                action="create",
+                question_text="Valid supporting work?",
+                summary="Supported by seed-1.",
+                supporting_work_id="seed-1",
+            ),
+            QuestionMutation(
+                action="create",
+                question_text="Invalid supporting work?",
+                summary="Hallucinated ID.",
+                supporting_work_id="hallucinated-id",
+            ),
+        ],
+        valid_work_ids={"seed-1"},
+    )
+    assert events[0]["work_id"] == "seed-1"
+    assert events[1]["work_id"] is None
+
+
 def test_cli_synthesize_subcommand_and_exit_code(capsys: Any) -> None:
     parser = _build_parser()
-    parsed = parser.parse_args(["synthesize", "--area-id", "area-42"])
+    parsed = parser.parse_args(
+        [
+            "synthesize",
+            "--area-id",
+            "area-42",
+            "--target",
+            "frontier",
+            "--model",
+            "gemini-3.1-pro-preview",
+        ]
+    )
     assert parsed.command == "synthesize"
     assert parsed.area_id == "area-42"
+    assert parsed.target == "frontier"
+    assert parsed.model == "gemini-3.1-pro-preview"
 
     fake_runtime = (_make_settings(), MagicMock(), MagicMock(), MagicMock())
+    synth_mock = MagicMock(
+        return_value=[{"area_id": "area-42", "status": "completed", "answers_saved": 2}]
+    )
     with (
         patch("app.cli._init_runtime", return_value=fake_runtime),
-        patch(
-            "app.pipelines.synthesis.run_area_synthesis",
-            return_value=[{"area_id": "area-42", "status": "completed", "answers_saved": 2}],
-        ),
+        patch("app.pipelines.synthesis.run_area_synthesis", synth_mock),
     ):
-        rc = main(["synthesize", "--area-id", "area-42"])
+        rc = main(
+            [
+                "synthesize",
+                "--area-id",
+                "area-42",
+                "--target",
+                "frontier",
+                "--model",
+                "gemini-3.1-pro-preview",
+            ]
+        )
     assert rc == 0
+    assert synth_mock.call_args.kwargs["target"] == "frontier"
+    assert synth_mock.call_args.kwargs["model_override"] == "gemini-3.1-pro-preview"
     payload = json.loads(capsys.readouterr().out)
     assert payload["command"] == "synthesize"
     assert payload["runs_count"] == 1
@@ -603,3 +1022,27 @@ def test_cli_synthesize_subcommand_and_exit_code(capsys: Any) -> None:
     ):
         rc_fail = main(["synthesize"])
     assert rc_fail == 1
+
+
+def test_cli_analyze_and_run_daily_do_not_call_synthesis(capsys: Any) -> None:
+    fake_runtime = (_make_settings(), MagicMock(), MagicMock(), MagicMock())
+    synth_mock = MagicMock()
+    with (
+        patch("app.cli._init_runtime", return_value=fake_runtime),
+        patch(
+            "app.pipelines.analysis.run_pending_analyses",
+            return_value=[{"area_id": "a1", "work_id": "w1", "status": "completed"}],
+        ),
+        patch("app.pipelines.analysis.backfill_missing_extraction_answers", return_value=[]),
+        patch("app.pipelines.discovery.run_all_areas_discovery", return_value=[]),
+        patch("app.pipelines.synthesis.run_area_synthesis", synth_mock),
+    ):
+        assert main(["analyze"]) == 0
+        analyze_out = json.loads(capsys.readouterr().out)
+        assert analyze_out["synthesize"] == {"runs_count": 0, "runs": []}
+
+        assert main(["run-daily"]) == 0
+        daily_out = json.loads(capsys.readouterr().out)
+        assert daily_out["synthesize"] == {"runs_count": 0, "runs": []}
+
+    synth_mock.assert_not_called()

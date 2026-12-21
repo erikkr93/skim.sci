@@ -8,7 +8,24 @@ import 'package:intl/intl.dart';
 import '../models/skim_models.dart';
 import '../providers/skim_providers.dart';
 import '../theme/skim_theme.dart';
+import '../widgets/area_grounded_chat_pane.dart';
 import '../widgets/status_badges.dart';
+import '../widgets/synthesis_options_dialog.dart';
+import 'llm_settings_screen.dart';
+
+const List<String> _kFrontierStarterPrompts = <String>[
+  'Which open frontier questions have the highest momentum and why?',
+  'Where do our P1 seed and P2 papers disagree on an open problem?',
+  'Propose a concrete next study to address our top unresolved question.',
+];
+
+String _frontierTargetLabel(String target) {
+  return switch (target) {
+    'insights' => 'Insights',
+    'frontier' => 'Frontier questions',
+    _ => 'Insights & Frontier',
+  };
+}
 
 class QuestionsScreen extends ConsumerStatefulWidget {
   const QuestionsScreen({super.key, required this.area});
@@ -19,10 +36,17 @@ class QuestionsScreen extends ConsumerStatefulWidget {
   ConsumerState<QuestionsScreen> createState() => _QuestionsScreenState();
 }
 
-class _QuestionsScreenState extends ConsumerState<QuestionsScreen> {
+class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
+    with SingleTickerProviderStateMixin {
   final TextEditingController _searchController = TextEditingController();
+  late final TabController _tabController =
+      TabController(length: 2, vsync: this);
+
   String _selectedStatusFilter = 'all';
   String _searchQuery = '';
+  bool _isSynthesizing = false;
+  String? _draftPrompt;
+  int _draftRevision = 0;
 
   static const List<(String, String)> _baseFilters = <(String, String)>[
     ('all', 'All'),
@@ -34,6 +58,7 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen> {
 
   @override
   void dispose() {
+    _tabController.dispose();
     _searchController.dispose();
     super.dispose();
   }
@@ -44,6 +69,60 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen> {
       _searchQuery = '';
       _selectedStatusFilter = 'all';
     });
+  }
+
+  Future<void> _runFrontierSynthesis() async {
+    if (_isSynthesizing) return;
+    final opts = await SynthesisOptionsDialog.show(
+      context,
+      areaName: widget.area.name,
+      initialTarget: 'frontier',
+    );
+    if (opts == null || !mounted) return;
+
+    setState(() => _isSynthesizing = true);
+    try {
+      await ref.read(skimRepositoryProvider).triggerPipeline(
+            mode: 'synthesize',
+            areaId: widget.area.id,
+            synthesisTarget: opts.target,
+            modelOverride: opts.modelOverride,
+          );
+      if (!mounted) return;
+      final targetLabel = _frontierTargetLabel(opts.target);
+      final modelOverride = opts.modelOverride?.trim();
+      final modelClause = (modelOverride != null && modelOverride.isNotEmpty)
+          ? ' with $modelOverride'
+          : ' with your default model';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '$targetLabel synthesis triggered for "${widget.area.name}"$modelClause — updates in ~1–2 minutes.',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not trigger synthesis: $e')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isSynthesizing = false);
+      }
+    }
+  }
+
+  void _askInChat(ScientificQuestion question) {
+    final isWide = MediaQuery.sizeOf(context).width >= 960;
+    setState(() {
+      _draftPrompt =
+          'Regarding the frontier question "${question.questionText}": what evidence do our papers provide, and what concrete study or experiment could address it?';
+      _draftRevision += 1;
+    });
+    if (!isWide) {
+      _tabController.animateTo(1);
+    }
   }
 
   bool _matchesSearch(ScientificQuestion question, String lowerQuery) {
@@ -77,252 +156,375 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen> {
     return peak;
   }
 
-  @override
-  Widget build(BuildContext context) {
+  Widget _buildQuestionsPane(BuildContext context) {
     final questionsAsync = ref.watch(questionsProvider(widget.area.id));
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final skimColors = SkimColors.of(context);
 
-    return questionsAsync.when(
-      loading: () => const Center(child: CircularProgressIndicator()),
-      error: (Object error, StackTrace stack) => Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          color: skimColors.cardBg,
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: <Widget>[
-              Icon(
-                Icons.error_outline,
-                size: 42,
-                color: skimColors.exclude,
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 420),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Text(
+                      'Living frontier questions',
+                      style: theme.textTheme.titleMedium,
+                    ),
+                    Text(
+                      'On-demand open problems synthesized across P1 seed and P2 papers (does not run daily).',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: skimColors.subtleText,
+                      ),
+                    ),
+                  ],
+                ),
               ),
-              const SizedBox(height: 12),
-              Text('Could not load questions: $error'),
-              const SizedBox(height: 12),
-              FilledButton.tonal(
-                onPressed: () =>
-                    ref.invalidate(questionsProvider(widget.area.id)),
-                child: const Text('Retry'),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
+                  FilledButton.tonalIcon(
+                    onPressed: _isSynthesizing ? null : _runFrontierSynthesis,
+                    icon: _isSynthesizing
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.auto_awesome_outlined, size: 18),
+                    label: Text(
+                      _isSynthesizing ? 'Triggering...' : 'Synthesize frontier',
+                    ),
+                  ),
+                  TextButton.icon(
+                    onPressed: () => LlmSettingsScreen.open(context),
+                    icon: const Icon(Icons.tune_rounded, size: 18),
+                    label: const Text('Models & prompts'),
+                  ),
+                  IconButton(
+                    tooltip: 'Refresh frontier questions',
+                    onPressed: () =>
+                        ref.invalidate(questionsProvider(widget.area.id)),
+                    icon: const Icon(Icons.refresh_rounded, size: 20),
+                  ),
+                ],
               ),
             ],
           ),
         ),
-      ),
-      data: (List<ScientificQuestion> allQuestions) {
-        final lowerQuery = _searchQuery.trim().toLowerCase();
-        final searchMatched = lowerQuery.isEmpty
-            ? allQuestions
-            : allQuestions
-                .where(
-                  (ScientificQuestion q) => _matchesSearch(q, lowerQuery),
-                )
-                .toList();
+        Divider(height: 1, color: skimColors.border),
+        Expanded(
+          child: questionsAsync.when(
+            loading: () => const Center(child: CircularProgressIndicator()),
+            error: (Object error, StackTrace stack) => Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Icon(
+                      Icons.error_outline,
+                      size: 42,
+                      color: skimColors.exclude,
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      'Could not load questions: $error',
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 12),
+                    FilledButton.tonal(
+                      onPressed: () =>
+                          ref.invalidate(questionsProvider(widget.area.id)),
+                      child: const Text('Retry'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            data: (List<ScientificQuestion> allQuestions) {
+              final lowerQuery = _searchQuery.trim().toLowerCase();
+              final searchMatched = lowerQuery.isEmpty
+                  ? allQuestions
+                  : allQuestions
+                      .where(
+                        (ScientificQuestion q) => _matchesSearch(q, lowerQuery),
+                      )
+                      .toList();
 
-        final statusCounts = <String, int>{
-          'all': searchMatched.length,
-        };
-        for (final q in searchMatched) {
-          final key = q.status.value;
-          statusCounts[key] = (statusCounts[key] ?? 0) + 1;
-        }
+              final statusCounts = <String, int>{
+                'all': searchMatched.length,
+              };
+              for (final q in searchMatched) {
+                final key = q.status.value;
+                statusCounts[key] = (statusCounts[key] ?? 0) + 1;
+              }
 
-        final hasArchived = allQuestions.any(
-              (ScientificQuestion q) => q.status == QuestionStatus.archived,
-            ) ||
-            _selectedStatusFilter == 'archived';
-        final filters = <(String, String)>[
-          ..._baseFilters,
-          if (hasArchived) ('archived', 'Archived'),
-        ];
+              final hasArchived = allQuestions.any(
+                    (ScientificQuestion q) =>
+                        q.status == QuestionStatus.archived,
+                  ) ||
+                  _selectedStatusFilter == 'archived';
+              final filters = <(String, String)>[
+                ..._baseFilters,
+                if (hasArchived) ('archived', 'Archived'),
+              ];
 
-        final filtered = _selectedStatusFilter == 'all'
-            ? searchMatched
-            : searchMatched
-                .where(
-                  (ScientificQuestion q) =>
-                      q.status.value == _selectedStatusFilter,
-                )
-                .toList();
+              final filtered = _selectedStatusFilter == 'all'
+                  ? searchMatched
+                  : searchMatched
+                      .where(
+                        (ScientificQuestion q) =>
+                            q.status.value == _selectedStatusFilter,
+                      )
+                      .toList();
 
-        final gaugeMax = _resolveGaugeMax(allQuestions);
-        final hasActiveFilter =
-            _selectedStatusFilter != 'all' || lowerQuery.isNotEmpty;
+              final gaugeMax = _resolveGaugeMax(allQuestions);
+              final hasActiveFilter =
+                  _selectedStatusFilter != 'all' || lowerQuery.isNotEmpty;
 
-        return RefreshIndicator(
-          onRefresh: () async {
-            ref.invalidate(questionsProvider(widget.area.id));
-            await ref.read(questionsProvider(widget.area.id).future);
-          },
-          child: SelectionArea(
-            child: ListView(
-              padding: const EdgeInsets.all(20),
-              children: <Widget>[
-                Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 860),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        Row(
-                          children: <Widget>[
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
+              return RefreshIndicator(
+                onRefresh: () async {
+                  ref.invalidate(questionsProvider(widget.area.id));
+                  await ref.read(questionsProvider(widget.area.id).future);
+                },
+                child: SelectionArea(
+                  child: ListView(
+                    padding: const EdgeInsets.all(16),
+                    children: <Widget>[
+                      TextField(
+                        controller: _searchController,
+                        onChanged: (String value) {
+                          setState(() => _searchQuery = value);
+                        },
+                        decoration: InputDecoration(
+                          hintText:
+                              'Filter frontier questions, rationales, or timeline events...',
+                          isDense: true,
+                          prefixIcon: Icon(
+                            Icons.search_rounded,
+                            size: 19,
+                            color: skimColors.subtleText,
+                          ),
+                          suffixIcon: _searchQuery.isNotEmpty
+                              ? IconButton(
+                                  tooltip: 'Clear search',
+                                  onPressed: () {
+                                    _searchController.clear();
+                                    setState(() => _searchQuery = '');
+                                  },
+                                  icon: const Icon(Icons.close, size: 17),
+                                )
+                              : null,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: <Widget>[
+                          for (final (String value, String label) in filters)
+                            FilterChip(
+                              selected: _selectedStatusFilter == value,
+                              onSelected: (bool _) {
+                                setState(
+                                  () => _selectedStatusFilter = value,
+                                );
+                              },
+                              label: Row(
+                                mainAxisSize: MainAxisSize.min,
                                 children: <Widget>[
-                                  Text(
-                                    'Living frontier questions',
-                                    style: theme.textTheme.headlineSmall,
-                                  ),
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    'Evolving open problems ranked by research momentum across analyzed papers.',
-                                    style: theme.textTheme.bodySmall?.copyWith(
-                                      color: skimColors.subtleText,
-                                    ),
+                                  Text(label),
+                                  const SizedBox(width: 6),
+                                  _ChipCountPill(
+                                    count: statusCounts[value] ?? 0,
+                                    selected: _selectedStatusFilter == value,
                                   ),
                                 ],
                               ),
                             ),
-                            IconButton(
-                              tooltip: 'Refresh frontier questions',
-                              onPressed: () => ref.invalidate(
-                                questionsProvider(widget.area.id),
+                          if (hasActiveFilter)
+                            TextButton.icon(
+                              onPressed: _resetFilters,
+                              icon: const Icon(
+                                Icons.filter_alt_off_outlined,
+                                size: 16,
                               ),
-                              icon: const Icon(Icons.refresh_rounded, size: 20),
+                              label: const Text('Reset'),
                             ),
-                          ],
-                        ),
-                        const SizedBox(height: 14),
-                        TextField(
-                          controller: _searchController,
-                          onChanged: (String value) {
-                            setState(() => _searchQuery = value);
-                          },
-                          decoration: InputDecoration(
-                            hintText:
-                                'Filter frontier questions, rationales, or timeline events...',
-                            isDense: true,
-                            prefixIcon: Icon(
-                              Icons.search_rounded,
-                              size: 19,
-                              color: skimColors.subtleText,
+                        ],
+                      ),
+                      const SizedBox(height: 16),
+                      if (filtered.isEmpty)
+                        Card(
+                          child: Padding(
+                            padding: const EdgeInsets.all(28),
+                            child: Center(
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  Icon(
+                                    Icons.psychology_alt_outlined,
+                                    size: 46,
+                                    color: scheme.primary,
+                                  ),
+                                  const SizedBox(height: 12),
+                                  Text(
+                                    allQuestions.isEmpty
+                                        ? 'No frontier questions synthesized yet'
+                                        : 'No questions match your filters',
+                                    style: theme.textTheme.titleMedium,
+                                    textAlign: TextAlign.center,
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Text(
+                                    allQuestions.isEmpty
+                                        ? 'Frontier questions are synthesized on demand from your P1 seed and P2 papers using your selected reasoning model.'
+                                        : 'Try clearing the search query or selecting a different status filter.',
+                                    style:
+                                        theme.textTheme.bodySmall?.copyWith(
+                                      color: skimColors.subtleText,
+                                    ),
+                                    textAlign: TextAlign.center,
+                                  ),
+                                  if (allQuestions.isEmpty) ...<Widget>[
+                                    const SizedBox(height: 16),
+                                    FilledButton.icon(
+                                      onPressed: _isSynthesizing
+                                          ? null
+                                          : _runFrontierSynthesis,
+                                      icon: _isSynthesizing
+                                          ? const SizedBox(
+                                              width: 14,
+                                              height: 14,
+                                              child:
+                                                  CircularProgressIndicator(
+                                                strokeWidth: 2,
+                                              ),
+                                            )
+                                          : const Icon(
+                                              Icons.auto_awesome_outlined,
+                                              size: 18,
+                                            ),
+                                      label: Text(
+                                        _isSynthesizing
+                                            ? 'Triggering...'
+                                            : 'Synthesize frontier',
+                                      ),
+                                    ),
+                                  ] else if (hasActiveFilter) ...<Widget>[
+                                    const SizedBox(height: 14),
+                                    FilledButton.tonalIcon(
+                                      onPressed: _resetFilters,
+                                      icon: const Icon(
+                                        Icons.filter_alt_off_outlined,
+                                        size: 18,
+                                      ),
+                                      label: const Text('Reset filters'),
+                                    ),
+                                  ],
+                                ],
+                              ),
                             ),
-                            suffixIcon: _searchQuery.isNotEmpty
-                                ? IconButton(
-                                    tooltip: 'Clear search',
-                                    onPressed: () {
-                                      _searchController.clear();
-                                      setState(() => _searchQuery = '');
-                                    },
-                                    icon: const Icon(Icons.close, size: 17),
-                                  )
-                                : null,
                           ),
-                        ),
-                        const SizedBox(height: 12),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: <Widget>[
-                            for (final (String value, String label) in filters)
-                              FilterChip(
-                                selected: _selectedStatusFilter == value,
-                                onSelected: (bool _) {
-                                  setState(
-                                    () => _selectedStatusFilter = value,
-                                  );
-                                },
-                                label: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: <Widget>[
-                                    Text(label),
-                                    const SizedBox(width: 6),
-                                    _ChipCountPill(
-                                      count: statusCounts[value] ?? 0,
-                                      selected: _selectedStatusFilter == value,
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            if (hasActiveFilter)
-                              TextButton.icon(
-                                onPressed: _resetFilters,
-                                icon: const Icon(
-                                  Icons.filter_alt_off_outlined,
-                                  size: 16,
-                                ),
-                                label: const Text('Reset'),
-                              ),
-                          ],
-                        ),
-                        const SizedBox(height: 18),
-                        if (filtered.isEmpty)
-                          Card(
-                            child: Padding(
-                              padding: const EdgeInsets.all(28),
-                              child: Center(
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: <Widget>[
-                                    Icon(
-                                      Icons.psychology_alt_outlined,
-                                      size: 46,
-                                      color: scheme.primary,
-                                    ),
-                                    const SizedBox(height: 12),
-                                    Text(
-                                      allQuestions.isEmpty
-                                          ? 'No living questions yet'
-                                          : 'No questions match your filters',
-                                      style: theme.textTheme.titleMedium,
-                                    ),
-                                    const SizedBox(height: 6),
-                                    Text(
-                                      allQuestions.isEmpty
-                                          ? 'Questions emerge automatically as included papers are deeply analyzed.'
-                                          : 'Try clearing the search query or selecting a different status filter.',
-                                      style:
-                                          theme.textTheme.bodySmall?.copyWith(
-                                        color: skimColors.subtleText,
-                                      ),
-                                      textAlign: TextAlign.center,
-                                    ),
-                                    if (allQuestions.isNotEmpty &&
-                                        hasActiveFilter) ...<Widget>[
-                                      const SizedBox(height: 14),
-                                      FilledButton.tonalIcon(
-                                        onPressed: _resetFilters,
-                                        icon: const Icon(
-                                          Icons.filter_alt_off_outlined,
-                                          size: 18,
-                                        ),
-                                        label: const Text('Reset filters'),
-                                      ),
-                                    ],
-                                  ],
-                                ),
-                              ),
-                            ),
-                          )
-                        else
-                          for (final question in filtered) ...<Widget>[
-                            _QuestionCard(
-                              question: question,
-                              gaugeMax: gaugeMax,
-                            ),
-                            const SizedBox(height: 12),
-                          ],
-                      ],
-                    ),
+                        )
+                      else
+                        for (final question in filtered) ...<Widget>[
+                          _QuestionCard(
+                            question: question,
+                            gaugeMax: gaugeMax,
+                            onAskInChat: () => _askInChat(question),
+                          ),
+                          const SizedBox(height: 12),
+                        ],
+                    ],
                   ),
                 ),
-              ],
-            ),
+              );
+            },
           ),
-        );
-      },
+        ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isWide = MediaQuery.sizeOf(context).width >= 960;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final skimColors = SkimColors.of(context);
+
+    final questionsPane = _buildQuestionsPane(context);
+    final frontierChatPane = AreaGroundedChatPane(
+      key: ValueKey<String>('chat_frontier_${widget.area.id}'),
+      area: widget.area,
+      chatKind: 'frontier',
+      badgeLabel: 'FRONTIER',
+      emptyTitle: 'Explore frontier questions',
+      emptyDescription:
+          'Grounded in your living frontier questions, evolution log, P1 seeds, and P2 papers.',
+      starterPrompts: _kFrontierStarterPrompts,
+      draftPrompt: _draftPrompt,
+      draftRevision: _draftRevision,
+    );
+
+    if (isWide) {
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Expanded(flex: 5, child: questionsPane),
+          VerticalDivider(width: 1, color: skimColors.border),
+          Expanded(flex: 5, child: frontierChatPane),
+        ],
+      );
+    }
+
+    return Column(
+      children: <Widget>[
+        Material(
+          color: skimColors.cardBg,
+          child: TabBar(
+            controller: _tabController,
+            labelColor: scheme.primary,
+            unselectedLabelColor: skimColors.subtleText,
+            indicatorColor: scheme.primary,
+            tabs: const <Tab>[
+              Tab(
+                icon: Icon(Icons.psychology_alt_outlined, size: 18),
+                text: 'Questions',
+              ),
+              Tab(
+                icon: Icon(Icons.forum_outlined, size: 18),
+                text: 'Frontier Chat',
+              ),
+            ],
+          ),
+        ),
+        Divider(height: 1, color: skimColors.border),
+        Expanded(
+          child: TabBarView(
+            controller: _tabController,
+            children: <Widget>[questionsPane, frontierChatPane],
+          ),
+        ),
+      ],
     );
   }
 }
@@ -455,10 +657,12 @@ class _QuestionCard extends StatelessWidget {
   const _QuestionCard({
     required this.question,
     required this.gaugeMax,
+    required this.onAskInChat,
   });
 
   final ScientificQuestion question;
   final double gaugeMax;
+  final VoidCallback onAskInChat;
 
   Future<void> _copyQuestion(BuildContext context) async {
     final rationale = question.rationale?.trim();
@@ -524,6 +728,16 @@ class _QuestionCard extends StatelessWidget {
                         ),
                       ),
                     ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Discuss in Frontier Chat',
+                  visualDensity: VisualDensity.compact,
+                  iconSize: 16,
+                  onPressed: onAskInChat,
+                  icon: Icon(
+                    Icons.forum_outlined,
+                    color: skimColors.subtleText,
                   ),
                 ),
                 IconButton(

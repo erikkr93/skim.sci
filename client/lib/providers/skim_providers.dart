@@ -201,10 +201,48 @@ final synthesisAnswersProvider =
   },
 );
 
+final userLlmSettingsProvider = FutureProvider<UserLlmSettings>((ref) async {
+  final user = ref.watch(currentUserProvider);
+  if (user == null) return UserLlmSettings.empty();
+  return ref.watch(skimRepositoryProvider).getUserLlmSettings();
+});
+
+class ChatSessionsQuery {
+  const ChatSessionsQuery({
+    required this.areaId,
+    this.chatKind = 'insights',
+  });
+
+  final String areaId;
+  final String chatKind;
+
+  @override
+  bool operator ==(Object other) {
+    return other is ChatSessionsQuery &&
+        other.areaId == areaId &&
+        other.chatKind == chatKind;
+  }
+
+  @override
+  int get hashCode => Object.hash(areaId, chatKind);
+}
+
+final areaChatSessionsProvider =
+    FutureProvider.family<List<AreaChatSession>, ChatSessionsQuery>(
+  (ref, ChatSessionsQuery query) async {
+    return ref.watch(skimRepositoryProvider).listChatSessions(
+          query.areaId,
+          chatKind: query.chatKind,
+        );
+  },
+);
+
 final chatSessionsProvider =
     FutureProvider.family<List<AreaChatSession>, String>(
   (ref, String areaId) async {
-    return ref.watch(skimRepositoryProvider).listChatSessions(areaId);
+    return ref
+        .watch(skimRepositoryProvider)
+        .listChatSessions(areaId, chatKind: 'insights');
   },
 );
 

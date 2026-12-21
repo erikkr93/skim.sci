@@ -92,6 +92,19 @@ def _filter_question_answers(
     return list(deduped.values())
 
 
+def _load_user_llm_settings(repo: Any, area: dict[str, Any]) -> dict[str, dict[str, str]]:
+    user_id = area.get("user_id")
+    getter = getattr(repo, "get_user_llm_settings", None)
+    if not user_id or not callable(getter):
+        return {"models": {}, "prompts": {}}
+    raw = getter(str(user_id))
+    if not isinstance(raw, dict):
+        return {"models": {}, "prompts": {}}
+    models = raw.get("models") if isinstance(raw.get("models"), dict) else {}
+    prompts = raw.get("prompts") if isinstance(raw.get("prompts"), dict) else {}
+    return {"models": models, "prompts": prompts}
+
+
 def analyze_included_work(
     area: dict[str, Any],
     work: dict[str, Any],
@@ -103,6 +116,11 @@ def analyze_included_work(
     """Run full-text acquisition and deep Gemini analysis for one included paper in an area."""
     area_id = str(area["id"])
     work_id = str(work["id"])
+    llm_settings = _load_user_llm_settings(repo, area)
+    llm_models = llm_settings["models"]
+    llm_prompts = llm_settings["prompts"]
+    analysis_model_override = llm_models.get("analysis")
+    effective_model = analysis_model_override or settings.gemini_analysis_model
 
     repo.upsert_paper_analysis(
         area_id,
@@ -110,7 +128,7 @@ def analyze_included_work(
         {
             "status": "processing",
             "error_message": None,
-            "model_used": settings.gemini_analysis_model,
+            "model_used": effective_model,
         },
     )
 
@@ -138,8 +156,13 @@ def analyze_included_work(
         else:
             prior_papers = []
 
-        active_questions = repo.list_area_questions(area_id)
         extraction_questions = repo.list_area_extraction_questions(area_id)
+
+        analyze_kwargs: dict[str, Any] = {}
+        if analysis_model_override:
+            analyze_kwargs["model"] = analysis_model_override
+        if llm_prompts:
+            analyze_kwargs["prompts"] = llm_prompts
 
         analysis = gemini.analyze_paper(
             area_name=str(area.get("name") or ""),
@@ -147,8 +170,9 @@ def analyze_included_work(
             work=work,
             fulltext=fulltext,
             prior_papers=prior_papers,
-            active_questions=active_questions,
+            active_questions=[],
             extraction_questions=extraction_questions,
+            **analyze_kwargs,
         )
 
         has_fulltext_payload = bool(fulltext.text) or bool(fulltext.pdf_bytes)
@@ -168,7 +192,7 @@ def analyze_included_work(
                 "methods_tags": list(analysis.methods_tags),
                 "datasets_tags": list(analysis.datasets_tags),
                 "novelty_score": float(analysis.novelty_score),
-                "model_used": settings.gemini_analysis_model,
+                "model_used": effective_model,
                 "error_message": None,
             },
         )
@@ -178,16 +202,7 @@ def analyze_included_work(
             repo.save_paper_relations(area_id, work_id, valid_relations) if valid_relations else []
         )
 
-        saved_mutations = (
-            repo.apply_question_mutations(
-                area_id,
-                work_id,
-                analysis.question_mutations,
-                embed_fn=gemini.embed_text,
-            )
-            if analysis.question_mutations
-            else []
-        )
+        # Frontier question mutations are handled exclusively by synthesis (target="frontier").
 
         valid_extraction_ids = {
             str(q["id"]) for q in extraction_questions if q.get("id") is not None
@@ -206,7 +221,7 @@ def analyze_included_work(
             "analysis_depth": analysis_depth,
             "fulltext_source": fulltext.source,
             "relations_saved": len(saved_relations),
-            "question_mutations_applied": len(saved_mutations),
+            "question_mutations_applied": 0,
             "question_answers_saved": len(saved_answers),
             "analysis": saved_analysis,
         }
@@ -219,7 +234,7 @@ def analyze_included_work(
                 {
                     "status": "failed",
                     "error_message": str(exc)[:2000],
-                    "model_used": settings.gemini_analysis_model,
+                    "model_used": effective_model,
                 },
             )
         except Exception:
@@ -325,6 +340,14 @@ def backfill_missing_extraction_answers(
                 continue
 
             try:
+                llm_settings = _load_user_llm_settings(repo, item_area)
+                llm_models = llm_settings["models"]
+                llm_prompts = llm_settings["prompts"]
+                backfill_kwargs: dict[str, Any] = {}
+                if llm_models.get("analysis"):
+                    backfill_kwargs["model"] = llm_models["analysis"]
+                if llm_prompts:
+                    backfill_kwargs["prompts"] = llm_prompts
                 fulltext = cascade.fetch(item_work, repo)
                 output = gemini.backfill_extraction_answers(
                     area_name=str(item_area.get("name") or ""),
@@ -333,6 +356,7 @@ def backfill_missing_extraction_answers(
                     fulltext=fulltext,
                     missing_questions=missing_questions,
                     analysis_summary=item.get("analysis_summary"),
+                    **backfill_kwargs,
                 )
                 valid_ids = {str(q["id"]) for q in missing_questions if q.get("id") is not None}
                 valid_answers = _filter_question_answers(output.question_answers, valid_ids)

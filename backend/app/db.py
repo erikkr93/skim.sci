@@ -67,6 +67,45 @@ class SkimRepository:
             if client is not None
             else create_client(settings.supabase_url, settings.supabase_service_role_key)
         )
+        self._llm_settings_cache: dict[str, dict[str, dict[str, str]]] = {}
+
+    def get_user_llm_settings(self, user_id: str) -> dict[str, dict[str, str]]:
+        """Fetch and cache per-user LLM model and prompt overrides."""
+        uid = str(user_id or "").strip()
+        if not uid:
+            return {"models": {}, "prompts": {}}
+        if uid in self._llm_settings_cache:
+            return self._llm_settings_cache[uid]
+        result: dict[str, dict[str, str]] = {"models": {}, "prompts": {}}
+        try:
+            resp = (
+                self.client.table("user_llm_settings")
+                .select("models, prompts")
+                .eq("user_id", uid)
+                .limit(1)
+                .execute()
+            )
+            rows = resp.data or []
+            if rows and isinstance(rows[0], dict):
+                raw_models = rows[0].get("models")
+                if isinstance(raw_models, dict):
+                    result["models"] = {
+                        str(k): v.strip()
+                        for k, v in raw_models.items()
+                        if isinstance(k, str) and isinstance(v, str) and v.strip()
+                    }
+                raw_prompts = rows[0].get("prompts")
+                if isinstance(raw_prompts, dict):
+                    result["prompts"] = {
+                        str(k): v.strip()
+                        for k, v in raw_prompts.items()
+                        if isinstance(k, str) and isinstance(v, str) and v.strip()
+                    }
+        except Exception as exc:
+            logger.warning("Failed to load user_llm_settings for %s: %s", uid, exc)
+            return {"models": {}, "prompts": {}}
+        self._llm_settings_cache[uid] = result
+        return result
 
     def list_active_areas(self, area_id: str | None = None) -> list[dict[str, Any]]:
         """List scan-enabled scientific areas, optionally filtered to a single area_id."""
@@ -795,7 +834,7 @@ class SkimRepository:
         *,
         question_id: str,
         area_id: str,
-        work_id: str,
+        work_id: str | None = None,
         event_type: str,
         summary: str,
         previous_text: str | None = None,
@@ -816,14 +855,27 @@ class SkimRepository:
     def apply_question_mutations(
         self,
         area_id: str,
-        work_id: str,
-        mutations: list[QuestionMutation],
+        work_id: str | None = None,
+        mutations: list[QuestionMutation] | None = None,
         embed_fn: Callable[[str], list[float]] | None = None,
+        *,
+        valid_work_ids: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Apply atomic question mutations and append audit entries to question_events."""
         updated_questions: list[dict[str, Any]] = []
-        for mut in mutations:
+        for mut in mutations or []:
             action = mut.action
+            raw_supporting = (
+                mut.supporting_work_id.strip()
+                if isinstance(mut.supporting_work_id, str)
+                else ""
+            )
+            effective_work_id = (
+                raw_supporting
+                if raw_supporting
+                and (valid_work_ids is None or raw_supporting in valid_work_ids)
+                else work_id
+            )
 
             if action == "create":
                 payload: dict[str, Any] = {
@@ -842,7 +894,7 @@ class SkimRepository:
                     self._record_question_event(
                         question_id=row["id"],
                         area_id=area_id,
-                        work_id=work_id,
+                        work_id=effective_work_id,
                         event_type="created",
                         summary=mut.summary,
                         new_text=mut.question_text,
@@ -872,7 +924,7 @@ class SkimRepository:
                     self._record_question_event(
                         question_id=row["id"],
                         area_id=area_id,
-                        work_id=work_id,
+                        work_id=effective_work_id,
                         event_type="branched",
                         summary=mut.summary,
                         previous_text=parent.get("question_text") if parent else None,
@@ -906,7 +958,7 @@ class SkimRepository:
                     self._record_question_event(
                         question_id=row["id"],
                         area_id=area_id,
-                        work_id=work_id,
+                        work_id=effective_work_id,
                         event_type="created",
                         summary=mut.summary,
                         new_text=mut.question_text,
@@ -961,7 +1013,7 @@ class SkimRepository:
             self._record_question_event(
                 question_id=existing["id"],
                 area_id=area_id,
-                work_id=work_id,
+                work_id=effective_work_id,
                 event_type=event_type,
                 summary=mut.summary,
                 previous_text=prev_text,

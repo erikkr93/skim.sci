@@ -204,6 +204,19 @@ Map<String, dynamic> _parseMap(Object? raw) {
   return <String, dynamic>{};
 }
 
+Map<String, String> _parseStringMap(Object? raw) {
+  if (raw is! Map<Object?, Object?>) return const <String, String>{};
+  final out = <String, String>{};
+  raw.forEach((Object? key, Object? value) {
+    final k = key?.toString().trim() ?? '';
+    final v = value?.toString().trim() ?? '';
+    if (k.isNotEmpty && v.isNotEmpty) {
+      out[k] = v;
+    }
+  });
+  return out;
+}
+
 String _parseString(Object? raw, [String fallback = '']) {
   if (raw is String) return raw;
   if (raw == null) return fallback;
@@ -1222,6 +1235,7 @@ class AreaChatSession {
     required this.userId,
     required this.title,
     this.scope = 'all_included',
+    this.chatKind = 'insights',
     required this.createdAt,
     required this.updatedAt,
   });
@@ -1231,6 +1245,7 @@ class AreaChatSession {
   final String userId;
   final String title;
   final String scope;
+  final String chatKind;
   final DateTime createdAt;
   final DateTime updatedAt;
 
@@ -1242,6 +1257,7 @@ class AreaChatSession {
       userId: _parseString(json['user_id']),
       title: _parseString(json['title'], 'New conversation'),
       scope: _parseString(json['scope'], 'all_included'),
+      chatKind: _parseString(json['chat_kind'], 'insights'),
       createdAt: _parseDateTime(json['created_at']) ?? now,
       updatedAt: _parseDateTime(json['updated_at']) ?? now,
     );
@@ -1253,9 +1269,74 @@ class AreaChatSession {
         'user_id': userId,
         'title': title,
         'scope': scope,
+        'chat_kind': chatKind,
         'created_at': createdAt.toUtc().toIso8601String(),
         'updated_at': updatedAt.toUtc().toIso8601String(),
       };
+}
+
+class UserLlmSettings {
+  const UserLlmSettings({
+    required this.userId,
+    this.models = const <String, String>{},
+    this.prompts = const <String, String>{},
+    this.updatedAt,
+  });
+
+  final String userId;
+  final Map<String, String> models;
+  final Map<String, String> prompts;
+  final DateTime? updatedAt;
+
+  factory UserLlmSettings.empty([String userId = '']) {
+    return UserLlmSettings(userId: userId);
+  }
+
+  factory UserLlmSettings.fromJson(Map<String, dynamic> json) {
+    return UserLlmSettings(
+      userId: _parseString(json['user_id']),
+      models: _parseStringMap(json['models']),
+      prompts: _parseStringMap(json['prompts']),
+      updatedAt: _parseDateTime(json['updated_at']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'user_id': userId,
+        'models': models,
+        'prompts': prompts,
+        'updated_at': updatedAt?.toUtc().toIso8601String(),
+      };
+
+  String modelForSlot(
+    String slotKey, {
+    String fallback = 'gemini-3.5-flash-lite',
+  }) {
+    final override = models[slotKey]?.trim();
+    if (override != null && override.isNotEmpty) {
+      return override;
+    }
+    return fallback;
+  }
+
+  String? customPromptFor(String promptKey) {
+    final raw = prompts[promptKey]?.trim();
+    if (raw == null || raw.isEmpty) return null;
+    return raw;
+  }
+
+  UserLlmSettings copyWith({
+    Map<String, String>? models,
+    Map<String, String>? prompts,
+    DateTime? updatedAt,
+  }) {
+    return UserLlmSettings(
+      userId: userId,
+      models: models ?? this.models,
+      prompts: prompts ?? this.prompts,
+      updatedAt: updatedAt ?? this.updatedAt,
+    );
+  }
 }
 
 class AreaChatMessage {

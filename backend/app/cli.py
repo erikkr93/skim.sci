@@ -3,7 +3,7 @@
 Usage:
     python -m app.cli scan [--area-id ID] [--lookback-days N]
     python -m app.cli analyze [--area-id ID] [--work-id ID] [--limit N]
-    python -m app.cli synthesize [--area-id ID]
+    python -m app.cli synthesize [--area-id ID] [--target all|insights|frontier] [--model MODEL]
     python -m app.cli run-daily [--area-id ID] [--lookback-days N] [--limit N]
 """
 
@@ -74,17 +74,28 @@ def _build_parser() -> argparse.ArgumentParser:
 
     synthesize_parser = subparsers.add_parser(
         "synthesize",
-        help="Generate area-wide synthesis answers prioritizing P1 Seed papers.",
+        help="Generate area-wide synthesis insights and/or frontier question updates.",
     )
     synthesize_parser.add_argument(
         "--area-id",
         default=None,
         help="Limit synthesis to a single area UUID.",
     )
+    synthesize_parser.add_argument(
+        "--target",
+        choices=["all", "insights", "frontier"],
+        default="all",
+        help="Which synthesis outputs to generate (default: all).",
+    )
+    synthesize_parser.add_argument(
+        "--model",
+        default=None,
+        help="Optional Gemini model override for synthesis.",
+    )
 
     daily_parser = subparsers.add_parser(
         "run-daily",
-        help="Run discovery scan, deep analyses, extraction backfill, and area synthesis.",
+        help="Run discovery scan, deep analyses, and extraction backfill.",
     )
     daily_parser.add_argument("--area-id", default=None, help="Limit run to a single area UUID.")
     daily_parser.add_argument(
@@ -194,16 +205,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 1 for r in backfill_results if r.get("status") == "completed"
             )
             backfill_failed = sum(1 for r in backfill_results if r.get("status") == "failed")
-            synth_results = (
-                run_area_synthesis(
-                    repo=repo,
-                    gemini=gemini,
-                    settings=settings,
-                    area_id=args.area_id,
-                )
-                if completed > 0
-                else []
-            )
+            synth_results: list[dict[str, Any]] = []
             output = {
                 "command": "analyze",
                 "status": "ok",
@@ -228,6 +230,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 gemini=gemini,
                 settings=settings,
                 area_id=args.area_id,
+                target=args.target,
+                model_override=args.model,
             )
             output = {
                 "command": "synthesize",
@@ -267,12 +271,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 1 for r in backfill_results if r.get("status") == "completed"
             )
             backfill_failed = sum(1 for r in backfill_results if r.get("status") == "failed")
-            synth_results = run_area_synthesis(
-                repo=repo,
-                gemini=gemini,
-                settings=settings,
-                area_id=args.area_id,
-            )
+            synth_results = []
             output = {
                 "command": "run-daily",
                 "status": "ok",

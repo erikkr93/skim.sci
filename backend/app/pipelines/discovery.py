@@ -571,6 +571,19 @@ def _run_coro(coro: Any) -> Any:
         return pool.submit(asyncio.run, coro).result()
 
 
+def _load_user_llm_settings(repo: Any, area: dict[str, Any]) -> dict[str, dict[str, str]]:
+    user_id = area.get("user_id")
+    getter = getattr(repo, "get_user_llm_settings", None)
+    if not user_id or not callable(getter):
+        return {"models": {}, "prompts": {}}
+    raw = getter(str(user_id))
+    if not isinstance(raw, dict):
+        return {"models": {}, "prompts": {}}
+    models = raw.get("models") if isinstance(raw.get("models"), dict) else {}
+    prompts = raw.get("prompts") if isinstance(raw.get("prompts"), dict) else {}
+    return {"models": models, "prompts": prompts}
+
+
 def run_area_discovery(
     area: dict[str, Any],
     repo: SkimRepository,
@@ -690,10 +703,25 @@ def run_area_discovery(
             seed_embeddings=seed_embeddings,
         )
 
+        llm_settings = _load_user_llm_settings(repo, area)
+        llm_models = llm_settings["models"]
+        llm_prompts = llm_settings["prompts"]
+        triage_model = llm_models.get("triage")
+
         # 3. Expand query plan if missing search_queries
         query_plan = dict(existing_config)
         if not query_plan.get("search_queries"):
-            expanded = gemini.expand_area_query(area_name, area_description, existing_config)
+            expand_kwargs: dict[str, Any] = {}
+            if triage_model:
+                expand_kwargs["model"] = triage_model
+            if llm_prompts:
+                expand_kwargs["prompts"] = llm_prompts
+            expanded = gemini.expand_area_query(
+                area_name,
+                area_description,
+                existing_config,
+                **expand_kwargs,
+            )
             query_plan = {**existing_config, **expanded.model_dump()}
 
         repo.update_area_scan_state(
@@ -783,12 +811,18 @@ def run_area_discovery(
             rank_score, work, channels, vec = item
             similar_titles = _top_similar_included_titles(vec, included_titles_with_vecs, k=3)
             try:
+                triage_kwargs: dict[str, Any] = {}
+                if triage_model:
+                    triage_kwargs["model"] = triage_model
+                if llm_prompts:
+                    triage_kwargs["prompts"] = llm_prompts
                 card = gemini.generate_triage_card(
                     area_name=area_name,
                     area_description=area_description,
                     work=work,
                     channels=channels,
                     similar_included_titles=similar_titles,
+                    **triage_kwargs,
                 )
                 relevance_score = card.relevance_score
                 tldr = card.tldr

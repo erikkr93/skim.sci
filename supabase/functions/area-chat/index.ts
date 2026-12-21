@@ -11,6 +11,12 @@ const CORS_HEADERS: Record<string, string> = {
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VALID_SCOPES = new Set(["seeds_only", "all_included"]);
+const VALID_CHAT_KINDS = new Set(["insights", "frontier"]);
+const MODEL_ID_REGEX = /^[a-zA-Z0-9._-]{3,80}$/;
+const DEFAULT_AREA_CHAT_SYSTEM =
+  "You are a rigorous scientific literature assistant. Treat [P1 - SEED] papers as the PRIMARY source of evidence for this area. Treat [P2] papers (when provided) as SUPPORTING context that may extend, refine, or contrast with the seed papers. Base your claims strictly on the provided paper context, synthesis, and frontier questions. If the available papers do not contain enough evidence to answer part of the question, state that clearly.";
+const DEFAULT_FRONTIER_CHAT_SYSTEM =
+  "You are a scientific research strategist focused on living frontier questions for this research area. Use the LIVING FRONTIER QUESTIONS & EVOLUTION LOG alongside [P1 - SEED] (PRIMARY source) and [P2] (SUPPORTING context) papers to help the user analyze open problems, contradictions, methodological bottlenecks, evidence gaps, and concrete next experiments. Be explicit about what is established vs. unresolved, and ground every claim strictly in the provided context.";
 const EMBEDDING_DIM = 768;
 const MAX_HISTORY_MESSAGES = 10;
 const MAX_ABSTRACT_CHARS = 1200;
@@ -69,6 +75,23 @@ interface FrontierQuestionRow {
   question_text: string;
   status: string;
   rationale: string | null;
+}
+
+interface FrontierEvolutionQuestionRow {
+  id: string;
+  question_text: string;
+  status: string;
+  momentum_score: number | null;
+  rationale: string | null;
+  updated_at: string | null;
+}
+
+interface QuestionEventRow {
+  question_id: string;
+  event_type: string;
+  summary: string;
+  new_text: string | null;
+  created_at: string;
 }
 
 interface MatchedWorkRow {
@@ -154,6 +177,22 @@ function unwrapWork(
 function formatYear(publishedAt: string | null | undefined): string {
   if (!publishedAt) return "n.d.";
   return publishedAt.slice(0, 4);
+}
+
+function coerceStringMap(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {};
+  }
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (trimmed.length > 0) {
+        out[key] = trimmed;
+      }
+    }
+  }
+  return out;
 }
 
 async function embedQuery(
@@ -403,8 +442,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
     );
   }
 
-  const chatModel =
-    Deno.env.get("GEMINI_CHAT_MODEL")?.trim() || "gemini-3.5-flash-lite";
+  const envChatModel = Deno.env.get("GEMINI_CHAT_MODEL")?.trim() || "";
   const embedModel =
     Deno.env.get("GEMINI_EMBEDDING_MODEL")?.trim() || "gemini-embedding-001";
 
@@ -455,6 +493,47 @@ Deno.serve(async (req: Request): Promise<Response> => {
   }
   const scope = scopeRaw as "seeds_only" | "all_included";
 
+  let chatKind: "insights" | "frontier" = "insights";
+  if (
+    payload.chat_kind !== undefined &&
+    payload.chat_kind !== null &&
+    payload.chat_kind !== ""
+  ) {
+    if (typeof payload.chat_kind !== "string") {
+      return jsonResponse(
+        { ok: false, error: "chat_kind must be a string" },
+        400,
+      );
+    }
+    const chatKindRaw = payload.chat_kind.trim();
+    if (chatKindRaw.length > 0) {
+      if (!VALID_CHAT_KINDS.has(chatKindRaw)) {
+        return jsonResponse(
+          { ok: false, error: `Invalid chat_kind: ${chatKindRaw}` },
+          400,
+        );
+      }
+      chatKind = chatKindRaw as "insights" | "frontier";
+    }
+  }
+
+  let payloadModel = "";
+  if (payload.model !== undefined && payload.model !== null) {
+    if (typeof payload.model !== "string") {
+      return jsonResponse({ ok: false, error: "model must be a string" }, 400);
+    }
+    const trimmedModel = payload.model.trim();
+    if (trimmedModel.length > 0) {
+      if (!MODEL_ID_REGEX.test(trimmedModel)) {
+        return jsonResponse(
+          { ok: false, error: `Invalid model identifier: ${trimmedModel}` },
+          400,
+        );
+      }
+      payloadModel = trimmedModel;
+    }
+  }
+
   let sessionId: string | null = null;
   if (
     payload.session_id !== undefined &&
@@ -484,6 +563,18 @@ Deno.serve(async (req: Request): Promise<Response> => {
     );
   }
 
+  // Load per-user LLM model and prompt overrides (if any).
+  const { data: llmSettingsRow } = await userClient
+    .from("user_llm_settings")
+    .select("models, prompts")
+    .eq("user_id", userId)
+    .maybeSingle();
+
+  const userModels = coerceStringMap(llmSettingsRow?.models);
+  const userPrompts = coerceStringMap(llmSettingsRow?.prompts);
+  const effectiveChatModel =
+    payloadModel || userModels.chat || envChatModel || "gemini-3.5-flash-lite";
+
   // Verify existing session or create a new one.
   if (sessionId) {
     const { data: existingSession, error: sessionErr } = await userClient
@@ -508,6 +599,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
         user_id: userId,
         title: buildSessionTitle(message),
         scope,
+        chat_kind: chatKind,
       })
       .select("id")
       .single();
@@ -706,8 +798,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
     }
   }
 
-  // Load latest synthesis answers and active living scientific questions.
-  const [synthQRes, synthARes, frontierQRes] = await Promise.all([
+  // Load latest synthesis answers and living scientific questions (+ evolution log for frontier chats).
+  const [synthQRes, synthARes] = await Promise.all([
     userClient
       .from("area_synthesis_questions")
       .select("id, question_text")
@@ -719,13 +811,82 @@ Deno.serve(async (req: Request): Promise<Response> => {
       .eq("area_id", areaId)
       .order("generated_at", { ascending: false })
       .limit(50),
-    userClient
+  ]);
+
+  let frontierLines: string[] = [];
+  let frontierEvolutionSection = "";
+
+  if (chatKind === "frontier") {
+    const [frontierFullQRes, questionEventsRes] = await Promise.all([
+      userClient
+        .from("scientific_questions")
+        .select("id, question_text, status, momentum_score, rationale, updated_at")
+        .eq("area_id", areaId)
+        .order("momentum_score", { ascending: false })
+        .limit(50),
+      userClient
+        .from("question_events")
+        .select("question_id, event_type, summary, new_text, created_at")
+        .eq("area_id", areaId)
+        .order("created_at", { ascending: false })
+        .limit(60),
+    ]);
+
+    const eventsByQuestionId = new Map<string, QuestionEventRow[]>();
+    for (const ev of (questionEventsRes.data ?? []) as QuestionEventRow[]) {
+      const existing = eventsByQuestionId.get(ev.question_id) ?? [];
+      if (existing.length < 4) {
+        existing.push(ev);
+        eventsByQuestionId.set(ev.question_id, existing);
+      }
+    }
+
+    const evolutionBlocks: string[] = [];
+    for (const fq of (frontierFullQRes.data ?? []) as FrontierEvolutionQuestionRow[]) {
+      const momentum =
+        typeof fq.momentum_score === "number" && Number.isFinite(fq.momentum_score)
+          ? fq.momentum_score.toFixed(2)
+          : "0.00";
+      const lines: string[] = [
+        `[${fq.status} | momentum: ${momentum}] ${fq.question_text}`,
+      ];
+      if (fq.rationale) {
+        lines.push(`Rationale: ${truncateText(fq.rationale, 350)}`);
+      }
+      const events = eventsByQuestionId.get(fq.id) ?? [];
+      if (events.length > 0) {
+        lines.push("Recent evolution:");
+        for (const ev of events) {
+          const dateLabel = ev.created_at ? ev.created_at.slice(0, 10) : "unknown";
+          const summaryText = truncateText(ev.summary, 240);
+          const newTextSuffix = ev.new_text
+            ? ` (new text: ${truncateText(ev.new_text, 160)})`
+            : "";
+          lines.push(`  - [${dateLabel}] ${ev.event_type}: ${summaryText}${newTextSuffix}`);
+        }
+      }
+      evolutionBlocks.push(lines.join("\n"));
+    }
+
+    if (evolutionBlocks.length > 0) {
+      frontierEvolutionSection = `LIVING FRONTIER QUESTIONS & EVOLUTION LOG (${evolutionBlocks.length}):\n\n${evolutionBlocks.join("\n\n")}`;
+    } else {
+      frontierEvolutionSection =
+        "LIVING FRONTIER QUESTIONS & EVOLUTION LOG (0): No frontier questions recorded for this area yet.";
+    }
+  } else {
+    const frontierQRes = await userClient
       .from("scientific_questions")
       .select("question_text, status, rationale")
       .eq("area_id", areaId)
       .in("status", ["open", "active", "partially_addressed"])
-      .limit(20),
-  ]);
+      .limit(20);
+
+    frontierLines = ((frontierQRes.data ?? []) as FrontierQuestionRow[]).map(
+      (fq) =>
+        `- [${fq.status}] ${fq.question_text}${fq.rationale ? ` (${truncateText(fq.rationale, 200)})` : ""}`,
+    );
+  }
 
   const synthQuestionsMap = new Map<string, string>();
   for (const sq of (synthQRes.data ?? []) as SynthesisQuestionRow[]) {
@@ -744,12 +905,6 @@ Deno.serve(async (req: Request): Promise<Response> => {
     );
   }
 
-  const frontierLines = ((frontierQRes.data ?? []) as FrontierQuestionRow[])
-    .map(
-      (fq) =>
-        `- [${fq.status}] ${fq.question_text}${fq.rationale ? ` (${truncateText(fq.rationale, 200)})` : ""}`,
-    );
-
   // Build prompt context.
   const seedBlocks = seedWorks.map((w) =>
     formatPaperBlock({
@@ -764,6 +919,10 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const contextSections: string[] = [
     `SCIENTIFIC AREA: ${areaRow.name as string}\nDESCRIPTION: ${areaRow.description as string}\nSCOPE: ${scope}`,
   ];
+
+  if (chatKind === "frontier" && frontierEvolutionSection) {
+    contextSections.push(frontierEvolutionSection);
+  }
 
   if (seedBlocks.length > 0) {
     contextSections.push(
@@ -791,26 +950,30 @@ Deno.serve(async (req: Request): Promise<Response> => {
     );
   }
 
-  if (frontierLines.length > 0) {
+  if (chatKind === "insights" && frontierLines.length > 0) {
     contextSections.push(
       `ACTIVE FRONTIER QUESTIONS:\n${frontierLines.join("\n")}`,
     );
   }
 
-  const systemInstruction = [
-    `You are a rigorous scientific literature assistant for the research area "${areaRow.name as string}".`,
-    "Treat [P1 - SEED] papers as the PRIMARY source of evidence for this area.",
-    "Treat [P2] papers (when provided) as SUPPORTING context that may extend, refine, or contrast with the seed papers.",
-    "Base your claims strictly on the provided paper context, synthesis, and frontier questions.",
+  const promptKey =
+    chatKind === "frontier" ? "frontier_chat_system" : "area_chat_system";
+  const baseSystemPrompt =
+    userPrompts[promptKey] ||
+    (chatKind === "frontier"
+      ? DEFAULT_FRONTIER_CHAT_SYSTEM
+      : DEFAULT_AREA_CHAT_SYSTEM);
+  const groundingFooter = [
+    `Active research area: "${areaRow.name as string}".`,
     "Write clear, concise Markdown in answer_markdown. When referencing a specific paper, mention its title and year naturally.",
     "In cited_work_ids, return ONLY exact work_id UUID strings from the papers listed in the context that directly support your answer. Never invent or modify UUIDs.",
-    "If the available papers do not contain enough evidence to answer part of the question, state that clearly.",
   ].join("\n");
+  const systemInstruction = `${baseSystemPrompt}\n\n${groundingFooter}`;
 
   let llmResult: { answer_markdown: string; cited_work_ids: string[] };
   try {
     llmResult = await callGeminiChat({
-      chatModel,
+      chatModel: effectiveChatModel,
       apiKey: geminiApiKey,
       systemInstruction,
       history,
@@ -849,7 +1012,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
       role: "assistant",
       content: llmResult.answer_markdown,
       cited_work_ids: validCitedIds,
-      model_used: chatModel,
+      model_used: effectiveChatModel,
     })
     .select()
     .single();
@@ -879,6 +1042,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
   return jsonResponse({
     ok: true,
     session_id: sessionId,
+    chat_kind: chatKind,
+    model_used: effectiveChatModel,
     message: savedAssistantRow as Record<string, unknown>,
     cited_works: citedWorks,
   });

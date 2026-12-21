@@ -232,6 +232,9 @@ class FakeGemini:
         prior_papers: list[dict[str, Any]],
         active_questions: list[dict[str, Any]],
         extraction_questions: list[dict[str, Any]] | None = None,
+        *,
+        model: str | None = None,
+        prompts: dict[str, str] | None = None,
     ) -> DeepAnalysisOutput:
         self.analyze_calls.append(
             {
@@ -242,6 +245,8 @@ class FakeGemini:
                 "prior_papers": prior_papers,
                 "active_questions": active_questions,
                 "extraction_questions": extraction_questions,
+                "model": model,
+                "prompts": prompts,
             }
         )
         if self.raise_on_analyze is not None:
@@ -602,8 +607,9 @@ def test_analyze_included_work_filters_relations_and_forwards_mutations() -> Non
     assert result["status"] == "completed"
     assert result["analysis_depth"] == "full_text"
     assert result["relations_saved"] == 1
-    assert result["question_mutations_applied"] == 1
+    assert result["question_mutations_applied"] == 0
     assert gemini.embedded_texts == []  # Reused string-encoded pgvector embedding
+    assert gemini.analyze_calls[0]["active_questions"] == []
 
     assert repo.analysis_upserts[0][2]["status"] == "processing"
     completed_payload = repo.analysis_upserts[1][2]
@@ -616,10 +622,33 @@ def test_analyze_included_work_filters_relations_and_forwards_mutations() -> Non
     assert len(saved_edges) == 1
     assert saved_edges[0].target_work_id == "prior-1"
 
-    assert len(repo.mutation_calls) == 1
-    assert repo.mutation_calls[0][0] == "area-1"
-    assert repo.mutation_calls[0][1] == "work-cur"
-    assert repo.mutation_calls[0][3] == gemini.embed_text
+    assert repo.mutation_calls == []
+
+
+def test_analyze_included_work_applies_user_llm_settings() -> None:
+    repo = FakeRepo()
+    repo.get_user_llm_settings = lambda uid: {  # type: ignore[attr-defined]
+        "models": {"analysis": "gemini-3.1-pro-preview"},
+        "prompts": {"analyze_paper_system": "Custom analyst."},
+    }
+    gemini = FakeGemini()
+    cascade = FullTextCascade(
+        [StubProvider("epmc_xml", result=FullTextResult(source="epmc_xml", text="# Paper"))]
+    )
+    area = {
+        "id": "area-1",
+        "user_id": "user-1",
+        "name": "Single-cell AI",
+        "description": "ML for scRNA-seq",
+    }
+    work = {"id": "w-1", "title": "Paper", "abstract": "Abs", "embedding": [0.1, 0.2]}
+
+    result = analyze_included_work(area, work, repo, gemini, cascade, _make_settings())
+
+    assert result["status"] == "completed"
+    assert repo.analysis_upserts[-1][2]["model_used"] == "gemini-3.1-pro-preview"
+    assert gemini.analyze_calls[0]["model"] == "gemini-3.1-pro-preview"
+    assert gemini.analyze_calls[0]["prompts"] == {"analyze_paper_system": "Custom analyst."}
 
 
 def test_analyze_included_work_abstract_fallback_and_pdf_depth() -> None:
