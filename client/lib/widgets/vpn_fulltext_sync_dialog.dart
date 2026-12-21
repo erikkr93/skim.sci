@@ -480,6 +480,16 @@ class _VpnFulltextSyncDialogState extends ConsumerState<VpnFulltextSyncDialog> {
     final hasElsevier = credentials.elsevierApiKey.trim().isNotEmpty;
     final hasWiley = credentials.wileyTdmToken.trim().isNotEmpty;
     final hasSpringer = credentials.springerApiKey.trim().isNotEmpty;
+    final alreadyStoredCount = widget.papers
+        .where((IncludedPaperItem i) => i.hasStoredFulltext)
+        .length;
+    final awaitingReanalysisCount = widget.papers
+        .where(
+          (IncludedPaperItem i) =>
+              i.hasStoredFulltext &&
+              i.analysisDepth == AnalysisDepth.abstractOnly,
+        )
+        .length;
 
     return PopScope(
       canPop: !_running,
@@ -613,7 +623,16 @@ class _VpnFulltextSyncDialogState extends ConsumerState<VpnFulltextSyncDialog> {
                   runSpacing: 6,
                   children: <Widget>[
                     StatusPill(
-                      label: 'Targets: ${_rows.length}',
+                      label:
+                          'Stored: $alreadyStoredCount / ${widget.papers.length}',
+                      color: alreadyStoredCount > 0
+                          ? skimColors.include
+                          : skimColors.neutral,
+                      compact: true,
+                      tabularFigures: true,
+                    ),
+                    StatusPill(
+                      label: 'Missing: ${_rows.length}',
                       color: skimColors.info,
                       compact: true,
                       tabularFigures: true,
@@ -643,6 +662,45 @@ class _VpnFulltextSyncDialogState extends ConsumerState<VpnFulltextSyncDialog> {
                       ),
                   ],
                 ),
+                if (awaitingReanalysisCount > 0) ...<Widget>[
+                  const SizedBox(height: 8),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: skimColors.info.withValues(alpha: 0.1),
+                      borderRadius: const BorderRadius.all(Radius.circular(10)),
+                      border: Border.all(
+                        color: skimColors.info.withValues(alpha: 0.3),
+                      ),
+                    ),
+                    child: Row(
+                      children: <Widget>[
+                        Icon(
+                          Icons.info_outline_rounded,
+                          size: 16,
+                          color: skimColors.info,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            '$awaitingReanalysisCount paper'
+                            '${awaitingReanalysisCount == 1 ? '' : 's'} already '
+                            'have full text stored and are waiting for '
+                            '"Analyze now" to upgrade their summaries from '
+                            'abstract-only to full text.',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: scheme.onSurface,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 if (_running) ...<Widget>[
                   const SizedBox(height: 10),
                   Row(

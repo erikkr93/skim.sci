@@ -96,28 +96,37 @@ class AnalysisDepthBadge extends StatelessWidget {
   const AnalysisDepthBadge({
     super.key,
     required this.depth,
+    this.hasStoredFulltext = false,
     this.compact = true,
   });
 
   final AnalysisDepth depth;
+  final bool hasStoredFulltext;
   final bool compact;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final skimColors = SkimColors.of(context);
-    final (Color color, IconData icon) = switch (depth) {
+    final (String label, Color color, IconData icon) = switch (depth) {
       AnalysisDepth.fullText => (
+          depth.label,
           theme.colorScheme.primary,
           Icons.description_outlined,
         ),
+      AnalysisDepth.abstractOnly when hasStoredFulltext => (
+          'Full text ready',
+          skimColors.info,
+          Icons.task_alt_rounded,
+        ),
       AnalysisDepth.abstractOnly => (
+          depth.label,
           skimColors.defer,
           Icons.short_text_rounded,
         ),
     };
     return StatusPill(
-      label: depth.label,
+      label: label,
       color: color,
       icon: icon,
       compact: compact,

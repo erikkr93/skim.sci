@@ -1021,6 +1021,12 @@ class IncludedPaperItem {
       analysis?.status ?? AnalysisStatus.queued;
   AnalysisDepth get analysisDepth =>
       analysis?.analysisDepth ?? AnalysisDepth.abstractOnly;
+  bool get hasStoredFulltext {
+    final w = work;
+    if (w == null) return false;
+    return w.fulltextSource != FulltextSource.none ||
+        (w.fulltextStoragePath?.trim().isNotEmpty ?? false);
+  }
 }
 
 class AreaExtractionQuestion {

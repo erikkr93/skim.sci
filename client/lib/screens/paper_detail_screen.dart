@@ -386,8 +386,9 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              'Fetched full text (${outcome.isPdf ? 'PDF' : 'XML'}) via '
-              '${outcome.source} and queued re-analysis.',
+              'Full text (${outcome.isPdf ? 'PDF' : 'XML'}) saved via '
+              '${outcome.source} and queued — click "Analyze now" to update '
+              'the summary.',
             ),
           ),
         );
@@ -531,6 +532,7 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                     ),
                     AnalysisDepthBadge(
                       depth: item.analysisDepth,
+                      hasStoredFulltext: item.hasStoredFulltext,
                       compact: false,
                     ),
                     if (analysis?.noveltyScore != null)
@@ -703,7 +705,11 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                               )
                             : const Icon(Icons.vpn_lock_outlined, size: 18),
                         label: Text(
-                          _fetchingVpn ? 'Fetching...' : 'Fetch via VPN',
+                          _fetchingVpn
+                              ? 'Fetching...'
+                              : (item.hasStoredFulltext
+                                  ? 'Re-fetch via VPN'
+                                  : 'Fetch via VPN'),
                         ),
                       ),
                     TextButton.icon(
@@ -766,7 +772,11 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                           child: Text(
                             analysis?.status == AnalysisStatus.processing
                                 ? 'Deep analysis is currently running for this paper.'
-                                : 'Queued for deep analysis. Run the analysis pipeline or wait for the daily job.',
+                                : (item.hasStoredFulltext &&
+                                        item.analysisDepth ==
+                                            AnalysisDepth.abstractOnly
+                                    ? 'Full text is stored (${work?.fulltextSource.label ?? 'attached'}) and queued — click "Analyze now" to replace the previous abstract-only summary with a full-text analysis.'
+                                    : 'Queued for deep analysis. Run the analysis pipeline or wait for the daily job.'),
                             style: theme.textTheme.bodyMedium,
                           ),
                         ),

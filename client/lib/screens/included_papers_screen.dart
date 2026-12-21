@@ -838,7 +838,10 @@ class _IncludedPaperCard extends StatelessWidget {
                             compact: true,
                           ),
                         AnalysisStatusBadge(status: item.analysisStatus),
-                        AnalysisDepthBadge(depth: item.analysisDepth),
+                        AnalysisDepthBadge(
+                          depth: item.analysisDepth,
+                          hasStoredFulltext: item.hasStoredFulltext,
+                        ),
                       ],
                     ),
                   ),
