@@ -120,6 +120,121 @@ class SkimRepository {
     await _client.from('scientific_areas').delete().eq('id', areaId);
   }
 
+  Future<AreaRefinementSuggestion> requestAreaRefinement({
+    required String areaId,
+    String? model,
+    String? userGuidance,
+  }) async {
+    final trimmedModel = model?.trim();
+    final trimmedGuidance = userGuidance?.trim();
+    final body = <String, dynamic>{
+      'area_id': areaId,
+      if (trimmedModel != null && trimmedModel.isNotEmpty)
+        'model': trimmedModel,
+      if (trimmedGuidance != null && trimmedGuidance.isNotEmpty)
+        'user_guidance': trimmedGuidance,
+    };
+
+    final response = await _client.functions.invoke(
+      'suggest-area-refinement',
+      body: body,
+    );
+
+    final data = _decodeJsonMap(response.data);
+    if (response.status >= 400 || data['ok'] == false) {
+      final err = data['error']?.toString() ?? 'HTTP ${response.status}';
+      throw Exception(err);
+    }
+
+    final suggestionMap = _decodeJsonMap(data['suggestion']);
+    if (suggestionMap.isEmpty) {
+      throw Exception(
+        'suggest-area-refinement returned an empty suggestion.',
+      );
+    }
+
+    return AreaRefinementSuggestion.fromJson(suggestionMap);
+  }
+
+  Future<ScientificArea> applyAreaSuggestion({
+    required ScientificArea area,
+    String? acceptedDescription,
+    List<String>? acceptedKeywords,
+    List<String>? acceptedSearchQueries,
+    List<String>? acceptedExcludeTerms,
+    List<String>? acceptedArxivCategories,
+    List<String>? acceptedBiorxivCategories,
+  }) async {
+    final nextConfig = Map<String, dynamic>.from(area.queryConfig);
+    final fp = area.pendingSuggestions?.fingerprint?.trim();
+
+    if (acceptedKeywords != null) {
+      nextConfig['keywords'] = acceptedKeywords;
+    }
+    if (acceptedSearchQueries != null) {
+      if (acceptedSearchQueries.isEmpty) {
+        nextConfig.remove('search_queries');
+      } else {
+        nextConfig['search_queries'] = acceptedSearchQueries;
+      }
+    }
+    if (acceptedExcludeTerms != null) {
+      nextConfig['exclude_terms'] = acceptedExcludeTerms;
+    }
+    if (acceptedArxivCategories != null) {
+      if (acceptedArxivCategories.isEmpty) {
+        nextConfig.remove('arxiv_categories');
+      } else {
+        nextConfig['arxiv_categories'] = acceptedArxivCategories;
+      }
+    }
+    if (acceptedBiorxivCategories != null) {
+      if (acceptedBiorxivCategories.isEmpty) {
+        nextConfig.remove('biorxiv_categories');
+      } else {
+        nextConfig['biorxiv_categories'] = acceptedBiorxivCategories;
+      }
+    }
+
+    nextConfig.remove('pending_suggestions');
+    if (fp != null && fp.isNotEmpty) {
+      nextConfig['last_suggestion_fingerprint'] = fp;
+    }
+
+    final nextDescription =
+        (acceptedDescription != null && acceptedDescription.trim().isNotEmpty)
+            ? acceptedDescription.trim()
+            : area.description;
+
+    return updateArea(
+      areaId: area.id,
+      name: area.name,
+      description: nextDescription,
+      queryConfig: nextConfig,
+      scanEnabled: area.scanEnabled,
+    );
+  }
+
+  Future<ScientificArea> dismissAreaSuggestion({
+    required ScientificArea area,
+  }) async {
+    final nextConfig = Map<String, dynamic>.from(area.queryConfig);
+    final fp = area.pendingSuggestions?.fingerprint?.trim();
+
+    nextConfig.remove('pending_suggestions');
+    if (fp != null && fp.isNotEmpty) {
+      nextConfig['last_suggestion_fingerprint'] = fp;
+    }
+
+    return updateArea(
+      areaId: area.id,
+      name: area.name,
+      description: area.description,
+      queryConfig: nextConfig,
+      scanEnabled: area.scanEnabled,
+    );
+  }
+
   Future<List<AreaScanRun>> listScanRuns(String areaId, {int limit = 5}) async {
     final rows = await _client
         .from('area_scan_runs')

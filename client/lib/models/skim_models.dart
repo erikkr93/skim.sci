@@ -231,6 +231,91 @@ String? _parseNullableString(Object? raw) {
 
 // --- Models ---
 
+class AreaRefinementSuggestion {
+  const AreaRefinementSuggestion({
+    required this.generatedAt,
+    this.source = 'on_demand',
+    this.modelUsed,
+    this.rationale = '',
+    required this.description,
+    this.keywords = const <String>[],
+    this.searchQueries = const <String>[],
+    this.excludeTerms = const <String>[],
+    this.arxivCategories = const <String>[],
+    this.biorxivCategories = const <String>[],
+    this.seedCount = 0,
+    this.includedCount = 0,
+    this.excludedCount = 0,
+    this.fingerprint,
+  });
+
+  final DateTime generatedAt;
+  final String source;
+  final String? modelUsed;
+  final String rationale;
+  final String description;
+  final List<String> keywords;
+  final List<String> searchQueries;
+  final List<String> excludeTerms;
+  final List<String> arxivCategories;
+  final List<String> biorxivCategories;
+  final int seedCount;
+  final int includedCount;
+  final int excludedCount;
+  final String? fingerprint;
+
+  String get sourceLabel {
+    switch (source) {
+      case 'on_demand':
+        return 'On-demand refinement';
+      case 'feedback_loop':
+        return 'Feedback loop';
+      case 'initial_scan':
+        return 'Initial scan proposal';
+      default:
+        return 'Suggested update';
+    }
+  }
+
+  factory AreaRefinementSuggestion.fromJson(Map<String, dynamic> json) {
+    final rawSource = _parseString(json['source'], 'on_demand').trim();
+    return AreaRefinementSuggestion(
+      generatedAt:
+          _parseDateTime(json['generated_at']) ?? DateTime.now().toUtc(),
+      source: rawSource.isEmpty ? 'on_demand' : rawSource,
+      modelUsed: _parseNullableString(json['model_used']),
+      rationale: _parseString(json['rationale']),
+      description: _parseString(json['description']),
+      keywords: _parseStringList(json['keywords']),
+      searchQueries: _parseStringList(json['search_queries']),
+      excludeTerms: _parseStringList(json['exclude_terms']),
+      arxivCategories: _parseStringList(json['arxiv_categories']),
+      biorxivCategories: _parseStringList(json['biorxiv_categories']),
+      seedCount: _parseInt(json['seed_count']),
+      includedCount: _parseInt(json['included_count']),
+      excludedCount: _parseInt(json['excluded_count']),
+      fingerprint: _parseNullableString(json['fingerprint']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'generated_at': generatedAt.toUtc().toIso8601String(),
+        'source': source,
+        if (modelUsed != null) 'model_used': modelUsed,
+        'rationale': rationale,
+        'description': description,
+        'keywords': keywords,
+        'search_queries': searchQueries,
+        'exclude_terms': excludeTerms,
+        'arxiv_categories': arxivCategories,
+        'biorxiv_categories': biorxivCategories,
+        'seed_count': seedCount,
+        'included_count': includedCount,
+        'excluded_count': excludedCount,
+        if (fingerprint != null) 'fingerprint': fingerprint,
+      };
+}
+
 class ScientificArea {
   const ScientificArea({
     required this.id,
@@ -268,6 +353,19 @@ class ScientificArea {
     if (parsed == null || parsed.isNaN || parsed <= 0.0) return null;
     return parsed.clamp(0.0, 1.0);
   }
+
+  AreaRefinementSuggestion? get pendingSuggestions {
+    final Object? raw = queryConfig['pending_suggestions'];
+    if (raw is Map<Object?, Object?> && raw.isNotEmpty) {
+      return AreaRefinementSuggestion.fromJson(_parseMap(raw));
+    }
+    return null;
+  }
+
+  bool get hasPendingSuggestions => pendingSuggestions != null;
+
+  String? get lastSuggestionFingerprint =>
+      _parseNullableString(queryConfig['last_suggestion_fingerprint']);
 
   factory ScientificArea.fromJson(Map<String, dynamic> json) {
     final now = DateTime.now().toUtc();

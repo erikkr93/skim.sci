@@ -10,6 +10,7 @@ import '../providers/skim_providers.dart';
 import '../theme/skim_theme.dart';
 import '../widgets/area_editor_dialog.dart';
 import '../widgets/area_questions_dialog.dart';
+import '../widgets/area_suggestions_dialog.dart';
 import '../widgets/seed_paper_dialog.dart';
 import '../widgets/status_badges.dart';
 import 'llm_settings_screen.dart';
@@ -23,6 +24,7 @@ class AreasScreen extends ConsumerStatefulWidget {
 
 class _AreasScreenState extends ConsumerState<AreasScreen> {
   final Set<String> _scanningAreaIds = <String>{};
+  final Set<String> _dismissingSuggestionAreaIds = <String>{};
 
   Future<void> _setActiveArea(
     ScientificArea area, {
@@ -208,15 +210,44 @@ class _AreasScreenState extends ConsumerState<AreasScreen> {
     if (result == null || !mounted) return;
 
     try {
+      final mergedQueryConfig = Map<String, dynamic>.from(result.queryConfig);
+      ScientificArea? latestArea;
+      try {
+        final latestAreas = await ref.read(areasProvider.future);
+        for (final candidate in latestAreas) {
+          if (candidate.id == area.id) {
+            latestArea = candidate;
+            break;
+          }
+        }
+      } catch (_) {
+        latestArea = null;
+      }
+      if (!mounted) return;
+      if (latestArea != null) {
+        if (latestArea.queryConfig.containsKey('pending_suggestions')) {
+          mergedQueryConfig['pending_suggestions'] =
+              latestArea.queryConfig['pending_suggestions'];
+        } else {
+          mergedQueryConfig.remove('pending_suggestions');
+        }
+        if (latestArea.queryConfig.containsKey('last_suggestion_fingerprint')) {
+          mergedQueryConfig['last_suggestion_fingerprint'] =
+              latestArea.queryConfig['last_suggestion_fingerprint'];
+        } else {
+          mergedQueryConfig.remove('last_suggestion_fingerprint');
+        }
+      }
+
       await ref.read(skimRepositoryProvider).updateArea(
             areaId: area.id,
             name: result.name,
             description: result.description,
-            queryConfig: result.queryConfig,
+            queryConfig: mergedQueryConfig,
             scanEnabled: result.scanEnabled,
           );
-      ref.invalidate(areasProvider);
       if (!mounted) return;
+      ref.invalidate(areasProvider);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Updated "${result.name}".')),
       );
@@ -225,6 +256,36 @@ class _AreasScreenState extends ConsumerState<AreasScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Could not update area: $e')),
       );
+    }
+  }
+
+  Future<void> _openSuggestions(ScientificArea area) async {
+    await AreaSuggestionsDialog.show(context, area: area);
+  }
+
+  Future<void> _dismissSuggestion(ScientificArea area) async {
+    if (_dismissingSuggestionAreaIds.contains(area.id)) return;
+    setState(() => _dismissingSuggestionAreaIds.add(area.id));
+    try {
+      await ref.read(skimRepositoryProvider).dismissAreaSuggestion(area: area);
+      if (!mounted) return;
+      ref.invalidate(areasProvider);
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text('Dismissed suggested updates for "${area.name}".'),
+          ),
+        );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not dismiss suggestions: $e')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _dismissingSuggestionAreaIds.remove(area.id));
+      }
     }
   }
 
@@ -443,6 +504,10 @@ class _AreasScreenState extends ConsumerState<AreasScreen> {
                               area: area,
                               isActive: activeArea?.id == area.id,
                               isScanning: _scanningAreaIds.contains(area.id),
+                              isDismissingSuggestion:
+                                  _dismissingSuggestionAreaIds.contains(
+                                    area.id,
+                                  ),
                               onSetActive: () => _setActiveArea(
                                 area,
                                 openTriage: false,
@@ -453,6 +518,9 @@ class _AreasScreenState extends ConsumerState<AreasScreen> {
                               ),
                               onEdit: () => _editArea(area),
                               onDelete: () => _confirmDeleteArea(area),
+                              onOpenSuggestions: () => _openSuggestions(area),
+                              onDismissSuggestion: () =>
+                                  _dismissSuggestion(area),
                               onAddSeed: () => _addSeedPaper(area),
                               onEditQuestions: () =>
                                   AreaQuestionsDialog.show(context, area: area),
@@ -484,10 +552,13 @@ class _AreaCard extends StatelessWidget {
     required this.area,
     required this.isActive,
     required this.isScanning,
+    required this.isDismissingSuggestion,
     required this.onSetActive,
     required this.onOpenTriage,
     required this.onEdit,
     required this.onDelete,
+    required this.onOpenSuggestions,
+    required this.onDismissSuggestion,
     required this.onAddSeed,
     required this.onEditQuestions,
     required this.onScanNow,
@@ -498,10 +569,13 @@ class _AreaCard extends StatelessWidget {
   final ScientificArea area;
   final bool isActive;
   final bool isScanning;
+  final bool isDismissingSuggestion;
   final VoidCallback onSetActive;
   final VoidCallback onOpenTriage;
   final VoidCallback onEdit;
   final VoidCallback onDelete;
+  final VoidCallback onOpenSuggestions;
+  final VoidCallback onDismissSuggestion;
   final VoidCallback onAddSeed;
   final VoidCallback onEditQuestions;
   final VoidCallback onScanNow;
@@ -520,6 +594,7 @@ class _AreaCard extends StatelessWidget {
     final autoDeclineThreshold = area.autoDeclineThreshold;
     final shortId =
         area.id.length > 8 ? area.id.substring(0, 8) : area.id;
+    final pendingSuggestion = area.pendingSuggestions;
 
     return DecoratedBox(
       decoration: BoxDecoration(
@@ -641,6 +716,9 @@ class _AreaCard extends StatelessWidget {
                         onSelected: (String action) {
                           if (action == 'set_active') onSetActive();
                           if (action == 'triage') onOpenTriage();
+                          if (action == 'suggest_refinements') {
+                            onOpenSuggestions();
+                          }
                           if (action == 'edit') onEdit();
                           if (action == 'delete') onDelete();
                         },
@@ -662,6 +740,14 @@ class _AreaCard extends StatelessWidget {
                             child: ListTile(
                               leading: Icon(Icons.style_outlined),
                               title: Text('Open triage'),
+                              contentPadding: EdgeInsets.zero,
+                            ),
+                          ),
+                          const PopupMenuItem<String>(
+                            value: 'suggest_refinements',
+                            child: ListTile(
+                              leading: Icon(Icons.auto_fix_high_outlined),
+                              title: Text('Suggest refinements'),
                               contentPadding: EdgeInsets.zero,
                             ),
                           ),
@@ -760,6 +846,15 @@ class _AreaCard extends StatelessWidget {
                         ),
                     ],
                   ),
+                  if (pendingSuggestion != null) ...<Widget>[
+                    const SizedBox(height: 12),
+                    _PendingSuggestionBanner(
+                      suggestion: pendingSuggestion,
+                      isDismissing: isDismissingSuggestion,
+                      onReview: onOpenSuggestions,
+                      onReject: onDismissSuggestion,
+                    ),
+                  ],
                   const SizedBox(height: 12),
                   Divider(color: skimColors.border),
                   const SizedBox(height: 8),
@@ -869,6 +964,14 @@ class _AreaCard extends StatelessWidget {
                             icon: const Icon(Icons.quiz_outlined, size: 18),
                             label: const Text('Questions'),
                           ),
+                          TextButton.icon(
+                            onPressed: onOpenSuggestions,
+                            icon: const Icon(
+                              Icons.auto_fix_high_outlined,
+                              size: 18,
+                            ),
+                            label: const Text('Suggest refinements'),
+                          ),
                         ],
                       ),
                     ],
@@ -881,6 +984,107 @@ class _AreaCard extends StatelessWidget {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _PendingSuggestionBanner extends StatelessWidget {
+  const _PendingSuggestionBanner({
+    required this.suggestion,
+    required this.isDismissing,
+    required this.onReview,
+    required this.onReject,
+  });
+
+  final AreaRefinementSuggestion suggestion;
+  final bool isDismissing;
+  final VoidCallback onReview;
+  final VoidCallback onReject;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final skimColors = SkimColors.of(context);
+    final accentColor = switch (suggestion.source) {
+      'initial_scan' => skimColors.info,
+      'feedback_loop' => skimColors.defer,
+      _ => scheme.primary,
+    };
+    final rationaleText = suggestion.rationale.trim().isNotEmpty
+        ? suggestion.rationale.trim()
+        : 'Review proposed updates to scope description, keywords, and search queries.';
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: accentColor.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: accentColor.withValues(alpha: 0.34)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: <Widget>[
+              Icon(
+                Icons.auto_fix_high_outlined,
+                size: 17,
+                color: accentColor,
+              ),
+              Text(
+                'Suggested updates ready',
+                style: theme.textTheme.titleSmall?.copyWith(
+                  color: theme.colorScheme.onSurface,
+                ),
+              ),
+              StatusPill(
+                label: suggestion.sourceLabel,
+                color: accentColor,
+                compact: true,
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            rationaleText,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: skimColors.subtleText,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: <Widget>[
+              FilledButton.tonalIcon(
+                onPressed: isDismissing ? null : onReview,
+                icon: const Icon(Icons.rate_review_outlined, size: 17),
+                label: const Text('Review & edit'),
+              ),
+              TextButton(
+                onPressed: isDismissing ? null : onReject,
+                style: TextButton.styleFrom(
+                  foregroundColor: skimColors.exclude,
+                ),
+                child: isDismissing
+                    ? const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Text('Reject'),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }

@@ -3,6 +3,7 @@ import 'package:intl/intl.dart';
 
 import '../models/skim_models.dart';
 import '../theme/skim_theme.dart';
+import 'area_suggestions_dialog.dart';
 
 class AreaFormResult {
   const AreaFormResult({
@@ -51,7 +52,6 @@ class _AreaEditorDialogState extends State<AreaEditorDialog> {
   late bool _scanEnabled;
   late bool _autoDeclineEnabled;
   late double _autoDeclineThreshold;
-  bool _regenerateQueries = false;
 
   @override
   void initState() {
@@ -128,15 +128,11 @@ class _AreaEditorDialogState extends State<AreaEditorDialog> {
     } else {
       existingConfig.remove('biorxiv_categories');
     }
-    if (_regenerateQueries) {
-      existingConfig.remove('search_queries');
+    final searchQueries = _splitLines(_searchQueriesController.text);
+    if (searchQueries.isNotEmpty) {
+      existingConfig['search_queries'] = searchQueries;
     } else {
-      final searchQueries = _splitLines(_searchQueriesController.text);
-      if (searchQueries.isNotEmpty) {
-        existingConfig['search_queries'] = searchQueries;
-      } else {
-        existingConfig.remove('search_queries');
-      }
+      existingConfig.remove('search_queries');
     }
     if (_autoDeclineEnabled) {
       existingConfig['auto_decline_threshold'] =
@@ -298,17 +294,13 @@ class _AreaEditorDialogState extends State<AreaEditorDialog> {
                   const SizedBox(height: 14),
                   TextFormField(
                     controller: _searchQueriesController,
-                    enabled: !_regenerateQueries,
                     style: monoStyle,
-                    decoration: InputDecoration(
+                    decoration: const InputDecoration(
                       labelText:
                           'Search queries (one per line — leave empty for auto-generation)',
                       hintText:
                           'protein diffusion design\nSE(3) flow matching binders',
                       alignLabelWithHint: true,
-                      helperText: _regenerateQueries
-                          ? 'Saved queries will be cleared and regenerated on the next scan.'
-                          : null,
                     ),
                     minLines: 3,
                     maxLines: 5,
@@ -330,23 +322,36 @@ class _AreaEditorDialogState extends State<AreaEditorDialog> {
                       mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
                         if (isEditing) ...<Widget>[
-                          CheckboxListTile(
+                          ListTile(
                             contentPadding: EdgeInsets.zero,
                             dense: true,
-                            controlAffinity: ListTileControlAffinity.leading,
+                            leading: Icon(
+                              Icons.auto_fix_high_outlined,
+                              size: 20,
+                              color: scheme.primary,
+                            ),
                             title: const Text(
-                              'Regenerate search queries on next scan',
+                              'Suggest refinements from Seeds & feedback…',
                             ),
                             subtitle: Text(
-                              'Clears saved search_queries so fresh queries are synthesized.',
+                              'Review and edit non-destructive proposals before updating scope or queries.',
                               style: theme.textTheme.bodySmall?.copyWith(
                                 color: skimColors.subtleText,
                               ),
                             ),
-                            value: _regenerateQueries,
-                            onChanged: (bool? value) => setState(
-                              () => _regenerateQueries = value ?? false,
+                            trailing: Icon(
+                              Icons.chevron_right_rounded,
+                              color: skimColors.subtleText,
                             ),
+                            onTap: () async {
+                              final accepted = await AreaSuggestionsDialog.show(
+                                context,
+                                area: existing,
+                              );
+                              if (accepted != null && mounted) {
+                                Navigator.of(context).pop();
+                              }
+                            },
                           ),
                           Divider(height: 8, color: skimColors.border),
                         ],

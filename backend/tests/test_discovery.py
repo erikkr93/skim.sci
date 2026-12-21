@@ -1,19 +1,28 @@
+import json
 import math
 from datetime import date, timedelta
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 
-from app.cli import _build_parser
+from app.cli import _build_parser, main
 from app.config import Settings
 from app.db import SkimRepository, parse_vector
-from app.models import AreaQueryPlan, Author, NormalizedWork, TriageCardOutput
+from app.models import (
+    AreaQueryPlan,
+    AreaRefinementOutput,
+    Author,
+    NormalizedWork,
+    TriageCardOutput,
+)
 from app.pipelines.discovery import (
     AUTO_DECLINE_EXCLUDE_REASON,
+    _compute_feedback_fingerprint,
     _score_candidate,
     compute_preference_embedding,
+    generate_area_refinement_suggestion,
     run_all_areas_discovery,
     run_area_discovery,
 )
@@ -285,6 +294,7 @@ class _FakeRepo:
         self.scan_runs: list[dict[str, Any]] = []
         self.finished_runs: list[dict[str, Any]] = []
         self.updated_states: dict[str, dict[str, Any]] = {}
+        self.updated_query_configs: dict[str, dict[str, Any]] = {}
         self.works: dict[str, dict[str, Any]] = {}
         self.updated_work_metadata: list[tuple[str, NormalizedWork, list[float] | None]] = []
         self.upserted_candidates: list[dict[str, Any]] = []
@@ -340,6 +350,13 @@ class _FakeRepo:
             "preference_embedding": preference_embedding,
             "query_config": query_config,
         }
+
+    def update_area_query_config(
+        self,
+        area_id: str,
+        query_config: dict[str, Any],
+    ) -> None:
+        self.updated_query_configs[area_id] = dict(query_config)
 
     def find_or_upsert_work(
         self,
@@ -428,7 +445,11 @@ def test_run_area_discovery_dedup_skip_and_graceful_degradation() -> None:
         "id": "area-1",
         "name": "Protein Design",
         "description": "Generative models for de novo protein design.",
-        "query_config": {},
+        "query_config": {
+            "keywords": ["my protein keyword"],
+            "exclude_terms": ["clinical trial"],
+            "biorxiv_categories": ["synthetic biology"],
+        },
     }
     existing_candidates = [
         {
@@ -459,12 +480,14 @@ def test_run_area_discovery_dedup_skip_and_graceful_degradation() -> None:
 
     gemini = MagicMock()
     gemini.embed_text.return_value = [1.0, 0.0, 0.0]
-    gemini.expand_area_query.return_value = AreaQueryPlan(
+    gemini.suggest_area_refinement.return_value = AreaRefinementOutput(
+        description="Refined protein design scope centered on RFdiffusion.",
         search_queries=["de novo protein design"],
-        keywords=["protein design"],
+        keywords=["protein design", "diffusion backbones"],
         arxiv_categories=["q-bio.BM"],
         biorxiv_categories=["synthetic biology"],
         exclude_terms=["clinical trial"],
+        rationale="Focused on diffusion backbone seeds.",
     )
     gemini.embed_texts.side_effect = lambda texts: [[0.95, 0.05, 0.0] for _ in texts]
     gemini.generate_triage_card.side_effect = lambda **kw: TriageCardOutput(
@@ -565,9 +588,20 @@ def test_run_area_discovery_dedup_skip_and_graceful_degradation() -> None:
     assert ["arxiv_search", "openalex_search"] in all_channels
     assert repo.finished_runs[-1]["status"] == "completed"
     assert repo.updated_states["area-1"]["preference_embedding"] is not None
-    assert repo.updated_states["area-1"]["query_config"]["search_queries"] == [
-        "de novo protein design"
-    ]
+    saved_cfg = repo.updated_states["area-1"]["query_config"]
+    # Active user keys remain strictly untouched; proposal lives in pending_suggestions.
+    assert saved_cfg["keywords"] == ["my protein keyword"]
+    assert saved_cfg["exclude_terms"] == ["clinical trial"]
+    assert saved_cfg["biorxiv_categories"] == ["synthetic biology"]
+    assert "search_queries" not in saved_cfg
+    pending = saved_cfg["pending_suggestions"]
+    assert pending["source"] == "initial_scan"
+    assert pending["search_queries"] == ["de novo protein design"]
+    assert pending["keywords"] == ["protein design", "diffusion backbones"]
+    assert pending["description"] == "Refined protein design scope centered on RFdiffusion."
+    assert pending["rationale"] == "Focused on diffusion backbone seeds."
+    assert pending["seed_count"] == 1
+    assert pending["excluded_count"] == 1
 
 
 def test_run_all_areas_discovery_isolates_failures(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1668,4 +1702,329 @@ def test_cli_parses_max_candidates_and_auto_decline_threshold() -> None:
     defaults = parser.parse_args(["scan"])
     assert defaults.max_candidates is None
     assert defaults.auto_decline_threshold is None
+
+
+def _mock_empty_clients() -> dict[str, MagicMock]:
+    oa_client = MagicMock()
+    oa_client.search_works = AsyncMock(return_value=[])
+    oa_client.get_citing_works = AsyncMock(return_value=[])
+    arxiv_client = MagicMock()
+    arxiv_client.search = AsyncMock(return_value=[])
+    biorxiv_client = MagicMock()
+    biorxiv_client.search = AsyncMock(return_value=[])
+    epmc_client = MagicMock()
+    epmc_client.search = AsyncMock(return_value=[])
+    s2_client = MagicMock()
+    s2_client.get_citations = AsyncMock(return_value=[])
+    s2_client.get_recommendations = AsyncMock(return_value=[])
+    return {
+        "openalex_client": oa_client,
+        "arxiv_client": arxiv_client,
+        "biorxiv_client": biorxiv_client,
+        "epmc_client": epmc_client,
+        "s2_client": s2_client,
+    }
+
+
+def test_initial_scan_without_feedback_preserves_user_config_and_saves_pending() -> None:
+    settings = _make_settings()
+    area = {
+        "id": "area-init",
+        "name": "RNA Folding",
+        "description": "Deep learning for RNA tertiary structure prediction.",
+        "query_config": {"keywords": ["rna folding", "ribozyme"]},
+    }
+    repo = _FakeRepo([area], {"area-init": []})
+    gemini = MagicMock()
+    gemini.embed_text.return_value = [1.0, 0.0, 0.0]
+    gemini.expand_area_query.return_value = AreaQueryPlan(
+        search_queries=["RNA tertiary structure prediction"],
+        keywords=["RNA folding", "RNA structure"],
+        arxiv_categories=["q-bio.BM"],
+        biorxiv_categories=["biophysics"],
+        exclude_terms=["microRNA biomarker"],
+    )
+    clients = _mock_empty_clients()
+
+    result = run_area_discovery(
+        area=area,
+        repo=repo,  # type: ignore[arg-type]
+        gemini=gemini,
+        settings=settings,
+        lookback_days=7,
+        **clients,
+    )
+
+    assert result["status"] == "completed"
+    gemini.expand_area_query.assert_called_once()
+    gemini.suggest_area_refinement.assert_not_called()
+    # Discovery still ran using the generated search_queries in memory.
+    assert clients["openalex_client"].search_works.await_args.args[0] == (
+        "RNA tertiary structure prediction"
+    )
+    saved_cfg = repo.updated_states["area-init"]["query_config"]
+    assert saved_cfg["keywords"] == ["rna folding", "ribozyme"]
+    assert "search_queries" not in saved_cfg
+    assert "exclude_terms" not in saved_cfg
+    pending = saved_cfg["pending_suggestions"]
+    assert pending["source"] == "initial_scan"
+    assert pending["description"] == area["description"]
+    assert pending["rationale"] == (
+        "Initial query plan generated from your area description; review and accept to activate."
+    )
+    assert pending["search_queries"] == ["RNA tertiary structure prediction"]
+    assert pending["keywords"] == ["RNA folding", "RNA structure"]
+
+
+def test_feedback_loop_saves_pending_respects_rejection_and_isolates_errors() -> None:
+    settings = _make_settings()
+    seed_cand = {
+        "work_id": "seed-1",
+        "decision": "included",
+        "priority": 1,
+        "is_seed": True,
+        "works": {
+            "id": "seed-1",
+            "title": "Anchor Seed",
+            "doi": "10.1000/s1",
+            "embedding": [1.0, 0.0, 0.0],
+        },
+    }
+    assert (
+        _compute_feedback_fingerprint(
+            [{"id": "work-2"}, {"id": "work-1"}],
+            [{"id": "p1"}, {"id": "p2"}, {"id": "p3"}],
+            [{"id": "x1"}, {"id": "x2"}, {"id": "x3"}],
+        )
+        == "84f96920c72418f3"
+    )
+    fp = _compute_feedback_fingerprint([seed_cand["works"]], [], [])
+
+    # 1. Generates feedback_loop pending_suggestions without touching active keys
+    area = {
+        "id": "area-fb",
+        "name": "Cell Models",
+        "description": "Original description.",
+        "query_config": {
+            "search_queries": ["original query"],
+            "keywords": ["original kw"],
+        },
+    }
+    repo = _FakeRepo([area], {"area-fb": [seed_cand]})
+    gemini = MagicMock()
+    gemini.embed_text.return_value = [1.0, 0.0, 0.0]
+    gemini.suggest_area_refinement.return_value = AreaRefinementOutput(
+        description="Updated scope description.",
+        search_queries=["refined query"],
+        keywords=["refined kw"],
+        arxiv_categories=["q-bio.QM"],
+        biorxiv_categories=[],
+        exclude_terms=["review"],
+        rationale="Shifted toward seed.",
+    )
+    res1 = run_area_discovery(
+        area=area,
+        repo=repo,  # type: ignore[arg-type]
+        gemini=gemini,
+        settings=settings,
+        lookback_days=7,
+        **_mock_empty_clients(),
+    )
+    assert res1["status"] == "completed"
+    saved_cfg = repo.updated_states["area-fb"]["query_config"]
+    assert saved_cfg["search_queries"] == ["original query"]
+    assert saved_cfg["keywords"] == ["original kw"]
+    pending = saved_cfg["pending_suggestions"]
+    assert pending["source"] == "feedback_loop"
+    assert pending["description"] == "Updated scope description."
+    assert pending["keywords"] == ["refined kw"]
+    assert pending["search_queries"] == ["refined query"]
+    assert pending["rationale"] == "Shifted toward seed."
+    assert pending["fingerprint"] == fp
+
+    # 2. Skips regenerating when last_suggestion_fingerprint matches (user rejected!)
+    area_rejected = {
+        "id": "area-rej",
+        "name": "Cell Models",
+        "description": "Original description.",
+        "query_config": {
+            "search_queries": ["original query"],
+            "keywords": ["original kw"],
+            "last_suggestion_fingerprint": fp,
+        },
+    }
+    repo_rej = _FakeRepo([area_rejected], {"area-rej": [seed_cand]})
+    gemini.suggest_area_refinement.reset_mock()
+    res_rej = run_area_discovery(
+        area=area_rejected,
+        repo=repo_rej,  # type: ignore[arg-type]
+        gemini=gemini,
+        settings=settings,
+        lookback_days=7,
+        **_mock_empty_clients(),
+    )
+    assert res_rej["status"] == "completed"
+    gemini.suggest_area_refinement.assert_not_called()
+    assert "pending_suggestions" not in repo_rej.updated_states["area-rej"]["query_config"]
+
+    # 3. Does not overwrite an existing on_demand suggestion
+    area_od = {
+        "id": "area-od",
+        "name": "Cell Models",
+        "description": "Original description.",
+        "query_config": {
+            "search_queries": ["original query"],
+            "pending_suggestions": {"source": "on_demand", "fingerprint": "different-fp"},
+        },
+    }
+    repo_od = _FakeRepo([area_od], {"area-od": [seed_cand]})
+    res_od = run_area_discovery(
+        area=area_od,
+        repo=repo_od,  # type: ignore[arg-type]
+        gemini=gemini,
+        settings=settings,
+        lookback_days=7,
+        **_mock_empty_clients(),
+    )
+    assert res_od["status"] == "completed"
+    gemini.suggest_area_refinement.assert_not_called()
+    assert repo_od.updated_states["area-od"]["query_config"]["pending_suggestions"] == {
+        "source": "on_demand",
+        "fingerprint": "different-fp",
+    }
+
+    # 4. Records refinement errors without failing discovery
+    repo_err = _FakeRepo([area], {"area-fb": [seed_cand]})
+    gemini.suggest_area_refinement.side_effect = RuntimeError("refinement boom")
+    res_err = run_area_discovery(
+        area=area,
+        repo=repo_err,  # type: ignore[arg-type]
+        gemini=gemini,
+        settings=settings,
+        lookback_days=7,
+        **_mock_empty_clients(),
+    )
+    assert res_err["status"] == "completed"
+    assert "refinement boom" in res_err["stats"]["errors"]["area_refinement"]
+
+
+def test_generate_area_refinement_suggestion_on_demand_and_cli(capsys: Any) -> None:
+    settings = _make_settings()
+    area = {
+        "id": "area-on-demand",
+        "name": "Catalysis",
+        "description": "Original catalysis scope.",
+        "query_config": {"search_queries": ["het cat"], "keywords": ["catalysis"]},
+    }
+    candidates = [
+        {
+            "work_id": "s1",
+            "decision": "included",
+            "priority": 1,
+            "is_seed": True,
+            "works": {"id": "s1", "title": "Seed Cat", "abstract": "Seed abs."},
+        },
+        {
+            "work_id": "e-manual",
+            "decision": "excluded",
+            "exclude_reason": "wrong_scale",
+            "works": {"id": "e-manual", "title": "Manual Exc"},
+        },
+        {
+            "work_id": "e-auto",
+            "decision": "excluded",
+            "exclude_reason": AUTO_DECLINE_EXCLUDE_REASON,
+            "works": {"id": "e-auto", "title": "Auto Declined"},
+        },
+    ]
+    repo = _FakeRepo([area], {"area-on-demand": candidates})
+    gemini = MagicMock()
+    gemini.suggest_area_refinement.return_value = AreaRefinementOutput(
+        description="Refined catalysis scope.",
+        search_queries=["single-atom catalysis"],
+        keywords=["single-atom catalyst"],
+        rationale="Focused on seed.",
+    )
+
+    out = generate_area_refinement_suggestion(
+        area=area,
+        repo=repo,  # type: ignore[arg-type]
+        gemini=gemini,
+        settings=settings,
+        model_override="gemini-3.1-pro-preview",
+        user_guidance="Focus on single-atom catalysts.",
+    )
+    assert out["status"] == "completed"
+    assert out["source"] == "on_demand"
+    assert out["model_used"] == "gemini-3.1-pro-preview"
+    assert out["excluded_count"] == 1
+    assert "area-on-demand" not in repo.updated_states
+    stored = repo.updated_query_configs["area-on-demand"]
+    assert stored["search_queries"] == ["het cat"]
+    assert stored["keywords"] == ["catalysis"]
+    assert stored["pending_suggestions"]["source"] == "on_demand"
+    # Verify auto-declined paper was excluded from feedback passed to Gemini
+    exc_arg = gemini.suggest_area_refinement.call_args.args[5]
+    assert [w["id"] for w in exc_arg] == ["e-manual"]
+    assert exc_arg[0]["exclude_reason"] == "wrong_scale"
+    assert gemini.suggest_area_refinement.call_args.kwargs["user_guidance"] == (
+        "Focus on single-atom catalysts."
+    )
+
+    # CLI parser & execution
+    parser = _build_parser()
+    parsed = parser.parse_args(
+        [
+            "suggest-refinements",
+            "--area-id",
+            "area-on-demand",
+            "--model",
+            "gemini-3.1-pro-preview",
+            "--guidance",
+            "More theory.",
+        ]
+    )
+    assert parsed.command == "suggest-refinements"
+    assert parsed.area_id == "area-on-demand"
+    assert parsed.model == "gemini-3.1-pro-preview"
+    assert parsed.guidance == "More theory."
+
+    fake_repo = _FakeRepo([area], {"area-on-demand": candidates})
+    fake_runtime = (settings, fake_repo, gemini, MagicMock())
+    suggest_mock = MagicMock(
+        return_value={"area_id": "area-on-demand", "status": "completed", "source": "on_demand"}
+    )
+    with (
+        patch("app.cli._init_runtime", return_value=fake_runtime),
+        patch("app.pipelines.discovery.generate_area_refinement_suggestion", suggest_mock),
+    ):
+        rc = main(
+            [
+                "suggest-refinements",
+                "--area-id",
+                "area-on-demand",
+                "--model",
+                "gemini-3.1-pro-preview",
+                "--guidance",
+                "More theory.",
+            ]
+        )
+    assert rc == 0
+    assert suggest_mock.call_args.kwargs["model_override"] == "gemini-3.1-pro-preview"
+    assert suggest_mock.call_args.kwargs["user_guidance"] == "More theory."
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["command"] == "suggest-refinements"
+    assert payload["runs_count"] == 1
+
+    with (
+        patch("app.cli._init_runtime", return_value=fake_runtime),
+        patch(
+            "app.pipelines.discovery.generate_area_refinement_suggestion",
+            side_effect=RuntimeError("boom"),
+        ),
+    ):
+        rc_fail = main(["suggest-refinements"])
+    assert rc_fail == 1
+    fail_payload = json.loads(capsys.readouterr().out)
+    assert fail_payload["runs"][0]["status"] == "failed"
 

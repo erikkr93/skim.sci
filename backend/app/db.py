@@ -143,6 +143,19 @@ class SkimRepository:
             payload["query_config"] = query_config
         self.client.table("scientific_areas").update(payload).eq("id", area_id).execute()
 
+    def update_area_query_config(
+        self,
+        area_id: str,
+        query_config: dict[str, Any],
+    ) -> None:
+        """Update only an area's query_config without bumping last_scanned_at."""
+        (
+            self.client.table("scientific_areas")
+            .update({"query_config": query_config})
+            .eq("id", area_id)
+            .execute()
+        )
+
     def create_scan_run(self, area_id: str) -> dict[str, Any]:
         """Create a new running row in area_scan_runs."""
         resp = (

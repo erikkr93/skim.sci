@@ -10,6 +10,7 @@ from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_ex
 from app.config import Settings
 from app.models import (
     AreaQueryPlan,
+    AreaRefinementOutput,
     AreaSynthesisBatchOutput,
     BackfillAnswersOutput,
     DeepAnalysisOutput,
@@ -178,6 +179,83 @@ class GeminiClient:
             schema=AreaQueryPlan,
             system_instruction=system,
             temperature=0.2,
+        )
+
+    def suggest_area_refinement(
+        self,
+        area_name: str,
+        description: str,
+        existing_config: dict[str, Any],
+        seed_works: list[dict[str, Any]],
+        p2_included_works: list[dict[str, Any]],
+        excluded_works: list[dict[str, Any]],
+        *,
+        user_guidance: str | None = None,
+        model: str | None = None,
+        prompts: dict[str, str] | None = None,
+    ) -> AreaRefinementOutput:
+        """Propose non-destructive scope and query_config refinements from triage feedback."""
+        system = resolve_prompt(prompts, "refine_area_scope_system")
+        task = resolve_prompt(prompts, "refine_area_scope_task")
+
+        def _format_feedback_work(w: dict[str, Any], *, include_reason: bool = False) -> str:
+            title = str(w.get("title") or "Untitled").strip()
+            pub = str(w.get("published_at") or "").strip()
+            year = pub[:4] if len(pub) >= 4 else "n.d."
+            raw_summary = str(w.get("abstract") or w.get("tldr") or "").strip()
+            if len(raw_summary) > 350:
+                raw_summary = raw_summary[:347].rstrip() + "..."
+            parts = [f"- {title} ({year})"]
+            if include_reason and w.get("exclude_reason"):
+                parts.append(f"[exclude_reason: {w['exclude_reason']}]")
+            if raw_summary:
+                parts.append(f"— {raw_summary}")
+            return " ".join(parts)
+
+        seed_block = (
+            "\n".join(_format_feedback_work(w) for w in seed_works[:20]) or "None provided."
+        )
+        p2_block = (
+            "\n".join(_format_feedback_work(w) for w in p2_included_works[:20])
+            or "None provided."
+        )
+        exc_block = (
+            "\n".join(_format_feedback_work(w, include_reason=True) for w in excluded_works[:15])
+            or "None provided."
+        )
+
+        active_config = {
+            k: v
+            for k, v in (existing_config or {}).items()
+            if k not in {"pending_suggestions", "last_suggestion_fingerprint"}
+        }
+        guidance_block = (
+            f"\nResearcher guidance:\n{user_guidance.strip()}\n"
+            if user_guidance and user_guidance.strip()
+            else ""
+        )
+
+        prompt = (
+            f"Scientific area name: {area_name}\n"
+            f"Current description: {description}\n"
+            f"Current active query_config: {json.dumps(active_config, ensure_ascii=False)}\n"
+            f"{guidance_block}\n"
+            f"[P1 - SEED] papers (primary anchor — showing up to 20 of {len(seed_works)}):\n"
+            f"{seed_block}\n\n"
+            f"[P2 - INCLUDED] papers (supporting extensions — showing up to 20 of "
+            f"{len(p2_included_works)}):\n"
+            f"{p2_block}\n\n"
+            f"[EXCLUDED] papers (boundaries to avoid — showing up to 15 of {len(excluded_works)}):\n"
+            f"{exc_block}\n\n"
+            f"{task}\n\n"
+            "Return valid JSON matching the AreaRefinementOutput schema."
+        )
+        return self._generate_structured(
+            model=model or self.settings.gemini_triage_model,
+            contents=prompt,
+            schema=AreaRefinementOutput,
+            system_instruction=system,
+            temperature=0.25,
         )
 
     def generate_triage_card(

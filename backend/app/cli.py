@@ -5,6 +5,7 @@ Usage:
     python -m app.cli analyze [--area-id ID] [--work-id ID] [--limit N] [--model MODEL]
     python -m app.cli fetch-fulltext [--area-id ID] [--work-id ID] [--limit N] [--no-queue-reanalysis]
     python -m app.cli synthesize [--area-id ID] [--target all|insights|frontier] [--model MODEL]
+    python -m app.cli suggest-refinements [--area-id ID] [--model MODEL] [--guidance TEXT]
     python -m app.cli run-daily [--area-id ID] [--lookback-days N] [--limit N] [--model MODEL]
 """
 
@@ -125,6 +126,26 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional Gemini model override for synthesis.",
     )
 
+    refinements_parser = subparsers.add_parser(
+        "suggest-refinements",
+        help="Generate non-destructive scope/query refinement suggestions from triage feedback.",
+    )
+    refinements_parser.add_argument(
+        "--area-id",
+        default=None,
+        help="Limit refinement suggestions to a single area UUID.",
+    )
+    refinements_parser.add_argument(
+        "--model",
+        default=None,
+        help="Optional Gemini model override for refinement suggestions.",
+    )
+    refinements_parser.add_argument(
+        "--guidance",
+        default=None,
+        help="Optional researcher guidance steering the proposed refinement.",
+    )
+
     daily_parser = subparsers.add_parser(
         "run-daily",
         help="Run discovery scan, deep analyses, and extraction backfill.",
@@ -205,7 +226,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_pending_analyses,
         sync_missing_fulltexts,
     )
-    from app.pipelines.discovery import run_all_areas_discovery
+    from app.pipelines.discovery import (
+        generate_area_refinement_suggestion,
+        run_all_areas_discovery,
+    )
     from app.pipelines.synthesis import run_area_synthesis
 
     output: dict[str, Any]
@@ -305,6 +329,39 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "runs_count": len(synth_results),
                 "runs": synth_results,
             }
+        elif args.command == "suggest-refinements":
+            areas = repo.list_active_areas(area_id=args.area_id)
+            refinement_runs: list[dict[str, Any]] = []
+            for area in areas:
+                try:
+                    refinement_runs.append(
+                        generate_area_refinement_suggestion(
+                            area=area,
+                            repo=repo,
+                            gemini=gemini,
+                            settings=settings,
+                            model_override=args.model,
+                            user_guidance=args.guidance,
+                        )
+                    )
+                except Exception as exc:
+                    logging.getLogger(__name__).exception(
+                        "Failed generating refinement suggestion for area %s", area.get("id")
+                    )
+                    refinement_runs.append(
+                        {
+                            "area_id": str(area.get("id") or ""),
+                            "area_name": str(area.get("name") or ""),
+                            "status": "failed",
+                            "error": str(exc),
+                        }
+                    )
+            output = {
+                "command": "suggest-refinements",
+                "status": "ok",
+                "runs_count": len(refinement_runs),
+                "runs": refinement_runs,
+            }
         elif args.command == "run-daily":
             runs = run_all_areas_discovery(
                 repo=repo,
@@ -389,6 +446,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif args.command == "synthesize":
         synth_runs = output.get("runs", [])
         if synth_runs and all(r.get("status") == "failed" for r in synth_runs):
+            return 1
+    elif args.command == "suggest-refinements":
+        ref_runs = output.get("runs", [])
+        if ref_runs and all(r.get("status") == "failed" for r in ref_runs):
             return 1
     elif args.command == "run-daily":
         scan_runs = output["scan"]["runs"]

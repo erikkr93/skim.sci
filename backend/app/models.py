@@ -35,6 +35,16 @@ class AreaQueryPlan(BaseModel):
     exclude_terms: list[str] = Field(default_factory=list)
 
 
+class AreaRefinementOutput(BaseModel):
+    description: str
+    search_queries: list[str]
+    keywords: list[str]
+    arxiv_categories: list[str] = Field(default_factory=list)
+    biorxiv_categories: list[str] = Field(default_factory=list)
+    exclude_terms: list[str] = Field(default_factory=list)
+    rationale: str = ""
+
+
 class TriageCardOutput(BaseModel):
     relevance_score: float = Field(description="Relevance score between 0.0 and 1.0")
     tldr: str = Field(description="Concise 1-2 sentence TL;DR for mobile triage card")

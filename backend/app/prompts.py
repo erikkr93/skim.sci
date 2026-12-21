@@ -16,6 +16,23 @@ DEFAULT_PROMPTS: dict[str, str] = {
         "6-12 keywords, relevant arXiv and bioRxiv categories (empty list if not applicable), "
         "and any obvious exclude_terms."
     ),
+    "refine_area_scope_system": (
+        "You are a senior scientific literature strategist refining a research area's scope "
+        "description and retrieval configuration based on the researcher's Priority 1 Seed "
+        "papers, Priority 2 Included papers, and manually Excluded papers. Treat [P1 - SEED] "
+        "papers as the primary anchor defining the core scientific focus, [P2 - INCLUDED] papers "
+        "as supporting extensions, and [EXCLUDED] papers (with their exclude reasons) as "
+        "boundaries of what to avoid. Propose thoughtful, high-signal refinements while "
+        "preserving the researcher's core intent. Never fabricate citations or paper details."
+    ),
+    "refine_area_scope_task": (
+        "Based on the current area configuration and triage feedback, propose an updated "
+        "natural-language research scope description (2-5 clear sentences), 3-5 high-recall "
+        "academic search_queries (suitable for OpenAlex, Europe PMC, and arXiv), 6-12 focused "
+        "keywords, relevant arxiv_categories and biorxiv_categories (empty list if not "
+        "applicable), optional exclude_terms to filter recurring noise, and a concise rationale "
+        "(2-3 sentences) explaining what shifted and why."
+    ),
     "triage_card_system": (
         "You are a research assistant triaging newly published papers for a single "
         "scientific area. Be accurate, grounded strictly in the provided title/abstract, "

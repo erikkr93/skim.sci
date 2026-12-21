@@ -13,6 +13,7 @@ from app.cli import _build_parser, main
 from app.db import SkimRepository
 from app.gemini_client import GeminiClient
 from app.models import (
+    AreaRefinementOutput,
     AreaSynthesisAnswerOutput,
     AreaSynthesisBatchOutput,
     BackfillAnswersOutput,
@@ -245,6 +246,8 @@ def test_default_prompts_has_all_canonical_keys() -> None:
     expected_keys = {
         "expand_area_query_system",
         "expand_area_query_task",
+        "refine_area_scope_system",
+        "refine_area_scope_task",
         "triage_card_system",
         "triage_card_task",
         "analyze_paper_system",
@@ -1079,3 +1082,72 @@ def test_gemini_client_omits_temperature_for_gemini_4_models() -> None:
     assert captured_configs[2][1].temperature is None
     assert captured_configs[3][0] == "gemini-3.5-flash-lite"
     assert captured_configs[3][1].temperature == 0.2
+
+
+def test_gemini_client_suggest_area_refinement_formats_feedback_and_guidance() -> None:
+    fake_sdk = MagicMock()
+    captured_calls: list[dict[str, Any]] = []
+
+    def _fake_generate_content(**kwargs: Any) -> Any:
+        captured_calls.append(kwargs)
+        return SimpleNamespace(
+            parsed=AreaRefinementOutput(
+                description="Refined scope focusing on equivariant diffusion backbones.",
+                search_queries=["equivariant protein diffusion", "SE(3) flow matching protein"],
+                keywords=["SE(3) diffusion", "protein backbone design"],
+                arxiv_categories=["q-bio.BM"],
+                biorxiv_categories=["bioinformatics"],
+                exclude_terms=["clinical trial"],
+                rationale="Anchored on seed backbone generation papers and excluded trials.",
+            )
+        )
+
+    fake_sdk.models.generate_content.side_effect = _fake_generate_content
+    client = GeminiClient(_make_settings(), client=fake_sdk)
+
+    long_abs = "A" * 500
+    out = client.suggest_area_refinement(
+        area_name="Protein Design",
+        description="Original scope.",
+        existing_config={
+            "keywords": ["protein design"],
+            "pending_suggestions": {"description": "should not leak"},
+            "last_suggestion_fingerprint": "old-fp",
+        },
+        seed_works=[
+            {"id": "s1", "title": "Seed Backbone Paper", "published_at": "2025-06-01", "abstract": long_abs}
+        ],
+        p2_included_works=[
+            {"id": "p2-1", "title": "Extension Paper", "published_at": "2026-01-15", "tldr": "Helpful extension."}
+        ],
+        excluded_works=[
+            {
+                "id": "e1",
+                "title": "Off-Topic Clinical Trial",
+                "published_at": "2025-11-01",
+                "exclude_reason": "clinical_only",
+                "abstract": "Phase 2 human trial.",
+            }
+        ],
+        user_guidance="Emphasize generative backbone design over docking.",
+        prompts={"refine_area_scope_task": "CUSTOM REFINE TASK"},
+    )
+
+    assert out.search_queries == ["equivariant protein diffusion", "SE(3) flow matching protein"]
+    call = captured_calls[-1]
+    assert call["config"].system_instruction == DEFAULT_PROMPTS["refine_area_scope_system"]
+    assert call["config"].temperature == 0.25
+    prompt = call["contents"]
+    assert "CUSTOM REFINE TASK" in prompt
+    assert "Emphasize generative backbone design over docking." in prompt
+    assert "[P1 - SEED]" in prompt
+    assert "Seed Backbone Paper (2025)" in prompt
+    assert "A" * 347 + "..." in prompt
+    assert "A" * 400 not in prompt
+    assert "[P2 - INCLUDED]" in prompt
+    assert "Extension Paper (2026)" in prompt
+    assert "Helpful extension." in prompt
+    assert "[EXCLUDED]" in prompt
+    assert "[exclude_reason: clinical_only]" in prompt
+    assert "pending_suggestions" not in prompt
+    assert "last_suggestion_fingerprint" not in prompt

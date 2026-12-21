@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import hashlib
 import logging
 import math
 from datetime import UTC, date, datetime, timedelta
@@ -571,6 +572,88 @@ def _run_coro(coro: Any) -> Any:
         return pool.submit(asyncio.run, coro).result()
 
 
+def _clean_str_list(values: Any) -> list[str]:
+    if not isinstance(values, list | tuple):
+        return []
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        item = str(raw).strip()
+        if not item:
+            continue
+        key = item.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(item)
+    return cleaned
+
+
+def _compute_feedback_fingerprint(
+    seed_works: list[dict[str, Any]],
+    p2_included_works: list[dict[str, Any]],
+    excluded_works: list[dict[str, Any]],
+) -> str:
+    seed_ids = sorted(
+        str(
+            w.get("id")
+            or w.get("work_id")
+            or w.get("doi")
+            or w.get("arxiv_id")
+            or w.get("title")
+            or ""
+        )
+        for w in seed_works
+    )
+    payload = (
+        f"s:{','.join(seed_ids)}|i:{len(p2_included_works) // 3}|x:{len(excluded_works) // 3}"
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _build_pending_suggestion(
+    *,
+    source: str,
+    model_used: str,
+    rationale: str,
+    description: str,
+    keywords: list[str],
+    search_queries: list[str],
+    exclude_terms: list[str],
+    arxiv_categories: list[str],
+    biorxiv_categories: list[str],
+    seed_count: int,
+    included_count: int,
+    excluded_count: int,
+    fingerprint: str,
+) -> dict[str, Any]:
+    return {
+        "generated_at": datetime.now(UTC).isoformat(),
+        "source": source,
+        "model_used": model_used,
+        "rationale": str(rationale or "").strip(),
+        "description": str(description or "").strip(),
+        "keywords": _clean_str_list(keywords),
+        "search_queries": _clean_str_list(search_queries),
+        "exclude_terms": _clean_str_list(exclude_terms),
+        "arxiv_categories": _clean_str_list(arxiv_categories),
+        "biorxiv_categories": _clean_str_list(biorxiv_categories),
+        "seed_count": seed_count,
+        "included_count": included_count,
+        "excluded_count": excluded_count,
+        "fingerprint": fingerprint,
+    }
+
+
+def _enrich_feedback_work(work_row: dict[str, Any], cand: dict[str, Any]) -> dict[str, Any]:
+    enriched = dict(work_row)
+    if cand.get("tldr") and not enriched.get("tldr"):
+        enriched["tldr"] = cand.get("tldr")
+    if cand.get("exclude_reason") and not enriched.get("exclude_reason"):
+        enriched["exclude_reason"] = cand.get("exclude_reason")
+    return enriched
+
+
 def _load_user_llm_settings(repo: Any, area: dict[str, Any]) -> dict[str, dict[str, str]]:
     user_id = area.get("user_id")
     getter = getattr(repo, "get_user_llm_settings", None)
@@ -657,6 +740,9 @@ def run_area_discovery(
         seed_works: list[dict[str, Any]] = []
         p2_included_works: list[dict[str, Any]] = []
         excluded_works: list[dict[str, Any]] = []
+        seed_feedback_works: list[dict[str, Any]] = []
+        p2_feedback_works: list[dict[str, Any]] = []
+        excluded_feedback_works: list[dict[str, Any]] = []
         seed_embeddings: list[list[float]] = []
         included_embeddings: list[list[float]] = []
         excluded_embeddings: list[list[float]] = []
@@ -669,12 +755,14 @@ def run_area_discovery(
             is_p1_seed = cand.get("priority") == 1 or bool(cand.get("is_seed"))
             if is_p1_seed:
                 seed_works.append(work_row)
+                seed_feedback_works.append(_enrich_feedback_work(work_row, cand))
                 if vec is not None:
                     seed_embeddings.append(vec)
                 if work_row.get("title"):
                     included_titles_with_vecs.append((str(work_row["title"]), vec))
             elif decision == "included":
                 p2_included_works.append(work_row)
+                p2_feedback_works.append(_enrich_feedback_work(work_row, cand))
                 if vec is not None:
                     included_embeddings.append(vec)
                 if work_row.get("title"):
@@ -686,6 +774,7 @@ def run_area_discovery(
                 # Keep auto-declined papers out of negative preference vectors & S2 feedback;
                 # they remain in existing_index so they are never re-discovered.
                 excluded_works.append(work_row)
+                excluded_feedback_works.append(_enrich_feedback_work(work_row, cand))
                 if vec is not None:
                     excluded_embeddings.append(vec)
 
@@ -708,26 +797,154 @@ def run_area_discovery(
         llm_prompts = llm_settings["prompts"]
         triage_model = llm_models.get("triage")
 
-        # 3. Expand query plan if missing search_queries
+        # 3. Non-destructive query/scope suggestions: never mutate active query_config keys
+        # or area.description automatically. Proposals live strictly in
+        # stored_config["pending_suggestions"].
+        stored_config = dict(existing_config)
         query_plan = dict(existing_config)
-        if not query_plan.get("search_queries"):
-            expand_kwargs: dict[str, Any] = {}
-            if triage_model:
-                expand_kwargs["model"] = triage_model
-            if llm_prompts:
-                expand_kwargs["prompts"] = llm_prompts
-            expanded = gemini.expand_area_query(
-                area_name,
-                area_description,
-                existing_config,
-                **expand_kwargs,
+        effective_model = triage_model or settings.gemini_triage_model
+        llm_call_kwargs: dict[str, Any] = {}
+        if triage_model:
+            llm_call_kwargs["model"] = triage_model
+        if llm_prompts:
+            llm_call_kwargs["prompts"] = llm_prompts
+
+        existing_pending = (
+            existing_config.get("pending_suggestions")
+            if isinstance(existing_config.get("pending_suggestions"), dict)
+            else None
+        )
+        has_meaningful_feedback = (
+            len(seed_works) > 0 or len(p2_included_works) >= 3 or len(excluded_works) >= 3
+        )
+        fingerprint = _compute_feedback_fingerprint(
+            seed_works, p2_included_works, excluded_works
+        )
+        last_fingerprint = existing_config.get("last_suggestion_fingerprint")
+        existing_pending_fp = existing_pending.get("fingerprint") if existing_pending else None
+        existing_pending_source = existing_pending.get("source") if existing_pending else None
+
+        if not existing_config.get("search_queries") and not existing_pending:
+            suggested_queries: list[str] = []
+            try:
+                if has_meaningful_feedback:
+                    refinement = gemini.suggest_area_refinement(
+                        area_name,
+                        area_description,
+                        existing_config,
+                        seed_feedback_works,
+                        p2_feedback_works,
+                        excluded_feedback_works,
+                        **llm_call_kwargs,
+                    )
+                    suggested_queries = list(refinement.search_queries)
+                    stored_config["pending_suggestions"] = _build_pending_suggestion(
+                        source="initial_scan",
+                        model_used=effective_model,
+                        rationale=refinement.rationale,
+                        description=refinement.description,
+                        keywords=refinement.keywords,
+                        search_queries=refinement.search_queries,
+                        exclude_terms=refinement.exclude_terms,
+                        arxiv_categories=refinement.arxiv_categories,
+                        biorxiv_categories=refinement.biorxiv_categories,
+                        seed_count=len(seed_works),
+                        included_count=len(p2_included_works),
+                        excluded_count=len(excluded_works),
+                        fingerprint=fingerprint,
+                    )
+                else:
+                    expanded = gemini.expand_area_query(
+                        area_name,
+                        area_description,
+                        existing_config,
+                        **llm_call_kwargs,
+                    )
+                    suggested_queries = list(expanded.search_queries)
+                    stored_config["pending_suggestions"] = _build_pending_suggestion(
+                        source="initial_scan",
+                        model_used=effective_model,
+                        rationale=(
+                            "Initial query plan generated from your area description; "
+                            "review and accept to activate."
+                        ),
+                        description=area_description,
+                        keywords=expanded.keywords,
+                        search_queries=expanded.search_queries,
+                        exclude_terms=expanded.exclude_terms,
+                        arxiv_categories=expanded.arxiv_categories,
+                        biorxiv_categories=expanded.biorxiv_categories,
+                        seed_count=len(seed_works),
+                        included_count=len(p2_included_works),
+                        excluded_count=len(excluded_works),
+                        fingerprint=fingerprint,
+                    )
+                stats["refinement_suggestion_generated"] = True
+                stats["refinement_suggestion_source"] = "initial_scan"
+            except Exception as exc:
+                logger.warning("Initial area query suggestion failed for %s: %s", area_id, exc)
+                stats["errors"]["area_refinement"] = str(exc)
+
+            # In-memory query_plan only: preserve all user-provided keywords/excludes/categories
+            # and populate search_queries solely so scan #1 can retrieve papers.
+            query_plan["search_queries"] = (
+                _clean_str_list(suggested_queries)
+                or _clean_str_list(existing_config.get("keywords"))
+                or ([area_name] if area_name.strip() else [])
             )
-            query_plan = {**existing_config, **expanded.model_dump()}
+        elif (
+            has_meaningful_feedback
+            and fingerprint != last_fingerprint
+            and existing_pending_fp != fingerprint
+            and existing_pending_source != "on_demand"
+        ):
+            try:
+                refinement = gemini.suggest_area_refinement(
+                    area_name,
+                    area_description,
+                    existing_config,
+                    seed_feedback_works,
+                    p2_feedback_works,
+                    excluded_feedback_works,
+                    **llm_call_kwargs,
+                )
+                stored_config["pending_suggestions"] = _build_pending_suggestion(
+                    source="feedback_loop",
+                    model_used=effective_model,
+                    rationale=refinement.rationale,
+                    description=refinement.description,
+                    keywords=refinement.keywords,
+                    search_queries=refinement.search_queries,
+                    exclude_terms=refinement.exclude_terms,
+                    arxiv_categories=refinement.arxiv_categories,
+                    biorxiv_categories=refinement.biorxiv_categories,
+                    seed_count=len(seed_works),
+                    included_count=len(p2_included_works),
+                    excluded_count=len(excluded_works),
+                    fingerprint=fingerprint,
+                )
+                stats["refinement_suggestion_generated"] = True
+                stats["refinement_suggestion_source"] = "feedback_loop"
+            except Exception as exc:
+                logger.warning("Feedback loop area refinement failed for %s: %s", area_id, exc)
+                stats["errors"]["area_refinement"] = str(exc)
+
+        if not query_plan.get("search_queries"):
+            pending_queries = _clean_str_list(
+                (stored_config.get("pending_suggestions") or {}).get("search_queries")
+                if isinstance(stored_config.get("pending_suggestions"), dict)
+                else []
+            )
+            query_plan["search_queries"] = (
+                pending_queries
+                or _clean_str_list(existing_config.get("keywords"))
+                or ([area_name] if area_name.strip() else [])
+            )
 
         repo.update_area_scan_state(
             area_id=area_id,
             preference_embedding=preference_embedding,
-            query_config=query_plan,
+            query_config=stored_config,
         )
 
         # 4. Collect candidates from Channels A, B, C
@@ -912,6 +1129,106 @@ def run_area_discovery(
             error_message=str(exc),
         )
         raise
+
+
+def generate_area_refinement_suggestion(
+    area: dict[str, Any],
+    repo: SkimRepository,
+    gemini: GeminiClient,
+    settings: Settings,
+    *,
+    model_override: str | None = None,
+    user_guidance: str | None = None,
+) -> dict[str, Any]:
+    """Generate an on-demand non-destructive refinement suggestion for one area."""
+    area_id = str(area["id"])
+    area_name = str(area.get("name") or "")
+    area_description = str(area.get("description") or "")
+    existing_config = dict(area.get("query_config") or {})
+
+    existing_candidates = repo.list_area_candidates(area_id)
+    seed_works: list[dict[str, Any]] = []
+    p2_included_works: list[dict[str, Any]] = []
+    excluded_works: list[dict[str, Any]] = []
+    seed_feedback_works: list[dict[str, Any]] = []
+    p2_feedback_works: list[dict[str, Any]] = []
+    excluded_feedback_works: list[dict[str, Any]] = []
+
+    for cand in existing_candidates:
+        work_row = _extract_work_row(cand)
+        decision = cand.get("decision")
+        is_p1_seed = cand.get("priority") == 1 or bool(cand.get("is_seed"))
+        if is_p1_seed:
+            seed_works.append(work_row)
+            seed_feedback_works.append(_enrich_feedback_work(work_row, cand))
+        elif decision == "included":
+            p2_included_works.append(work_row)
+            p2_feedback_works.append(_enrich_feedback_work(work_row, cand))
+        elif (
+            decision == "excluded"
+            and cand.get("exclude_reason") != AUTO_DECLINE_EXCLUDE_REASON
+        ):
+            excluded_works.append(work_row)
+            excluded_feedback_works.append(_enrich_feedback_work(work_row, cand))
+
+    llm_settings = _load_user_llm_settings(repo, area)
+    llm_models = llm_settings["models"]
+    llm_prompts = llm_settings["prompts"]
+    effective_model = (
+        model_override
+        or llm_models.get("synthesis")
+        or llm_models.get("triage")
+        or settings.gemini_triage_model
+    )
+    fingerprint = _compute_feedback_fingerprint(seed_works, p2_included_works, excluded_works)
+
+    llm_kwargs: dict[str, Any] = {"model": effective_model}
+    if llm_prompts:
+        llm_kwargs["prompts"] = llm_prompts
+    if user_guidance and user_guidance.strip():
+        llm_kwargs["user_guidance"] = user_guidance.strip()
+
+    refinement = gemini.suggest_area_refinement(
+        area_name,
+        area_description,
+        existing_config,
+        seed_feedback_works,
+        p2_feedback_works,
+        excluded_feedback_works,
+        **llm_kwargs,
+    )
+
+    stored_config = dict(existing_config)
+    pending_suggestion = _build_pending_suggestion(
+        source="on_demand",
+        model_used=effective_model,
+        rationale=refinement.rationale,
+        description=refinement.description,
+        keywords=refinement.keywords,
+        search_queries=refinement.search_queries,
+        exclude_terms=refinement.exclude_terms,
+        arxiv_categories=refinement.arxiv_categories,
+        biorxiv_categories=refinement.biorxiv_categories,
+        seed_count=len(seed_works),
+        included_count=len(p2_included_works),
+        excluded_count=len(excluded_works),
+        fingerprint=fingerprint,
+    )
+    stored_config["pending_suggestions"] = pending_suggestion
+    repo.update_area_query_config(area_id, stored_config)
+
+    return {
+        "area_id": area_id,
+        "area_name": area_name,
+        "status": "completed",
+        "source": "on_demand",
+        "model_used": effective_model,
+        "seed_count": len(seed_works),
+        "included_count": len(p2_included_works),
+        "excluded_count": len(excluded_works),
+        "fingerprint": fingerprint,
+        "pending_suggestions": pending_suggestion,
+    }
 
 
 def run_all_areas_discovery(
