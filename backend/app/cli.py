@@ -3,6 +3,7 @@
 Usage:
     python -m app.cli scan [--area-id ID] [--lookback-days N]
     python -m app.cli analyze [--area-id ID] [--work-id ID] [--limit N] [--model MODEL]
+    python -m app.cli fetch-fulltext [--area-id ID] [--work-id ID] [--limit N] [--no-queue-reanalysis]
     python -m app.cli synthesize [--area-id ID] [--target all|insights|frontier] [--model MODEL]
     python -m app.cli run-daily [--area-id ID] [--lookback-days N] [--limit N] [--model MODEL]
 """
@@ -77,6 +78,32 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional Gemini model override for deep analysis and extraction backfill.",
     )
 
+    fetch_ft_parser = subparsers.add_parser(
+        "fetch-fulltext",
+        help="Fetch missing full texts for included papers via OA and Bibsam/VPN institutional access.",
+    )
+    fetch_ft_parser.add_argument(
+        "--area-id",
+        default=None,
+        help="Limit full-text fetching to a single area UUID.",
+    )
+    fetch_ft_parser.add_argument(
+        "--work-id",
+        default=None,
+        help="Force-fetch full text for a specific work UUID.",
+    )
+    fetch_ft_parser.add_argument(
+        "--limit",
+        type=int,
+        default=50,
+        help="Maximum number of included works to process.",
+    )
+    fetch_ft_parser.add_argument(
+        "--no-queue-reanalysis",
+        action="store_true",
+        help="Do not queue newly fetched works for re-analysis.",
+    )
+
     synthesize_parser = subparsers.add_parser(
         "synthesize",
         help="Generate area-wide synthesis insights and/or frontier question updates.",
@@ -136,7 +163,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _init_runtime() -> tuple[Any, Any, Any, Any]:
+def _init_runtime(command: str | None = None) -> tuple[Any, Any, Any, Any]:
     from app.config import get_settings
     from app.db import SkimRepository
     from app.fulltext.cascade import build_default_cascade
@@ -144,8 +171,12 @@ def _init_runtime() -> tuple[Any, Any, Any, Any]:
 
     settings = get_settings()
     repo = SkimRepository(settings)
-    gemini = GeminiClient(settings)
-    cascade = build_default_cascade(settings)
+    if command == "fetch-fulltext":
+        gemini = None
+        cascade = build_default_cascade(settings, force_bibsam=True)
+    else:
+        gemini = GeminiClient(settings)
+        cascade = build_default_cascade(settings)
     return settings, repo, gemini, cascade
 
 
@@ -160,7 +191,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     try:
-        settings, repo, gemini, cascade = _init_runtime()
+        settings, repo, gemini, cascade = _init_runtime(args.command)
     except Exception as exc:
         logging.getLogger(__name__).exception("Fatal setup error while initializing skim.sci CLI")
         print(
@@ -169,7 +200,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 1
 
-    from app.pipelines.analysis import backfill_missing_extraction_answers, run_pending_analyses
+    from app.pipelines.analysis import (
+        backfill_missing_extraction_answers,
+        run_pending_analyses,
+        sync_missing_fulltexts,
+    )
     from app.pipelines.discovery import run_all_areas_discovery
     from app.pipelines.synthesis import run_area_synthesis
 
@@ -235,6 +270,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "runs_count": len(synth_results),
                     "runs": synth_results,
                 },
+            }
+        elif args.command == "fetch-fulltext":
+            results = sync_missing_fulltexts(
+                repo=repo,
+                cascade=cascade,
+                area_id=args.area_id,
+                work_id=args.work_id,
+                limit=args.limit,
+                queue_reanalysis=not args.no_queue_reanalysis,
+            )
+            fetched = sum(1 for r in results if r.get("status") == "fetched")
+            skipped = sum(1 for r in results if r.get("status") != "fetched")
+            output = {
+                "command": "fetch-fulltext",
+                "status": "ok",
+                "processed": len(results),
+                "fetched": fetched,
+                "skipped": skipped,
+                "results": results,
             }
         elif args.command == "synthesize":
             synth_results = run_area_synthesis(

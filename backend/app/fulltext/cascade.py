@@ -85,7 +85,7 @@ class FullTextCascade:
             return result
 
 
-def build_default_cascade(settings: Settings) -> FullTextCascade:
+def build_default_cascade(settings: Settings, *, force_bibsam: bool = False) -> FullTextCascade:
     """Build the default full-text provider cascade."""
     return FullTextCascade(
         [
@@ -94,8 +94,13 @@ def build_default_cascade(settings: Settings) -> FullTextCascade:
             ArxivSourceProvider(),
             OpenAccessPdfProvider(unpaywall_email=settings.unpaywall_email),
             BibsamInstitutionalProvider(
-                enabled=settings.bibsam_enabled,
+                enabled=bool(settings.bibsam_enabled or force_bibsam),
                 proxy_url=settings.bibsam_proxy_url,
+                elsevier_api_key=getattr(settings, "elsevier_api_key", None),
+                elsevier_inst_token=getattr(settings, "elsevier_inst_token", None),
+                wiley_tdm_token=getattr(settings, "wiley_tdm_token", None),
+                springer_api_key=getattr(settings, "springer_api_key", None),
+                unpaywall_email=settings.unpaywall_email,
             ),
         ]
     )

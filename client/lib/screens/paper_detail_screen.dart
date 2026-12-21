@@ -9,6 +9,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../models/skim_models.dart';
 import '../providers/skim_providers.dart';
 import '../theme/skim_theme.dart';
+import '../utils/vpn_fulltext_fetcher.dart';
 import '../widgets/analysis_options_dialog.dart';
 import '../widgets/status_badges.dart';
 
@@ -125,6 +126,7 @@ class PaperDetailPane extends ConsumerStatefulWidget {
 
 class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
   bool _uploadingPdf = false;
+  bool _fetchingVpn = false;
   bool _togglingPriority = false;
   bool _returningToTriage = false;
   bool _triggeringAnalysis = false;
@@ -357,6 +359,72 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
     }
   }
 
+  Future<void> _fetchViaVpn() async {
+    final work = widget.item.work;
+    if (_fetchingVpn || work == null) return;
+    setState(() => _fetchingVpn = true);
+    try {
+      final credentials = ref.read(localTdmCredentialsProvider);
+      final institutional = ref.read(institutionalSettingsProvider);
+      final outcome = await fetchWorkFulltextOverVpn(
+        work: work,
+        credentials: credentials,
+        unpaywallEmail: institutional.unpaywallEmail,
+      );
+      if (!mounted) return;
+      final bytes = outcome.bytes;
+      if (outcome.fetched && bytes != null && bytes.isNotEmpty) {
+        await ref.read(skimRepositoryProvider).uploadFulltextPayload(
+              areaId: widget.item.areaId,
+              workId: widget.item.workId,
+              bytes: bytes,
+              isPdf: outcome.isPdf,
+              source: outcome.source,
+            );
+        if (!mounted) return;
+        ref.invalidate(includedPapersProvider(widget.item.areaId));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Fetched full text (${outcome.isPdf ? 'PDF' : 'XML'}) via '
+              '${outcome.source} and queued re-analysis.',
+            ),
+          ),
+        );
+      } else {
+        final reason = outcome.skipReason?.trim();
+        final detail = outcome.detail.trim();
+        final message = (reason != null && reason.isNotEmpty)
+            ? reason
+            : (detail.isNotEmpty
+                ? detail
+                : 'Full text not available over current VPN / TDM keys.');
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(message)),
+        );
+      }
+    } on StorageException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Upload failed: ${e.message}')),
+      );
+    } on FormatException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(e.message)),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not fetch full text via VPN: $e')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _fetchingVpn = false);
+      }
+    }
+  }
+
   void _handleSelectRelatedWork(String targetId) {
     final includedItems =
         ref.read(includedPapersProvider(widget.item.areaId)).valueOrNull ??
@@ -421,6 +489,8 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
         PaperRelationsQuery(areaId: item.areaId, workId: item.workId),
       ),
     );
+    final institutionalSettings = ref.watch(institutionalSettingsProvider);
+    final proxyUri = institutionalSettings.proxyUriForWork(work);
     final extractionQuestionsAsync =
         ref.watch(extractionQuestionsProvider(item.areaId));
     final questionAnswersAsync =
@@ -565,6 +635,15 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                                   : 'Open OA URL',
                         ),
                       ),
+                    if (proxyUri != null)
+                      OutlinedButton.icon(
+                        onPressed: () => _openUrl(proxyUri),
+                        icon: const Icon(
+                          Icons.account_balance_outlined,
+                          size: 18,
+                        ),
+                        label: Text(institutionalSettings.openButtonLabel),
+                      ),
                     OutlinedButton.icon(
                       onPressed: () => _copyText(
                         _formatAcademicCitation(work),
@@ -611,6 +690,22 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                       label:
                           Text(_uploadingPdf ? 'Uploading...' : 'Attach PDF'),
                     ),
+                    if (isNativeVpnFetchSupported && work != null)
+                      OutlinedButton.icon(
+                        onPressed: _fetchingVpn ? null : _fetchViaVpn,
+                        icon: _fetchingVpn
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(Icons.vpn_lock_outlined, size: 18),
+                        label: Text(
+                          _fetchingVpn ? 'Fetching...' : 'Fetch via VPN',
+                        ),
+                      ),
                     TextButton.icon(
                       onPressed: _returningToTriage ? null : _returnToTriage,
                       style: TextButton.styleFrom(

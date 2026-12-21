@@ -367,6 +367,7 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
   @override
   Widget build(BuildContext context) {
     final candidatesAsync = ref.watch(triageCandidatesProvider(widget.area.id));
+    final institutionalSettings = ref.watch(institutionalSettingsProvider);
     final theme = Theme.of(context);
     final skimColors = SkimColors.of(context);
     final isWide = MediaQuery.sizeOf(context).width >= 840;
@@ -425,6 +426,8 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
                                         AreaCandidate candidate,
                                         bool isTopCard,
                                       ) {
+                                        final proxyUri = institutionalSettings
+                                            .proxyUriForWork(candidate.work);
                                         return _TriageCard(
                                           candidate: candidate,
                                           isTopCard: isTopCard,
@@ -435,6 +438,10 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
                                               : null,
                                           onOpenUrl: _openUrl,
                                           onCopyIdentifier: _copyIdentifier,
+                                          proxyUri: proxyUri,
+                                          proxyButtonLabel:
+                                              institutionalSettings
+                                                  .openButtonLabel,
                                         );
                                       },
                                     ),
@@ -748,6 +755,8 @@ class _TriageCard extends StatelessWidget {
     this.onToggleExpand,
     required this.onOpenUrl,
     required this.onCopyIdentifier,
+    this.proxyUri,
+    this.proxyButtonLabel,
   });
 
   final AreaCandidate candidate;
@@ -756,6 +765,8 @@ class _TriageCard extends StatelessWidget {
   final VoidCallback? onToggleExpand;
   final void Function(Uri uri) onOpenUrl;
   final void Function(String value, String shortLabel) onCopyIdentifier;
+  final Uri? proxyUri;
+  final String? proxyButtonLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -969,7 +980,9 @@ class _TriageCard extends StatelessWidget {
                   'No abstract available.',
                   style: theme.textTheme.bodySmall,
                 ),
-              if (primaryUrl != null || copyableId != null) ...<Widget>[
+              if (primaryUrl != null ||
+                  proxyUri != null ||
+                  copyableId != null) ...<Widget>[
                 const SizedBox(height: 14),
                 Wrap(
                   spacing: 8,
@@ -986,6 +999,15 @@ class _TriageCard extends StatelessWidget {
                                   ? 'Open arXiv'
                                   : 'Open paper',
                         ),
+                      ),
+                    if (proxyUri != null)
+                      OutlinedButton.icon(
+                        onPressed: () => onOpenUrl(proxyUri!),
+                        icon: const Icon(
+                          Icons.account_balance_outlined,
+                          size: 16,
+                        ),
+                        label: Text(proxyButtonLabel ?? 'Open via Library'),
                       ),
                     if (copyableId != null)
                       OutlinedButton.icon(

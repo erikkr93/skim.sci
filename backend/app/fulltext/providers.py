@@ -6,6 +6,7 @@ import logging
 import re
 import xml.etree.ElementTree as ET
 from typing import Any, Literal
+from urllib.parse import parse_qsl, quote, urlencode
 
 import httpx
 
@@ -24,6 +25,21 @@ EUROPE_PMC_SEARCH_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/search
 EUROPE_PMC_FULLTEXT_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML"
 ARXIV_PDF_URL = "https://arxiv.org/pdf/{arxiv_id}.pdf"
 UNPAYWALL_API_URL = "https://api.unpaywall.org/v2/{doi}"
+ELSEVIER_ARTICLE_URL = "https://api.elsevier.com/content/article/doi/{doi}"
+WILEY_TDM_URL = "https://api.wiley.com/onlinelibrary/tdm/v1/articles/{doi}"
+SPRINGER_OPENACCESS_JATS_URL = "https://api.springernature.com/openaccess/jats"
+CROSSREF_WORKS_URL = "https://api.crossref.org/works/{doi}"
+DOI_RESOLVE_URL = "https://doi.org/{doi}"
+
+_WILEY_DOI_PREFIXES = ("10.1002/", "10.1111/", "10.1046/", "10.1359/")
+_SPRINGER_DOI_PREFIXES = ("10.1007/", "10.1038/", "10.1186/", "10.1057/")
+_CROSSREF_ALLOWED_CONTENT_TYPES = frozenset(
+    {"application/pdf", "text/xml", "application/xml", "unspecified"}
+)
+_CROSSREF_ALLOWED_INTENDED_APPS = frozenset({"text-mining", "similarity-checking"})
+_SKIP_STATUS_CODES = frozenset({401, 403, 429, 503})
+_MAX_REDIRECT_HOPS = 6
+_ELSEVIER_MIN_BODY_CHARS = 800
 
 USER_AGENT = "skim.sci/0.1 (scientific literature tracker)"
 
@@ -526,32 +542,545 @@ class OpenAccessPdfProvider(FullTextProvider):
         return None
 
 
-class BibsamInstitutionalProvider(FullTextProvider):
-    """Future hook for Swedish Bibsam consortium institutional full-text access.
+def _normalize_doi(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    cleaned = re.sub(r"^https?://(dx\.)?doi\.org/", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^doi:\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^https?://(dx\.)?doi\.org/", "", cleaned, flags=re.IGNORECASE)
+    cleaned = cleaned.strip()
+    return cleaned or None
 
-    Intended integration point for licensed institutional APIs and TDM endpoints
-    (e.g., publisher-approved Text & Data Mining APIs such as Elsevier ScienceDirect
-    TDM, Springer Nature TDM, Wiley TDM, or authenticated library resolver services)
-    strictly respecting publisher terms of service and rate limits.
+
+def _render_elsevier_blocks(elem: ET.Element, depth: int, blocks: list[str]) -> None:
+    """Recursively render Elsevier <ce:sections>/<ce:section> XML into Markdown blocks."""
+    for child in elem:
+        tag = _local_tag(child.tag)
+        if tag in _SKIP_SECTION_TAGS:
+            continue
+
+        if tag == "section":
+            title_elem = next(
+                (sub for sub in child if _local_tag(sub.tag) == "section-title"),
+                None,
+            )
+            title_text = (
+                _normalize_ws(_extract_inline_text(title_elem)) if title_elem is not None else ""
+            )
+            if title_text and _SKIP_HEADING_RE.match(title_text):
+                continue
+            if title_text:
+                heading_level = min(6, max(2, depth))
+                blocks.append(f"{'#' * heading_level} {title_text}")
+            _render_elsevier_blocks(child, depth + 1, blocks)
+        elif tag in {"para", "simple-para"}:
+            para = _normalize_ws(_extract_inline_text(child))
+            if para:
+                blocks.append(para)
+        elif tag == "list":
+            for item in child:
+                if _local_tag(item.tag) == "list-item":
+                    item_text = _normalize_ws(_extract_inline_text(item))
+                    if item_text:
+                        blocks.append(f"- {item_text}")
+        elif tag == "section-title":
+            continue
+        else:
+            _render_elsevier_blocks(child, depth, blocks)
+
+
+def parse_elsevier_xml_to_markdown(xml_text: str) -> str:
+    """Parse Elsevier full-text-retrieval-response XML (or JATS fallback) into Markdown.
+
+    Returns an empty string when the response lacks substantial body content beyond
+    title/abstract (e.g., unentitled META_ABS responses containing only <coredata>).
+    """
+    if not xml_text or not xml_text.strip():
+        return ""
+
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        logger.warning("Failed to parse Elsevier XML", exc_info=True)
+        return ""
+
+    root_tag = _local_tag(root.tag)
+    if root_tag != "full-text-retrieval-response":
+        has_elsevier_markers = any(
+            _local_tag(el.tag) in {"coredata", "originalText", "sections"} for el in root.iter()
+        )
+        if not has_elsevier_markers:
+            return parse_jats_xml_to_markdown(xml_text)
+
+    title_text = ""
+    coredata = next((el for el in root.iter() if _local_tag(el.tag) == "coredata"), None)
+    if coredata is not None:
+        dc_title = next((el for el in coredata if _local_tag(el.tag) == "title"), None)
+        if dc_title is not None:
+            title_text = _normalize_ws(_extract_inline_text(dc_title))
+    if not title_text:
+        ce_title = next((el for el in root.iter() if _local_tag(el.tag) == "title"), None)
+        if ce_title is not None:
+            title_text = _normalize_ws(_extract_inline_text(ce_title))
+
+    abstract_blocks: list[str] = []
+    abstract_elems = [el for el in root.iter() if _local_tag(el.tag) == "abstract"]
+    for ab in abstract_elems:
+        ab_class = (ab.attrib.get("class") or "").lower()
+        if ab_class == "graphical":
+            continue
+        _render_elsevier_blocks(ab, 3, abstract_blocks)
+    if not abstract_blocks and coredata is not None:
+        dc_desc = next((el for el in coredata if _local_tag(el.tag) == "description"), None)
+        if dc_desc is not None:
+            desc_text = _normalize_ws(_extract_inline_text(dc_desc))
+            if desc_text:
+                abstract_blocks.append(desc_text)
+
+    body_blocks: list[str] = []
+    sections_elem = next((el for el in root.iter() if _local_tag(el.tag) == "sections"), None)
+    if sections_elem is not None:
+        _render_elsevier_blocks(sections_elem, 2, body_blocks)
+    else:
+        body_elem = next((el for el in root.iter() if _local_tag(el.tag) == "body"), None)
+        if body_elem is not None:
+            _render_elsevier_blocks(body_elem, 2, body_blocks)
+
+    if not body_blocks:
+        rawtext_elem = next((el for el in root.iter() if _local_tag(el.tag) == "rawtext"), None)
+        if rawtext_elem is not None:
+            raw_text = "".join(rawtext_elem.itertext()).strip()
+            if raw_text:
+                for chunk in re.split(r"\n{2,}", raw_text):
+                    normalized = _normalize_ws(chunk)
+                    if normalized:
+                        body_blocks.append(normalized)
+
+    body_text = "\n\n".join(body_blocks).strip()
+    if len(body_text) < _ELSEVIER_MIN_BODY_CHARS:
+        return ""
+
+    blocks: list[str] = []
+    if title_text:
+        blocks.append(f"# {title_text}")
+    if abstract_blocks:
+        blocks.append("## Abstract")
+        blocks.extend(abstract_blocks)
+    blocks.extend(body_blocks)
+    return "\n\n".join(blocks).strip()
+
+
+def _strip_disallowed_params(
+    url: httpx.URL,
+    scoped_params: dict[str, dict[str, str]] | None,
+) -> httpx.URL:
+    if not scoped_params or not url.query:
+        return url
+    host = (url.host or "").lower()
+    disallowed: set[str] = set()
+    for allowed_host, params in scoped_params.items():
+        if host != allowed_host.lower():
+            disallowed.update(params.keys())
+    if not disallowed:
+        return url
+    pairs = [(k, v) for k, v in parse_qsl(url.query.decode("utf-8", errors="replace")) if k not in disallowed]
+    if not pairs:
+        return url.copy_with(query=b"")
+    return url.copy_with(query=urlencode(pairs).encode("utf-8"))
+
+
+def _fetch_with_scoped_redirects(
+    url: str,
+    *,
+    headers: dict[str, str],
+    scoped_headers: dict[str, dict[str, str]] | None = None,
+    params: dict[str, str] | None = None,
+    scoped_params: dict[str, dict[str, str]] | None = None,
+    client: httpx.Client | None,
+    timeout: float,
+    max_bytes: int,
+    max_hops: int = _MAX_REDIRECT_HOPS,
+) -> tuple[str, str, bytes] | None:
+    """GET a URL with manual redirect following that scopes credentials strictly to allowed hosts."""
+
+    def _run(http_client: httpx.Client) -> tuple[str, str, bytes] | None:
+        current_url = httpx.URL(url)
+        if params:
+            merged_pairs = list(
+                parse_qsl(current_url.query.decode("utf-8", errors="replace"))
+            )
+            merged_pairs.extend(params.items())
+            current_url = current_url.copy_with(query=urlencode(merged_pairs).encode("utf-8"))
+
+        for hop in range(max_hops + 1):
+            if current_url.scheme not in {"http", "https"} or not current_url.host:
+                return None
+
+            host = current_url.host.lower()
+            req_headers = dict(headers)
+            if scoped_headers:
+                for allowed_host, host_hdrs in scoped_headers.items():
+                    if host == allowed_host.lower():
+                        req_headers.update(host_hdrs)
+
+            req_url = _strip_disallowed_params(current_url, scoped_params)
+            if scoped_params:
+                existing_keys = {
+                    k for k, _ in parse_qsl(req_url.query.decode("utf-8", errors="replace"))
+                }
+                extra_pairs: list[tuple[str, str]] = []
+                for allowed_host, host_params in scoped_params.items():
+                    if host == allowed_host.lower():
+                        for pk, pv in host_params.items():
+                            if pk not in existing_keys:
+                                extra_pairs.append((pk, pv))
+                if extra_pairs:
+                    base_pairs = list(
+                        parse_qsl(req_url.query.decode("utf-8", errors="replace"))
+                    )
+                    base_pairs.extend(extra_pairs)
+                    req_url = req_url.copy_with(query=urlencode(base_pairs).encode("utf-8"))
+
+            with http_client.stream(
+                "GET",
+                req_url,
+                headers=req_headers,
+                follow_redirects=False,
+            ) as resp:
+                if resp.status_code in {301, 302, 303, 307, 308}:
+                    location = resp.headers.get("location")
+                    if not location or hop >= max_hops:
+                        return None
+                    current_url = req_url.join(location)
+                    continue
+
+                if resp.status_code in _SKIP_STATUS_CODES or resp.status_code != 200:
+                    logger.debug("Scoped fetch returned HTTP %s for %s", resp.status_code, req_url)
+                    return None
+
+                content_length = resp.headers.get("content-length")
+                if content_length and content_length.isdigit() and int(content_length) > max_bytes:
+                    logger.warning("Skipping response exceeding %d bytes at %s", max_bytes, req_url)
+                    return None
+
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_bytes():
+                    total += len(chunk)
+                    if total > max_bytes:
+                        logger.warning(
+                            "Aborting response exceeding %d bytes at %s", max_bytes, req_url
+                        )
+                        return None
+                    chunks.append(chunk)
+
+                content_type = (resp.headers.get("content-type") or "").lower()
+                return str(req_url), content_type, b"".join(chunks)
+
+        return None
+
+    try:
+        if client is not None:
+            return _run(client)
+        with httpx.Client(timeout=timeout, follow_redirects=False) as owned_client:
+            return _run(owned_client)
+    except httpx.HTTPError:
+        logger.warning("HTTP error during scoped fetch from %s", url, exc_info=True)
+        return None
+
+
+def _looks_like_html(content_type: str, data: bytes) -> bool:
+    if "text/html" in content_type or "application/xhtml" in content_type:
+        return True
+    prefix = data[:256].lstrip().lower()
+    return prefix.startswith((b"<!doctype html", b"<html"))
+
+
+class BibsamInstitutionalProvider(FullTextProvider):
+    """Fetches licensed full text via legitimate publisher TDM APIs and Chalmers VPN campus IP.
+
+    Resolution order (strictly respecting publisher terms, rate limits, and host-scoped credentials):
+      1. Elsevier ScienceDirect TDM API (PDF then full-body XML; rejects META_ABS responses).
+      2. Wiley TDM API (PDF with Wiley-TDM-Client-Token).
+      3. Springer Nature OpenAccess JATS API and campus-IP Springer/Nature direct PDFs.
+      4. CrossRef TDM links and direct campus-IP DOI PDF content negotiation.
     """
 
     name = "bibsam_institutional"
 
-    def __init__(self, enabled: bool = False, proxy_url: str | None = None) -> None:
+    def __init__(
+        self,
+        enabled: bool = False,
+        proxy_url: str | None = None,
+        elsevier_api_key: str | None = None,
+        elsevier_inst_token: str | None = None,
+        wiley_tdm_token: str | None = None,
+        springer_api_key: str | None = None,
+        unpaywall_email: str | None = None,
+        timeout: float = 45.0,
+        max_bytes: int = MAX_PDF_BYTES,
+        client: httpx.Client | None = None,
+    ) -> None:
         self.enabled = enabled
         self.proxy_url = proxy_url
+        self.elsevier_api_key = elsevier_api_key
+        self.elsevier_inst_token = elsevier_inst_token
+        self.wiley_tdm_token = wiley_tdm_token
+        self.springer_api_key = springer_api_key
+        self.unpaywall_email = unpaywall_email
+        self.timeout = timeout
+        self.max_bytes = max_bytes
+        self._client = client
 
-    def fetch(self, work: dict[str, Any], repo: Any) -> FullTextResult | None:
-        if not self.enabled or not self.proxy_url:
+    def _user_agent(self) -> str:
+        if self.unpaywall_email:
+            return f"{USER_AGENT} (mailto:{self.unpaywall_email})"
+        return USER_AGENT
+
+    def _scoped_credentials(
+        self,
+    ) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]]:
+        scoped_headers: dict[str, dict[str, str]] = {}
+        scoped_params: dict[str, dict[str, str]] = {}
+        if self.elsevier_api_key:
+            elsevier_hdrs = {"X-ELS-APIKey": self.elsevier_api_key}
+            if self.elsevier_inst_token:
+                elsevier_hdrs["X-ELS-Insttoken"] = self.elsevier_inst_token
+            scoped_headers["api.elsevier.com"] = elsevier_hdrs
+        if self.wiley_tdm_token:
+            scoped_headers["api.wiley.com"] = {"Wiley-TDM-Client-Token": self.wiley_tdm_token}
+        if self.springer_api_key:
+            scoped_params["api.springernature.com"] = {"api_key": self.springer_api_key}
+        return scoped_headers, scoped_params
+
+    def _pdf_result(self, data: bytes) -> FullTextResult:
+        return FullTextResult(
+            source="bibsam_institutional",
+            text=extract_pdf_markdown(data),
+            pdf_bytes=data,
+            mime_type="application/pdf",
+        )
+
+    def _markdown_result(self, markdown: str) -> FullTextResult:
+        return FullTextResult(
+            source="bibsam_institutional",
+            text=markdown,
+            mime_type="text/markdown",
+        )
+
+    def _fetch_elsevier(
+        self,
+        doi: str,
+        scoped_headers: dict[str, dict[str, str]],
+        scoped_params: dict[str, dict[str, str]],
+    ) -> FullTextResult | None:
+        if not self.elsevier_api_key or not doi.lower().startswith("10.1016/"):
             return None
 
-        # TODO: Plug in approved institutional TDM / resolver adapters here:
-        #   1. Resolve publisher DOI to an entitled Bibsam TDM API endpoint.
-        #   2. Authenticate using institution-issued API credentials (never bypass paywalls).
-        #   3. Fetch structured XML/PDF and return FullTextResult(source="bibsam_institutional").
-        logger.info(
-            "BibsamInstitutionalProvider enabled (%s) but no adapter is configured for work %s",
-            self.proxy_url,
-            work.get("id"),
+        encoded_doi = quote(doi, safe="")
+        base_url = ELSEVIER_ARTICLE_URL.format(doi=encoded_doi)
+
+        pdf_resp = _fetch_with_scoped_redirects(
+            f"{base_url}?httpAccept=application/pdf&view=FULL",
+            headers={"User-Agent": self._user_agent(), "Accept": "application/pdf"},
+            scoped_headers=scoped_headers,
+            scoped_params=scoped_params,
+            client=self._client,
+            timeout=self.timeout,
+            max_bytes=self.max_bytes,
         )
+        if pdf_resp is not None and is_valid_pdf(pdf_resp[2]):
+            return self._pdf_result(pdf_resp[2])
+
+        xml_resp = _fetch_with_scoped_redirects(
+            f"{base_url}?httpAccept=text/xml&view=FULL",
+            headers={"User-Agent": self._user_agent(), "Accept": "text/xml"},
+            scoped_headers=scoped_headers,
+            scoped_params=scoped_params,
+            client=self._client,
+            timeout=self.timeout,
+            max_bytes=self.max_bytes,
+        )
+        if xml_resp is not None and not _looks_like_html(xml_resp[1], xml_resp[2]):
+            markdown = parse_elsevier_xml_to_markdown(
+                xml_resp[2].decode("utf-8", errors="replace")
+            )
+            if markdown:
+                return self._markdown_result(markdown)
+        return None
+
+    def _fetch_wiley(
+        self,
+        doi: str,
+        scoped_headers: dict[str, dict[str, str]],
+        scoped_params: dict[str, dict[str, str]],
+    ) -> FullTextResult | None:
+        if not self.wiley_tdm_token or not doi.lower().startswith(_WILEY_DOI_PREFIXES):
+            return None
+
+        encoded_doi = quote(doi, safe="")
+        url = WILEY_TDM_URL.format(doi=encoded_doi)
+        resp = _fetch_with_scoped_redirects(
+            url,
+            headers={"User-Agent": self._user_agent(), "Accept": "application/pdf"},
+            scoped_headers=scoped_headers,
+            scoped_params=scoped_params,
+            client=self._client,
+            timeout=self.timeout,
+            max_bytes=self.max_bytes,
+        )
+        if resp is not None and is_valid_pdf(resp[2]):
+            return self._pdf_result(resp[2])
+        return None
+
+    def _fetch_springer(
+        self,
+        doi: str,
+        scoped_headers: dict[str, dict[str, str]],
+        scoped_params: dict[str, dict[str, str]],
+    ) -> FullTextResult | None:
+        doi_lower = doi.lower()
+        if not doi_lower.startswith(_SPRINGER_DOI_PREFIXES):
+            return None
+
+        if self.springer_api_key:
+            jats_resp = _fetch_with_scoped_redirects(
+                SPRINGER_OPENACCESS_JATS_URL,
+                params={"q": f"doi:{doi}"},
+                headers={"User-Agent": self._user_agent(), "Accept": "application/xml,text/xml"},
+                scoped_headers=scoped_headers,
+                scoped_params=scoped_params,
+                client=self._client,
+                timeout=self.timeout,
+                max_bytes=self.max_bytes,
+            )
+            if jats_resp is not None and not _looks_like_html(jats_resp[1], jats_resp[2]):
+                markdown = parse_jats_xml_to_markdown(
+                    jats_resp[2].decode("utf-8", errors="replace")
+                )
+                if markdown:
+                    return self._markdown_result(markdown)
+
+        pdf_url: str | None = None
+        if doi_lower.startswith(("10.1007/", "10.1186/")):
+            pdf_url = f"https://link.springer.com/content/pdf/{quote(doi, safe='/')}.pdf"
+        elif doi_lower.startswith("10.1038/"):
+            suffix = doi.split("/", 1)[1]
+            if suffix:
+                pdf_url = f"https://www.nature.com/articles/{quote(suffix, safe='')}.pdf"
+
+        if pdf_url:
+            pdf_bytes = _download_pdf_bytes(
+                pdf_url,
+                client=self._client,
+                timeout=self.timeout,
+                max_bytes=self.max_bytes,
+            )
+            if pdf_bytes:
+                return self._pdf_result(pdf_bytes)
+        return None
+
+    def _resolve_crossref_links(self, doi: str) -> list[tuple[str, str]]:
+        url = CROSSREF_WORKS_URL.format(doi=quote(doi, safe=""))
+        resp = _fetch_with_scoped_redirects(
+            url,
+            headers={"User-Agent": self._user_agent(), "Accept": "application/json"},
+            client=self._client,
+            timeout=self.timeout,
+            max_bytes=self.max_bytes,
+        )
+        if resp is None:
+            return []
+        try:
+            payload = httpx.Response(200, content=resp[2]).json()
+        except ValueError:
+            logger.debug("CrossRef JSON decode failed for DOI %s", doi, exc_info=True)
+            return []
+
+        raw_links = payload.get("message", {}).get("link") or []
+        links: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for entry in raw_links:
+            if not isinstance(entry, dict):
+                continue
+            link_url = entry.get("URL")
+            if not isinstance(link_url, str) or not link_url.startswith(("http://", "https://")):
+                continue
+            content_type = str(entry.get("content-type") or "").strip().lower()
+            intended_app = str(entry.get("intended-application") or "").strip().lower()
+            if (
+                content_type not in _CROSSREF_ALLOWED_CONTENT_TYPES
+                and intended_app not in _CROSSREF_ALLOWED_INTENDED_APPS
+            ):
+                continue
+            if link_url not in seen:
+                seen.add(link_url)
+                links.append((link_url, content_type))
+        return links
+
+    def _fetch_crossref_and_doi(
+        self,
+        doi: str,
+        scoped_headers: dict[str, dict[str, str]],
+        scoped_params: dict[str, dict[str, str]],
+    ) -> FullTextResult | None:
+        for link_url, declared_ct in self._resolve_crossref_links(doi):
+            resp = _fetch_with_scoped_redirects(
+                link_url,
+                headers={
+                    "User-Agent": self._user_agent(),
+                    "Accept": "application/pdf,text/xml,application/xml;q=0.9,*/*;q=0.1",
+                },
+                scoped_headers=scoped_headers,
+                scoped_params=scoped_params,
+                client=self._client,
+                timeout=self.timeout,
+                max_bytes=self.max_bytes,
+            )
+            if resp is None:
+                continue
+            _, content_type, data = resp
+            if is_valid_pdf(data):
+                return self._pdf_result(data)
+            if _looks_like_html(content_type, data):
+                continue
+            if "xml" in content_type or "xml" in declared_ct or data.lstrip().startswith(b"<"):
+                markdown = parse_elsevier_xml_to_markdown(data.decode("utf-8", errors="replace"))
+                if markdown:
+                    return self._markdown_result(markdown)
+
+        doi_url = DOI_RESOLVE_URL.format(doi=quote(doi, safe="/"))
+        doi_resp = _fetch_with_scoped_redirects(
+            doi_url,
+            headers={"User-Agent": self._user_agent(), "Accept": "application/pdf"},
+            client=self._client,
+            timeout=self.timeout,
+            max_bytes=self.max_bytes,
+        )
+        if doi_resp is not None and is_valid_pdf(doi_resp[2]):
+            return self._pdf_result(doi_resp[2])
+        return None
+
+    def fetch(self, work: dict[str, Any], repo: Any) -> FullTextResult | None:
+        if not self.enabled:
+            return None
+
+        doi = _normalize_doi(work.get("doi"))
+        if not doi:
+            return None
+
+        scoped_headers, scoped_params = self._scoped_credentials()
+
+        for fetcher in (
+            self._fetch_elsevier,
+            self._fetch_wiley,
+            self._fetch_springer,
+            self._fetch_crossref_and_doi,
+        ):
+            result = fetcher(doi, scoped_headers, scoped_params)
+            if result is not None:
+                return result
         return None

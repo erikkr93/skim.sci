@@ -352,43 +352,77 @@ class SkimRepository {
     }).toList();
   }
 
-  /// Uploads a manually selected PDF to the private `paper-fulltext` bucket
-  /// and queues re-analysis for the given area/work when possible.
-  Future<String> uploadManualPdf({
+  /// Uploads a PDF or UTF-8 Markdown full-text payload to the private
+  /// `paper-fulltext` bucket and queues re-analysis atomically via RPC.
+  Future<String> uploadFulltextPayload({
     required String areaId,
     required String workId,
     required Uint8List bytes,
+    required bool isPdf,
+    String source = 'manual_upload',
   }) async {
-    if (bytes.length < 4 ||
-        bytes[0] != 0x25 || // %
-        bytes[1] != 0x50 || // P
-        bytes[2] != 0x44 || // D
-        bytes[3] != 0x46) {
-      // F
-      throw const FormatException('Selected file is not a valid PDF.');
+    final String storagePath;
+    final String contentType;
+
+    if (isPdf) {
+      if (bytes.length < 4 ||
+          bytes[0] != 0x25 || // %
+          bytes[1] != 0x50 || // P
+          bytes[2] != 0x44 || // D
+          bytes[3] != 0x46) {
+        // F
+        throw const FormatException('Selected file is not a valid PDF.');
+      }
+      storagePath = 'works/$workId/paper.pdf';
+      contentType = 'application/pdf';
+    } else {
+      if (bytes.isEmpty) {
+        throw const FormatException('Full-text markdown payload is empty.');
+      }
+      final decoded = utf8.decode(bytes);
+      if (decoded.trim().isEmpty) {
+        throw const FormatException('Full-text markdown payload is empty.');
+      }
+      storagePath = 'works/$workId/fulltext.md';
+      contentType = 'text/markdown; charset=utf-8';
     }
 
-    final storagePath = 'works/$workId/paper.pdf';
     await _client.storage.from(SupabaseConfig.fulltextBucket).uploadBinary(
           storagePath,
           bytes,
-          fileOptions: const FileOptions(
-            contentType: 'application/pdf',
+          fileOptions: FileOptions(
+            contentType: contentType,
             upsert: true,
           ),
         );
 
-    // Register manual upload metadata on works and queue re-analysis atomically.
     await _client.rpc<Object?>(
       'attach_manual_fulltext',
       params: <String, dynamic>{
         'p_area_id': areaId,
         'p_work_id': workId,
         'p_storage_path': storagePath,
+        'p_source': source,
       },
     );
 
     return storagePath;
+  }
+
+  /// Uploads a manually selected PDF to the private `paper-fulltext` bucket
+  /// and queues re-analysis for the given area/work when possible.
+  Future<String> uploadManualPdf({
+    required String areaId,
+    required String workId,
+    required Uint8List bytes,
+  }) {
+    return uploadFulltextPayload(
+      areaId: areaId,
+      workId: workId,
+      bytes: bytes,
+      isPdf: true,
+      source: 'manual_upload',
+    );
   }
 
   // --- Living Scientific Questions ---
@@ -652,6 +686,7 @@ class SkimRepository {
   Future<UserLlmSettings> saveUserLlmSettings({
     required Map<String, String> models,
     required Map<String, String> prompts,
+    InstitutionalAccessSettings? institutional,
   }) async {
     final user = currentUser;
     if (user == null) {
@@ -676,15 +711,18 @@ class SkimRepository {
       }
     });
 
+    final payload = <String, dynamic>{
+      'user_id': user.id,
+      'models': cleanModels,
+      'prompts': cleanPrompts,
+      if (institutional != null) 'institutional': institutional.toJson(),
+      'updated_at': DateTime.now().toUtc().toIso8601String(),
+    };
+
     final row = await _client
         .from('user_llm_settings')
         .upsert(
-          <String, dynamic>{
-            'user_id': user.id,
-            'models': cleanModels,
-            'prompts': cleanPrompts,
-            'updated_at': DateTime.now().toUtc().toIso8601String(),
-          },
+          payload,
           onConflict: 'user_id',
         )
         .select()

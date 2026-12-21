@@ -488,6 +488,62 @@ class SkimRepository:
                 break
         return items
 
+    def list_included_missing_fulltext(
+        self,
+        area_id: str | None = None,
+        work_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Return deduplicated included works missing full text (or a specific work_id)."""
+        if limit <= 0:
+            return []
+        query = (
+            self.client.table("area_candidates")
+            .select("area_id, work_id, priority, is_seed, works(*)")
+            .eq("decision", "included")
+        )
+        if area_id is not None:
+            query = query.eq("area_id", area_id)
+        if work_id is not None:
+            query = query.eq("work_id", work_id)
+        resp = query.execute()
+        candidates = list(resp.data or [])
+        candidates.sort(
+            key=lambda row: 0 if (row.get("priority") == 1 or bool(row.get("is_seed"))) else 1
+        )
+
+        grouped: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+        for row in candidates:
+            aid = str(row.get("area_id") or "")
+            wid = str(row.get("work_id") or "")
+            if not wid:
+                continue
+            work_obj = row.get("work") or row.get("works") or {}
+            if work_id is None:
+                storage_path = work_obj.get("fulltext_storage_path")
+                source = work_obj.get("fulltext_source")
+                has_fulltext = bool(storage_path) and source not in (None, "", "none")
+                if has_fulltext:
+                    continue
+
+            if wid not in grouped:
+                if len(order) >= limit:
+                    continue
+                grouped[wid] = {
+                    "work_id": wid,
+                    "area_ids": [],
+                    "work": work_obj,
+                }
+                order.append(wid)
+            elif not grouped[wid]["work"] and work_obj:
+                grouped[wid]["work"] = work_obj
+
+            if aid and aid not in grouped[wid]["area_ids"]:
+                grouped[wid]["area_ids"].append(aid)
+
+        return [grouped[wid] for wid in order]
+
     def upsert_paper_analysis(
         self,
         area_id: str,

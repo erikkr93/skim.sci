@@ -207,6 +207,137 @@ final userLlmSettingsProvider = FutureProvider<UserLlmSettings>((ref) async {
   return ref.watch(skimRepositoryProvider).getUserLlmSettings();
 });
 
+final institutionalSettingsProvider =
+    Provider<InstitutionalAccessSettings>((ref) {
+  return ref.watch(userLlmSettingsProvider).valueOrNull?.institutional ??
+      const InstitutionalAccessSettings();
+});
+
+const String _tdmElsevierApiKeyPref = 'skim_tdm_elsevier_api_key';
+const String _tdmElsevierInstTokenPref = 'skim_tdm_elsevier_inst_token';
+const String _tdmWileyTokenPref = 'skim_tdm_wiley_tdm_token';
+const String _tdmSpringerApiKeyPref = 'skim_tdm_springer_api_key';
+
+/// Publisher TDM API credentials stored strictly on the local device via
+/// `SharedPreferences`. Never uploaded to Supabase.
+class LocalTdmCredentials {
+  const LocalTdmCredentials({
+    this.elsevierApiKey = '',
+    this.elsevierInstToken = '',
+    this.wileyTdmToken = '',
+    this.springerApiKey = '',
+  });
+
+  final String elsevierApiKey;
+  final String elsevierInstToken;
+  final String wileyTdmToken;
+  final String springerApiKey;
+
+  bool get hasAnyKey =>
+      elsevierApiKey.trim().isNotEmpty ||
+      elsevierInstToken.trim().isNotEmpty ||
+      wileyTdmToken.trim().isNotEmpty ||
+      springerApiKey.trim().isNotEmpty;
+
+  LocalTdmCredentials copyWith({
+    String? elsevierApiKey,
+    String? elsevierInstToken,
+    String? wileyTdmToken,
+    String? springerApiKey,
+  }) {
+    return LocalTdmCredentials(
+      elsevierApiKey: elsevierApiKey ?? this.elsevierApiKey,
+      elsevierInstToken: elsevierInstToken ?? this.elsevierInstToken,
+      wileyTdmToken: wileyTdmToken ?? this.wileyTdmToken,
+      springerApiKey: springerApiKey ?? this.springerApiKey,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return other is LocalTdmCredentials &&
+        other.elsevierApiKey == elsevierApiKey &&
+        other.elsevierInstToken == elsevierInstToken &&
+        other.wileyTdmToken == wileyTdmToken &&
+        other.springerApiKey == springerApiKey;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        elsevierApiKey,
+        elsevierInstToken,
+        wileyTdmToken,
+        springerApiKey,
+      );
+}
+
+class LocalTdmCredentialsNotifier extends StateNotifier<LocalTdmCredentials> {
+  LocalTdmCredentialsNotifier() : super(const LocalTdmCredentials()) {
+    _restore();
+  }
+
+  bool _explicitlySet = false;
+
+  Future<void> _restore() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted || _explicitlySet) return;
+    state = LocalTdmCredentials(
+      elsevierApiKey: prefs.getString(_tdmElsevierApiKeyPref)?.trim() ?? '',
+      elsevierInstToken:
+          prefs.getString(_tdmElsevierInstTokenPref)?.trim() ?? '',
+      wileyTdmToken: prefs.getString(_tdmWileyTokenPref)?.trim() ?? '',
+      springerApiKey: prefs.getString(_tdmSpringerApiKeyPref)?.trim() ?? '',
+    );
+  }
+
+  Future<void> _writeOrRemove(
+    SharedPreferences prefs,
+    String key,
+    String value,
+  ) async {
+    if (value.isEmpty) {
+      await prefs.remove(key);
+    } else {
+      await prefs.setString(key, value);
+    }
+  }
+
+  Future<void> save(LocalTdmCredentials next) async {
+    _explicitlySet = true;
+    final clean = LocalTdmCredentials(
+      elsevierApiKey: next.elsevierApiKey.trim(),
+      elsevierInstToken: next.elsevierInstToken.trim(),
+      wileyTdmToken: next.wileyTdmToken.trim(),
+      springerApiKey: next.springerApiKey.trim(),
+    );
+    state = clean;
+    final prefs = await SharedPreferences.getInstance();
+    await _writeOrRemove(prefs, _tdmElsevierApiKeyPref, clean.elsevierApiKey);
+    await _writeOrRemove(
+      prefs,
+      _tdmElsevierInstTokenPref,
+      clean.elsevierInstToken,
+    );
+    await _writeOrRemove(prefs, _tdmWileyTokenPref, clean.wileyTdmToken);
+    await _writeOrRemove(prefs, _tdmSpringerApiKeyPref, clean.springerApiKey);
+  }
+
+  Future<void> clear() async {
+    _explicitlySet = true;
+    state = const LocalTdmCredentials();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_tdmElsevierApiKeyPref);
+    await prefs.remove(_tdmElsevierInstTokenPref);
+    await prefs.remove(_tdmWileyTokenPref);
+    await prefs.remove(_tdmSpringerApiKeyPref);
+  }
+}
+
+final localTdmCredentialsProvider =
+    StateNotifierProvider<LocalTdmCredentialsNotifier, LocalTdmCredentials>(
+  (ref) => LocalTdmCredentialsNotifier(),
+);
+
 class ChatSessionsQuery {
   const ChatSessionsQuery({
     required this.areaId,

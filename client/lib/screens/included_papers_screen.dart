@@ -2,13 +2,17 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../models/skim_models.dart';
 import '../providers/skim_providers.dart';
 import '../theme/skim_theme.dart';
 import '../utils/csv_export.dart';
+import '../utils/vpn_fulltext_fetcher.dart';
 import '../widgets/analysis_options_dialog.dart';
+import '../widgets/batch_pdf_upload_dialog.dart';
 import '../widgets/status_badges.dart';
+import '../widgets/vpn_fulltext_sync_dialog.dart';
 import 'paper_detail_screen.dart';
 
 enum _IncludedViewMode { cards, table }
@@ -31,6 +35,15 @@ enum _PriorityFilter { all, seeds, priority2 }
     return (value: url.toString(), label: 'paper URL');
   }
   return null;
+}
+
+Future<void> _openExternalUri(BuildContext context, Uri uri) async {
+  final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+  if (!ok && context.mounted) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Could not open $uri')),
+    );
+  }
 }
 
 Future<void> _copyToClipboard(
@@ -165,6 +178,7 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
   Widget build(BuildContext context) {
     final area = widget.area;
     final papersAsync = ref.watch(includedPapersProvider(area.id));
+    final institutionalSettings = ref.watch(institutionalSettingsProvider);
     final selectedWorkId = ref.watch(selectedPaperWorkIdProvider);
     final isSplitView = MediaQuery.sizeOf(context).width >= 900;
     final theme = Theme.of(context);
@@ -252,6 +266,7 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
 
         final toolbar = _IncludedHeaderBar(
           area: area,
+          items: items,
           totalCount: items.length,
           filteredCount: filteredItems.length,
           seedCount: seedCount,
@@ -366,6 +381,7 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
                     return _IncludedPaperCard(
                       item: item,
                       selected: isSelected,
+                      institutionalSettings: institutionalSettings,
                       isTogglingPriority:
                           _togglingCandidateIds.contains(item.candidate.id),
                       onTogglePriority: () => _togglePriority(item),
@@ -433,6 +449,7 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
 class _IncludedHeaderBar extends ConsumerStatefulWidget {
   const _IncludedHeaderBar({
     required this.area,
+    required this.items,
     required this.totalCount,
     required this.filteredCount,
     required this.seedCount,
@@ -451,6 +468,7 @@ class _IncludedHeaderBar extends ConsumerStatefulWidget {
   });
 
   final ScientificArea area;
+  final List<IncludedPaperItem> items;
   final int totalCount;
   final int filteredCount;
   final int seedCount;
@@ -698,6 +716,31 @@ class _IncludedHeaderBarState extends ConsumerState<_IncludedHeaderBar> {
                   }
                 },
               ),
+              OutlinedButton.icon(
+                onPressed: () => BatchPdfUploadDialog.show(
+                  context,
+                  area: widget.area,
+                  papers: widget.items,
+                ),
+                icon: const Icon(Icons.upload_file_outlined, size: 17),
+                label: const Text('Batch PDFs'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => VpnFulltextSyncDialog.show(
+                  context,
+                  area: widget.area,
+                  papers: widget.items,
+                ),
+                icon: Icon(
+                  isNativeVpnFetchSupported
+                      ? Icons.vpn_lock_outlined
+                      : Icons.account_balance_outlined,
+                  size: 17,
+                ),
+                label: Text(
+                  isNativeVpnFetchSupported ? 'Fetch (VPN)' : 'Library access',
+                ),
+              ),
               FilledButton.tonalIcon(
                 onPressed: _triggering ? null : _analyzeNow,
                 icon: _triggering
@@ -721,6 +764,7 @@ class _IncludedPaperCard extends StatelessWidget {
   const _IncludedPaperCard({
     required this.item,
     required this.selected,
+    required this.institutionalSettings,
     required this.isTogglingPriority,
     required this.onTogglePriority,
     required this.onTap,
@@ -728,6 +772,7 @@ class _IncludedPaperCard extends StatelessWidget {
 
   final IncludedPaperItem item;
   final bool selected;
+  final InstitutionalAccessSettings institutionalSettings;
   final bool isTogglingPriority;
   final VoidCallback onTogglePriority;
   final VoidCallback onTap;
@@ -745,6 +790,7 @@ class _IncludedPaperCard extends StatelessWidget {
     final summary = item.analysis?.mainFindingsSummary;
     final isSeed = item.isPriority1;
     final copyInfo = _copyableIdentifier(work);
+    final proxyUri = institutionalSettings.proxyUriForWork(work);
 
     final cardColor = selected
         ? Color.alphaBlend(
@@ -796,6 +842,22 @@ class _IncludedPaperCard extends StatelessWidget {
                       ],
                     ),
                   ),
+                  if (proxyUri != null)
+                    IconButton(
+                      tooltip: institutionalSettings.openButtonLabel,
+                      visualDensity: VisualDensity.compact,
+                      constraints: const BoxConstraints(
+                        minWidth: 30,
+                        minHeight: 30,
+                      ),
+                      padding: EdgeInsets.zero,
+                      onPressed: () => _openExternalUri(context, proxyUri),
+                      icon: Icon(
+                        Icons.account_balance_outlined,
+                        size: 17,
+                        color: skimColors.subtleText,
+                      ),
+                    ),
                   if (copyInfo != null)
                     IconButton(
                       tooltip: 'Copy ${copyInfo.label}',
@@ -1090,6 +1152,7 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
     final areaId = widget.area.id;
     final questionsAsync = ref.watch(extractionQuestionsProvider(areaId));
     final answersAsync = ref.watch(paperQuestionAnswersProvider(areaId));
+    final institutionalSettings = ref.watch(institutionalSettingsProvider);
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
     final skimColors = SkimColors.of(context);
@@ -1286,6 +1349,8 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
                                     paper: widget.papers[i],
                                     questions: activeQuestions,
                                     answerLookup: answerLookup,
+                                    institutionalSettings:
+                                        institutionalSettings,
                                   ),
                               ],
                             ),
@@ -1306,6 +1371,7 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
     required IncludedPaperItem paper,
     required List<AreaExtractionQuestion> questions,
     required Map<String, PaperQuestionAnswer> answerLookup,
+    required InstitutionalAccessSettings institutionalSettings,
   }) {
     final work = paper.work;
     final publishedAt = work?.publishedAt;
@@ -1314,6 +1380,7 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
     final isToggling =
         widget.togglingCandidateIds.contains(paper.candidate.id);
     final copyInfo = _copyableIdentifier(work);
+    final proxyUri = institutionalSettings.proxyUriForWork(work);
 
     final baseRowColor = isSeed
         ? Color.alphaBlend(
@@ -1419,6 +1486,22 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
                     ),
                   ),
                 ),
+                if (proxyUri != null)
+                  IconButton(
+                    tooltip: institutionalSettings.openButtonLabel,
+                    visualDensity: VisualDensity.compact,
+                    constraints: const BoxConstraints(
+                      minWidth: 28,
+                      minHeight: 28,
+                    ),
+                    padding: EdgeInsets.zero,
+                    onPressed: () => _openExternalUri(context, proxyUri),
+                    icon: Icon(
+                      Icons.account_balance_outlined,
+                      size: 16,
+                      color: skimColors.subtleText,
+                    ),
+                  ),
                 if (copyInfo != null)
                   IconButton(
                     tooltip: 'Copy ${copyInfo.label}',

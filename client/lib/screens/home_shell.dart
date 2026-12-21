@@ -190,7 +190,7 @@ class HomeShell extends ConsumerWidget {
       ),
       actions: <Widget>[
         IconButton(
-          tooltip: 'LLM models & prompts',
+          tooltip: 'Settings: Models, prompts & full text',
           icon: const Icon(Icons.tune_rounded),
           onPressed: () => LlmSettingsScreen.open(context),
         ),
@@ -272,7 +272,7 @@ class HomeShell extends ConsumerWidget {
                 children: <Widget>[
                   Icon(Icons.tune_rounded, size: 18),
                   SizedBox(width: 10),
-                  Text('LLM models & prompts'),
+                  Text('Settings: Models, prompts & full text'),
                 ],
               ),
             ),

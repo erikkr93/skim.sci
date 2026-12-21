@@ -31,10 +31,15 @@ class LlmSettingsScreen extends ConsumerStatefulWidget {
   final int initialTabIndex;
 
   static Future<void> open(BuildContext context, {String? initialSection}) {
+    final tabIndex = switch (initialSection) {
+      'fulltext' => 2,
+      'prompts' => 1,
+      _ => 0,
+    };
     return Navigator.of(context).push<void>(
       MaterialPageRoute<void>(
         builder: (BuildContext ctx) => LlmSettingsScreen(
-          initialTabIndex: initialSection == 'prompts' ? 1 : 0,
+          initialTabIndex: tabIndex,
         ),
       ),
     );
@@ -56,6 +61,24 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
 
   Map<String, String> _baselineModels = const <String, String>{};
   Map<String, String> _baselinePrompts = const <String, String>{};
+  InstitutionalAccessSettings _baselineInstitutional =
+      const InstitutionalAccessSettings();
+
+  bool _instEnabled = true;
+  late final TextEditingController _instLabelController;
+  late final TextEditingController _instProxyPrefixController;
+  late final TextEditingController _instUnpaywallEmailController;
+
+  late final TextEditingController _elsevierApiKeyController;
+  late final TextEditingController _elsevierInstTokenController;
+  late final TextEditingController _wileyTdmTokenController;
+  late final TextEditingController _springerApiKeyController;
+  bool _showElsevierKey = false;
+  bool _showElsevierInstToken = false;
+  bool _showWileyToken = false;
+  bool _showSpringerKey = false;
+  bool _tdmDirty = false;
+  bool _tdmSaving = false;
 
   String _selectedGroup = 'All';
   bool _hydrated = false;
@@ -65,9 +88,9 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
   void initState() {
     super.initState();
     _tabController = TabController(
-      length: 2,
+      length: 3,
       vsync: this,
-      initialIndex: widget.initialTabIndex.clamp(0, 1),
+      initialIndex: widget.initialTabIndex.clamp(0, 2),
     );
     for (final slot in kLlmModelSlots) {
       _slotSelection[slot.key] = slot.defaultModel;
@@ -77,6 +100,19 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
       _promptControllers[template.key] =
           TextEditingController(text: template.defaultText);
     }
+
+    _instLabelController =
+        TextEditingController(text: kDefaultInstitutionLabel);
+    _instProxyPrefixController =
+        TextEditingController(text: kDefaultChalmersProxyPrefix);
+    _instUnpaywallEmailController = TextEditingController();
+
+    final tdm = ref.read(localTdmCredentialsProvider);
+    _elsevierApiKeyController = TextEditingController(text: tdm.elsevierApiKey);
+    _elsevierInstTokenController =
+        TextEditingController(text: tdm.elsevierInstToken);
+    _wileyTdmTokenController = TextEditingController(text: tdm.wileyTdmToken);
+    _springerApiKeyController = TextEditingController(text: tdm.springerApiKey);
   }
 
   @override
@@ -88,6 +124,13 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
     for (final controller in _promptControllers.values) {
       controller.dispose();
     }
+    _instLabelController.dispose();
+    _instProxyPrefixController.dispose();
+    _instUnpaywallEmailController.dispose();
+    _elsevierApiKeyController.dispose();
+    _elsevierInstTokenController.dispose();
+    _wileyTdmTokenController.dispose();
+    _springerApiKeyController.dispose();
     super.dispose();
   }
 
@@ -126,6 +169,14 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
 
     _baselineModels = nextBaselineModels;
     _baselinePrompts = nextBaselinePrompts;
+
+    final inst = settings.institutional;
+    _baselineInstitutional = inst;
+    _instEnabled = inst.enabled;
+    _instLabelController.text = inst.institutionLabel;
+    _instProxyPrefixController.text = inst.proxyPrefix;
+    _instUnpaywallEmailController.text = inst.unpaywallEmail;
+
     _hydrated = true;
   }
 
@@ -179,6 +230,33 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
     return out;
   }
 
+  InstitutionalAccessSettings _buildInstitutionalPayload() {
+    final label = _instLabelController.text.trim();
+    final prefix = _instProxyPrefixController.text.trim();
+    return InstitutionalAccessSettings(
+      enabled: _instEnabled,
+      institutionLabel: label.isNotEmpty ? label : kDefaultInstitutionLabel,
+      proxyPrefix: prefix.isNotEmpty ? prefix : kDefaultChalmersProxyPrefix,
+      unpaywallEmail: _instUnpaywallEmailController.text.trim(),
+    );
+  }
+
+  LocalTdmCredentials _buildLocalTdmDraft() {
+    return LocalTdmCredentials(
+      elsevierApiKey: _elsevierApiKeyController.text.trim(),
+      elsevierInstToken: _elsevierInstTokenController.text.trim(),
+      wileyTdmToken: _wileyTdmTokenController.text.trim(),
+      springerApiKey: _springerApiKeyController.text.trim(),
+    );
+  }
+
+  void _syncTdmControllers(LocalTdmCredentials creds) {
+    _elsevierApiKeyController.text = creds.elsevierApiKey;
+    _elsevierInstTokenController.text = creds.elsevierInstToken;
+    _wileyTdmTokenController.text = creds.wileyTdmToken;
+    _springerApiKeyController.text = creds.springerApiKey;
+  }
+
   bool _isPromptCustomized(LlmPromptTemplateMeta template) {
     final current = _promptControllers[template.key]?.text.trim() ?? '';
     return current.isNotEmpty && current != template.defaultText.trim();
@@ -201,6 +279,16 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
           before == template.defaultText.trim() ? '' : before;
       final after = draftPrompts[template.key] ?? '';
       if (normalizedBefore != after) count++;
+    }
+
+    final draftInst = _buildInstitutionalPayload();
+    if (draftInst.enabled != _baselineInstitutional.enabled) count++;
+    if (draftInst.institutionLabel != _baselineInstitutional.institutionLabel) {
+      count++;
+    }
+    if (draftInst.proxyPrefix != _baselineInstitutional.proxyPrefix) count++;
+    if (draftInst.unpaywallEmail != _baselineInstitutional.unpaywallEmail) {
+      count++;
     }
     return count;
   }
@@ -230,6 +318,7 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
     if (_saving || _hasValidationErrors()) return;
     final modelsPayload = _buildModelsPayload();
     final promptsPayload = _buildPromptsPayload();
+    final institutionalPayload = _buildInstitutionalPayload();
 
     setState(() => _saving = true);
     try {
@@ -237,6 +326,7 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
           await ref.read(skimRepositoryProvider).saveUserLlmSettings(
                 models: modelsPayload,
                 prompts: promptsPayload,
+                institutional: institutionalPayload,
               );
       if (!mounted) return;
       ref.invalidate(userLlmSettingsProvider);
@@ -245,7 +335,7 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
         _hydrateFromSettings(saved);
       });
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('LLM settings saved.')),
+        const SnackBar(content: Text('Settings saved.')),
       );
     } catch (err) {
       if (!mounted) return;
@@ -256,12 +346,71 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
     }
   }
 
+  Future<void> _saveLocalTdmKeys() async {
+    if (_tdmSaving) return;
+    final next = _buildLocalTdmDraft();
+    setState(() => _tdmSaving = true);
+    try {
+      await ref.read(localTdmCredentialsProvider.notifier).save(next);
+      if (!mounted) return;
+      setState(() {
+        _tdmSaving = false;
+        _tdmDirty = false;
+        _syncTdmControllers(next);
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Local TDM keys saved on this device.')),
+      );
+    } catch (err) {
+      if (!mounted) return;
+      setState(() => _tdmSaving = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to save local TDM keys: $err')),
+      );
+    }
+  }
+
+  Future<void> _clearLocalTdmKeys() async {
+    if (_tdmSaving) return;
+    setState(() => _tdmSaving = true);
+    try {
+      await ref.read(localTdmCredentialsProvider.notifier).clear();
+      if (!mounted) return;
+      setState(() {
+        _tdmSaving = false;
+        _tdmDirty = false;
+        _syncTdmControllers(const LocalTdmCredentials());
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Local TDM keys cleared from this device.'),
+        ),
+      );
+    } catch (err) {
+      if (!mounted) return;
+      setState(() => _tdmSaving = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to clear local TDM keys: $err')),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final skimColors = SkimColors.of(context);
     final settingsAsync = ref.watch(userLlmSettingsProvider);
+
+    ref.listen<LocalTdmCredentials>(
+      localTdmCredentialsProvider,
+      (LocalTdmCredentials? _, LocalTdmCredentials next) {
+        if (!_tdmDirty) {
+          _syncTdmControllers(next);
+          if (mounted) setState(() {});
+        }
+      },
+    );
 
     if (!_hydrated && settingsAsync.hasValue) {
       final loaded = settingsAsync.value;
@@ -275,7 +424,7 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Models & prompts'),
+        title: const Text('Models, prompts & full text'),
         bottom: TabBar(
           controller: _tabController,
           tabs: const <Tab>[
@@ -286,6 +435,10 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
             Tab(
               icon: Icon(Icons.article_outlined, size: 18),
               text: 'Prompts',
+            ),
+            Tab(
+              icon: Icon(Icons.library_books_outlined, size: 18),
+              text: 'Full Text',
             ),
           ],
           labelColor: scheme.primary,
@@ -334,6 +487,7 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
           children: <Widget>[
             _buildModelsTab(context),
             _buildPromptsTab(context),
+            _buildFullTextTab(context),
           ],
         ),
       ),
@@ -881,6 +1035,320 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
           ],
         ],
       ),
+    );
+  }
+
+  Widget _buildFullTextTab(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final skimColors = SkimColors.of(context);
+    final savedTdm = ref.watch(localTdmCredentialsProvider);
+    final draftTdm = _buildLocalTdmDraft();
+    final tdmHasChanges = draftTdm != savedTdm;
+    final previewInst = _buildInstitutionalPayload();
+    final isCustomPrefix =
+        _instProxyPrefixController.text.trim() != kDefaultChalmersProxyPrefix;
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
+      children: <Widget>[
+        Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 880),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Row(
+                          children: <Widget>[
+                            Icon(
+                              Icons.account_balance_outlined,
+                              size: 20,
+                              color: scheme.primary,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                'Chalmers / Bibsam Library Proxy',
+                                style: theme.textTheme.titleMedium,
+                              ),
+                            ),
+                            _StatusPill(
+                              label: _instEnabled ? 'Enabled' : 'Disabled',
+                              color: _instEnabled
+                                  ? scheme.primary
+                                  : skimColors.neutral,
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          'Adds an "${previewInst.openButtonLabel}" button to papers with a DOI or non-arXiv publisher URL. Synced with your account.',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: skimColors.subtleText,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        SwitchListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('Enable institutional proxy link'),
+                          subtitle: const Text(
+                            'Automatically skips arXiv preprints and avoids double-proxying.',
+                          ),
+                          value: _instEnabled,
+                          onChanged: (bool value) {
+                            setState(() => _instEnabled = value);
+                          },
+                        ),
+                        const SizedBox(height: 10),
+                        TextField(
+                          controller: _instLabelController,
+                          decoration: const InputDecoration(
+                            labelText: 'Institution label',
+                            hintText: kDefaultInstitutionLabel,
+                          ),
+                          onChanged: (String _) => setState(() {}),
+                        ),
+                        const SizedBox(height: 14),
+                        Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: Text(
+                                'EZproxy prefix URL',
+                                style: theme.textTheme.labelMedium?.copyWith(
+                                  color: skimColors.subtleText,
+                                ),
+                              ),
+                            ),
+                            TextButton.icon(
+                              onPressed: isCustomPrefix
+                                  ? () {
+                                      setState(() {
+                                        _instLabelController.text =
+                                            kDefaultInstitutionLabel;
+                                        _instProxyPrefixController.text =
+                                            kDefaultChalmersProxyPrefix;
+                                      });
+                                    }
+                                  : null,
+                              icon: const Icon(Icons.restart_alt, size: 16),
+                              label: const Text('Reset to Chalmers'),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        TextField(
+                          controller: _instProxyPrefixController,
+                          style: const TextStyle(
+                            fontFamily: SkimTheme.monoFontFamily,
+                            fontSize: 13,
+                          ),
+                          decoration: const InputDecoration(
+                            hintText: kDefaultChalmersProxyPrefix,
+                            helperText:
+                                'When prefix contains "url=", the target DOI/publisher URL is URL-encoded.',
+                          ),
+                          onChanged: (String _) => setState(() {}),
+                        ),
+                        const SizedBox(height: 14),
+                        TextField(
+                          controller: _instUnpaywallEmailController,
+                          keyboardType: TextInputType.emailAddress,
+                          decoration: const InputDecoration(
+                            labelText: 'Unpaywall / CrossRef polite email',
+                            hintText: 'you@chalmers.se',
+                            helperText:
+                                'Optional contact email sent in polite-pool requests for open-access PDF discovery.',
+                          ),
+                          onChanged: (String _) => setState(() {}),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Row(
+                          children: <Widget>[
+                            Icon(
+                              Icons.vpn_key_outlined,
+                              size: 20,
+                              color: scheme.primary,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                'Publisher TDM API Keys (Local Device / VPN)',
+                                style: theme.textTheme.titleMedium,
+                              ),
+                            ),
+                            if (savedTdm.hasAnyKey)
+                              _StatusPill(
+                                label: 'Configured locally',
+                                color: scheme.primary,
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: skimColors.elevatedBg,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: skimColors.border),
+                          ),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              Icon(
+                                Icons.lock_outline,
+                                size: 16,
+                                color: scheme.primary,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  'Stored locally on this device only. Never uploaded to Supabase. '
+                                  'Each key is strictly scoped to its publisher API host during native VPN sync.',
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: scheme.onSurface,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                        _buildSecretField(
+                          controller: _elsevierApiKeyController,
+                          label: 'Elsevier API key',
+                          hint: 'X-ELS-APIKey (api.elsevier.com only)',
+                          obscure: !_showElsevierKey,
+                          onToggleVisibility: () {
+                            setState(
+                              () => _showElsevierKey = !_showElsevierKey,
+                            );
+                          },
+                        ),
+                        const SizedBox(height: 12),
+                        _buildSecretField(
+                          controller: _elsevierInstTokenController,
+                          label: 'Elsevier InstToken (optional)',
+                          hint: 'X-ELS-Insttoken (api.elsevier.com only)',
+                          obscure: !_showElsevierInstToken,
+                          onToggleVisibility: () {
+                            setState(
+                              () => _showElsevierInstToken =
+                                  !_showElsevierInstToken,
+                            );
+                          },
+                        ),
+                        const SizedBox(height: 12),
+                        _buildSecretField(
+                          controller: _wileyTdmTokenController,
+                          label: 'Wiley TDM client token',
+                          hint: 'Wiley-TDM-Client-Token (api.wiley.com only)',
+                          obscure: !_showWileyToken,
+                          onToggleVisibility: () {
+                            setState(() => _showWileyToken = !_showWileyToken);
+                          },
+                        ),
+                        const SizedBox(height: 12),
+                        _buildSecretField(
+                          controller: _springerApiKeyController,
+                          label: 'Springer Nature API key',
+                          hint: 'api_key query param (api.springernature.com only)',
+                          obscure: !_showSpringerKey,
+                          onToggleVisibility: () {
+                            setState(
+                              () => _showSpringerKey = !_showSpringerKey,
+                            );
+                          },
+                        ),
+                        const SizedBox(height: 16),
+                        Row(
+                          children: <Widget>[
+                            TextButton.icon(
+                              onPressed: (_tdmSaving ||
+                                      (!savedTdm.hasAnyKey &&
+                                          !draftTdm.hasAnyKey))
+                                  ? null
+                                  : _clearLocalTdmKeys,
+                              icon: const Icon(Icons.delete_outline, size: 18),
+                              label: const Text('Clear local keys'),
+                            ),
+                            const Spacer(),
+                            FilledButton.tonalIcon(
+                              onPressed: (_tdmSaving || !tdmHasChanges)
+                                  ? null
+                                  : _saveLocalTdmKeys,
+                              icon: _tdmSaving
+                                  ? const SizedBox(
+                                      width: 16,
+                                      height: 16,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    )
+                                  : const Icon(Icons.save_outlined, size: 18),
+                              label: Text(
+                                _tdmSaving ? 'Saving...' : 'Save local keys',
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSecretField({
+    required TextEditingController controller,
+    required String label,
+    required String hint,
+    required bool obscure,
+    required VoidCallback onToggleVisibility,
+  }) {
+    return TextField(
+      controller: controller,
+      obscureText: obscure,
+      autocorrect: false,
+      enableSuggestions: false,
+      style: const TextStyle(
+        fontFamily: SkimTheme.monoFontFamily,
+        fontSize: 13,
+      ),
+      decoration: InputDecoration(
+        labelText: label,
+        hintText: hint,
+        suffixIcon: IconButton(
+          tooltip: obscure ? 'Show key' : 'Hide key',
+          icon: Icon(
+            obscure ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+          ),
+          onPressed: onToggleVisibility,
+        ),
+      ),
+      onChanged: (String _) {
+        setState(() => _tdmDirty = true);
+      },
     );
   }
 }

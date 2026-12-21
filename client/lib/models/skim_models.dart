@@ -1275,17 +1275,133 @@ class AreaChatSession {
       };
 }
 
+const String kDefaultChalmersProxyPrefix =
+    'https://proxy.lib.chalmers.se/login?url=';
+const String kDefaultInstitutionLabel = 'Chalmers';
+
+class InstitutionalAccessSettings {
+  const InstitutionalAccessSettings({
+    this.enabled = true,
+    this.institutionLabel = kDefaultInstitutionLabel,
+    this.proxyPrefix = kDefaultChalmersProxyPrefix,
+    this.unpaywallEmail = '',
+  });
+
+  final bool enabled;
+  final String institutionLabel;
+  final String proxyPrefix;
+  final String unpaywallEmail;
+
+  factory InstitutionalAccessSettings.fromJson(Map<String, dynamic> json) {
+    final rawLabel = _parseString(json['institution_label']).trim();
+    final rawPrefix = _parseString(json['proxy_prefix']).trim();
+    final rawEmail = _parseString(json['unpaywall_email']).trim();
+    return InstitutionalAccessSettings(
+      enabled: json['enabled'] is bool ? json['enabled'] as bool : true,
+      institutionLabel:
+          rawLabel.isNotEmpty ? rawLabel : kDefaultInstitutionLabel,
+      proxyPrefix:
+          rawPrefix.isNotEmpty ? rawPrefix : kDefaultChalmersProxyPrefix,
+      unpaywallEmail: rawEmail,
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'enabled': enabled,
+        'institution_label': institutionLabel,
+        'proxy_prefix': proxyPrefix,
+        'unpaywall_email': unpaywallEmail,
+      };
+
+  InstitutionalAccessSettings copyWith({
+    bool? enabled,
+    String? institutionLabel,
+    String? proxyPrefix,
+    String? unpaywallEmail,
+  }) {
+    return InstitutionalAccessSettings(
+      enabled: enabled ?? this.enabled,
+      institutionLabel: institutionLabel ?? this.institutionLabel,
+      proxyPrefix: proxyPrefix ?? this.proxyPrefix,
+      unpaywallEmail: unpaywallEmail ?? this.unpaywallEmail,
+    );
+  }
+
+  String get openButtonLabel {
+    final clean = institutionLabel.trim();
+    return clean.isNotEmpty ? 'Open via $clean' : 'Open via Library';
+  }
+
+  Uri? proxyUriForWork(Work? work) {
+    if (!enabled || work == null) return null;
+    final prefix = proxyPrefix.trim();
+    if (prefix.isEmpty) return null;
+
+    final proxyHost = Uri.tryParse(prefix)?.host.toLowerCase() ?? '';
+    String? target;
+
+    final rawDoi = work.doi?.trim() ?? '';
+    if (rawDoi.isNotEmpty) {
+      final cleanDoi = rawDoi
+          .replaceFirst(
+            RegExp(r'^https?://(?:dx\.)?doi\.org/', caseSensitive: false),
+            '',
+          )
+          .trim();
+      if (cleanDoi.isNotEmpty) {
+        target = 'https://doi.org/$cleanDoi';
+      }
+    }
+
+    if (target == null) {
+      final primary = work.primaryUrl;
+      if (primary == null) return null;
+      final host = primary.host.toLowerCase();
+      if (host == 'arxiv.org' || host.endsWith('.arxiv.org')) {
+        return null;
+      }
+      if (proxyHost.isNotEmpty &&
+          (host == proxyHost ||
+              host.endsWith('.$proxyHost') ||
+              primary.toString().toLowerCase().contains(proxyHost))) {
+        return null;
+      }
+      target = primary.toString();
+    }
+
+    final composed = prefix.contains('url=')
+        ? '$prefix${Uri.encodeComponent(target)}'
+        : '$prefix$target';
+    return Uri.tryParse(composed);
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return other is InstitutionalAccessSettings &&
+        other.enabled == enabled &&
+        other.institutionLabel == institutionLabel &&
+        other.proxyPrefix == proxyPrefix &&
+        other.unpaywallEmail == unpaywallEmail;
+  }
+
+  @override
+  int get hashCode =>
+      Object.hash(enabled, institutionLabel, proxyPrefix, unpaywallEmail);
+}
+
 class UserLlmSettings {
   const UserLlmSettings({
     required this.userId,
     this.models = const <String, String>{},
     this.prompts = const <String, String>{},
+    this.institutional = const InstitutionalAccessSettings(),
     this.updatedAt,
   });
 
   final String userId;
   final Map<String, String> models;
   final Map<String, String> prompts;
+  final InstitutionalAccessSettings institutional;
   final DateTime? updatedAt;
 
   factory UserLlmSettings.empty([String userId = '']) {
@@ -1293,10 +1409,14 @@ class UserLlmSettings {
   }
 
   factory UserLlmSettings.fromJson(Map<String, dynamic> json) {
+    final rawInstitutional = json['institutional'];
     return UserLlmSettings(
       userId: _parseString(json['user_id']),
       models: _parseStringMap(json['models']),
       prompts: _parseStringMap(json['prompts']),
+      institutional: rawInstitutional is Map<Object?, Object?>
+          ? InstitutionalAccessSettings.fromJson(_parseMap(rawInstitutional))
+          : const InstitutionalAccessSettings(),
       updatedAt: _parseDateTime(json['updated_at']),
     );
   }
@@ -1305,6 +1425,7 @@ class UserLlmSettings {
         'user_id': userId,
         'models': models,
         'prompts': prompts,
+        'institutional': institutional.toJson(),
         'updated_at': updatedAt?.toUtc().toIso8601String(),
       };
 
@@ -1328,12 +1449,14 @@ class UserLlmSettings {
   UserLlmSettings copyWith({
     Map<String, String>? models,
     Map<String, String>? prompts,
+    InstitutionalAccessSettings? institutional,
     DateTime? updatedAt,
   }) {
     return UserLlmSettings(
       userId: userId,
       models: models ?? this.models,
       prompts: prompts ?? this.prompts,
+      institutional: institutional ?? this.institutional,
       updatedAt: updatedAt ?? this.updatedAt,
     );
   }

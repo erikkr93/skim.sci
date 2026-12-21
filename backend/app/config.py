@@ -22,6 +22,10 @@ class Settings(BaseSettings):
     backend_api_secret: str | None = None
     bibsam_enabled: bool = False
     bibsam_proxy_url: str | None = None
+    elsevier_api_key: str | None = None
+    elsevier_inst_token: str | None = None
+    wiley_tdm_token: str | None = None
+    springer_api_key: str | None = None
     daily_triage_limit_per_area: int = 25
     historical_triage_limit_per_area: int = 100
     lookback_days_default: int = 7

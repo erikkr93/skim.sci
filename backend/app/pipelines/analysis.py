@@ -413,3 +413,82 @@ def backfill_missing_extraction_answers(
             remaining -= 1
 
     return results
+
+
+def sync_missing_fulltexts(
+    repo: SkimRepository,
+    cascade: FullTextCascade,
+    area_id: str | None = None,
+    work_id: str | None = None,
+    limit: int = 50,
+    queue_reanalysis: bool = True,
+) -> list[dict[str, Any]]:
+    """Fetch missing full texts for included works and optionally queue re-analysis."""
+    items = repo.list_included_missing_fulltext(
+        area_id=area_id,
+        work_id=work_id,
+        limit=limit,
+    )
+    results: list[dict[str, Any]] = []
+
+    for item in items:
+        wid = str(item.get("work_id") or "")
+        area_ids = [str(aid) for aid in (item.get("area_ids") or []) if aid]
+        work = item.get("work") or (repo.get_work(wid) if wid else None)
+        if not work:
+            results.append(
+                {
+                    "work_id": wid,
+                    "area_ids": area_ids,
+                    "status": "skipped",
+                    "fulltext_source": "none",
+                    "storage_path": None,
+                    "reanalysis_queued": False,
+                    "error_message": "Missing work record",
+                }
+            )
+            continue
+
+        try:
+            fulltext = cascade.fetch(work, repo)
+        except Exception as exc:
+            logger.exception("Full-text fetch failed for work=%s", wid)
+            results.append(
+                {
+                    "work_id": wid,
+                    "doi": work.get("doi"),
+                    "area_ids": area_ids,
+                    "status": "skipped",
+                    "fulltext_source": "none",
+                    "storage_path": None,
+                    "reanalysis_queued": False,
+                    "error_message": str(exc),
+                }
+            )
+            continue
+
+        fetched = fulltext.source != "none" and bool(fulltext.text or fulltext.pdf_bytes)
+        queued_areas: list[str] = []
+        if fetched and queue_reanalysis:
+            for aid in area_ids:
+                repo.upsert_paper_analysis(
+                    aid,
+                    wid,
+                    {"status": "queued", "error_message": None},
+                )
+                queued_areas.append(aid)
+
+        results.append(
+            {
+                "work_id": wid,
+                "doi": work.get("doi"),
+                "area_ids": area_ids,
+                "status": "fetched" if fetched else "skipped",
+                "fulltext_source": fulltext.source,
+                "storage_path": fulltext.storage_path,
+                "reanalysis_queued": bool(queued_areas),
+                "queued_area_ids": queued_areas,
+            }
+        )
+
+    return results
