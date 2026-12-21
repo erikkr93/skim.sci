@@ -127,8 +127,9 @@ const List<LlmModelSlotMeta> kLlmModelSlots = <LlmModelSlotMeta>[
     key: 'analysis',
     title: 'Paper analysis',
     subtitle:
-        'Deep structured extraction, findings, relations, and per-paper Q&A.',
+        'Deep structured extraction, findings, relations, and per-paper Q&A. Use any Gemini 3.x or 4 model.',
     defaultModel: kDefaultFastModel,
+    recommendsAdvanced: true,
   ),
   LlmModelSlotMeta(
     key: 'triage',

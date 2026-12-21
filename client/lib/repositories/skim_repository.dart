@@ -235,6 +235,39 @@ class SkimRepository {
     );
   }
 
+  /// Resets one or more included papers back to `queued` so the next analyze
+  /// run re-analyzes them (including papers previously marked `completed`).
+  Future<int> queuePapersForReanalysis({
+    required String areaId,
+    required List<String> workIds,
+  }) async {
+    final uniqueIds = <String>{};
+    for (final raw in workIds) {
+      final trimmed = raw.trim();
+      if (trimmed.isNotEmpty) {
+        uniqueIds.add(trimmed);
+      }
+    }
+    if (uniqueIds.isEmpty) return 0;
+
+    final rows = uniqueIds
+        .map(
+          (String wid) => <String, dynamic>{
+            'area_id': areaId,
+            'work_id': wid,
+            'status': AnalysisStatus.queued.value,
+            'error_message': null,
+          },
+        )
+        .toList();
+
+    await _client.from('paper_analyses').upsert(
+          rows,
+          onConflict: 'area_id,work_id',
+        );
+    return rows.length;
+  }
+
   // --- Included Papers & Deep Analysis ---
 
   Future<List<IncludedPaperItem>> listIncludedPapers(String areaId) async {
@@ -666,17 +699,21 @@ class SkimRepository {
   Future<Map<String, dynamic>> triggerPipeline({
     String mode = 'run-daily',
     String? areaId,
+    String? workId,
     int? lookbackDays,
     int? maxCandidates,
     double? autoDeclineThreshold,
     String? synthesisTarget,
     String? modelOverride,
   }) async {
+    final trimmedWorkId = workId?.trim();
     final trimmedTarget = synthesisTarget?.trim();
     final trimmedModelOverride = modelOverride?.trim();
     final body = <String, dynamic>{
       'mode': mode,
       if (areaId != null && areaId.trim().isNotEmpty) 'area_id': areaId.trim(),
+      if (trimmedWorkId != null && trimmedWorkId.isNotEmpty)
+        'work_id': trimmedWorkId,
       if (lookbackDays != null) 'lookback_days': lookbackDays,
       if (maxCandidates != null) 'max_candidates': maxCandidates,
       if (autoDeclineThreshold != null)

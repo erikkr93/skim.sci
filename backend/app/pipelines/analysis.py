@@ -112,6 +112,7 @@ def analyze_included_work(
     gemini: GeminiClient,
     cascade: FullTextCascade,
     settings: Settings,
+    model_override: str | None = None,
 ) -> dict[str, Any]:
     """Run full-text acquisition and deep Gemini analysis for one included paper in an area."""
     area_id = str(area["id"])
@@ -119,7 +120,12 @@ def analyze_included_work(
     llm_settings = _load_user_llm_settings(repo, area)
     llm_models = llm_settings["models"]
     llm_prompts = llm_settings["prompts"]
-    analysis_model_override = llm_models.get("analysis")
+    cleaned_override = (
+        model_override.strip()
+        if isinstance(model_override, str) and model_override.strip()
+        else None
+    )
+    analysis_model_override = cleaned_override or llm_models.get("analysis")
     effective_model = analysis_model_override or settings.gemini_analysis_model
 
     repo.upsert_paper_analysis(
@@ -259,6 +265,7 @@ def run_pending_analyses(
     area_id: str | None = None,
     work_id: str | None = None,
     limit: int = 20,
+    model_override: str | None = None,
 ) -> list[dict[str, Any]]:
     """Process included papers waiting for deep analysis (or force-analyze one work)."""
     pending = repo.list_included_pending_analysis(
@@ -290,7 +297,15 @@ def run_pending_analyses(
             )
             continue
 
-        result = analyze_included_work(area, work, repo, gemini, cascade, settings)
+        result = analyze_included_work(
+            area,
+            work,
+            repo,
+            gemini,
+            cascade,
+            settings,
+            model_override=model_override,
+        )
         results.append(result)
 
     return results
@@ -303,9 +318,15 @@ def backfill_missing_extraction_answers(
     settings: Settings,
     area_id: str | None = None,
     limit: int = 20,
+    model_override: str | None = None,
 ) -> list[dict[str, Any]]:
     """Populate newly added area extraction questions without re-running full paper analysis."""
     del settings  # reserved for future concurrency/model overrides
+    cleaned_override = (
+        model_override.strip()
+        if isinstance(model_override, str) and model_override.strip()
+        else None
+    )
     remaining = max(0, int(limit))
     if remaining == 0:
         return []
@@ -344,8 +365,9 @@ def backfill_missing_extraction_answers(
                 llm_models = llm_settings["models"]
                 llm_prompts = llm_settings["prompts"]
                 backfill_kwargs: dict[str, Any] = {}
-                if llm_models.get("analysis"):
-                    backfill_kwargs["model"] = llm_models["analysis"]
+                effective_backfill_model = cleaned_override or llm_models.get("analysis")
+                if effective_backfill_model:
+                    backfill_kwargs["model"] = effective_backfill_model
                 if llm_prompts:
                     backfill_kwargs["prompts"] = llm_prompts
                 fulltext = cascade.fetch(item_work, repo)

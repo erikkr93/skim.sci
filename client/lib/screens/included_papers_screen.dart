@@ -7,6 +7,7 @@ import '../models/skim_models.dart';
 import '../providers/skim_providers.dart';
 import '../theme/skim_theme.dart';
 import '../utils/csv_export.dart';
+import '../widgets/analysis_options_dialog.dart';
 import '../widgets/status_badges.dart';
 import 'paper_detail_screen.dart';
 
@@ -231,8 +232,13 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
           );
         }
 
-        final seedCount =
-            items.where((IncludedPaperItem item) => item.isPriority1).length;
+        final seedWorkIds = items
+            .where((IncludedPaperItem item) => item.isPriority1)
+            .map((IncludedPaperItem item) => item.workId)
+            .toList();
+        final allWorkIds =
+            items.map((IncludedPaperItem item) => item.workId).toList();
+        final seedCount = seedWorkIds.length;
         final p2Count = items.length - seedCount;
         final queuedCount = items
             .where(
@@ -251,6 +257,8 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
           seedCount: seedCount,
           priority2Count: p2Count,
           queuedCount: queuedCount,
+          seedWorkIds: seedWorkIds,
+          allWorkIds: allWorkIds,
           viewMode: _viewMode,
           priorityFilter: _priorityFilter,
           searchController: _searchController,
@@ -430,6 +438,8 @@ class _IncludedHeaderBar extends ConsumerStatefulWidget {
     required this.seedCount,
     required this.priority2Count,
     required this.queuedCount,
+    required this.seedWorkIds,
+    required this.allWorkIds,
     required this.viewMode,
     required this.priorityFilter,
     required this.searchController,
@@ -446,6 +456,8 @@ class _IncludedHeaderBar extends ConsumerStatefulWidget {
   final int seedCount;
   final int priority2Count;
   final int queuedCount;
+  final List<String> seedWorkIds;
+  final List<String> allWorkIds;
   final _IncludedViewMode viewMode;
   final _PriorityFilter priorityFilter;
   final TextEditingController searchController;
@@ -464,17 +476,50 @@ class _IncludedHeaderBarState extends ConsumerState<_IncludedHeaderBar> {
 
   Future<void> _analyzeNow() async {
     if (_triggering) return;
+    final options = await AnalysisOptionsDialog.show(
+      context,
+      areaName: widget.area.name,
+      queuedCount: widget.queuedCount,
+      seedCount: widget.seedCount,
+      totalCount: widget.totalCount,
+    );
+    if (options == null || !mounted) return;
+
     setState(() => _triggering = true);
     try {
-      await ref.read(skimRepositoryProvider).triggerPipeline(
-            mode: 'analyze',
-            areaId: widget.area.id,
-          );
+      final repo = ref.read(skimRepositoryProvider);
+      if (options.scope == AnalysisScopeOption.seedsOnly) {
+        await repo.queuePapersForReanalysis(
+          areaId: widget.area.id,
+          workIds: widget.seedWorkIds,
+        );
+      } else if (options.scope == AnalysisScopeOption.allIncluded) {
+        await repo.queuePapersForReanalysis(
+          areaId: widget.area.id,
+          workIds: widget.allWorkIds,
+        );
+      }
+      await repo.triggerPipeline(
+        mode: 'analyze',
+        areaId: widget.area.id,
+        modelOverride: options.modelOverride,
+      );
+      ref.invalidate(includedPapersProvider(widget.area.id));
       if (!mounted) return;
+      final scopeLabel = switch (options.scope) {
+        AnalysisScopeOption.seedsOnly => 'P1 Seeds',
+        AnalysisScopeOption.allIncluded => 'all included papers',
+        AnalysisScopeOption.singlePaper => 'selected paper',
+        AnalysisScopeOption.pendingOnly => 'queued & missing Q&A',
+      };
+      final modelLabel = options.modelOverride;
+      final details = modelLabel != null && modelLabel.isNotEmpty
+          ? '$scopeLabel · $modelLabel'
+          : scopeLabel;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            'Deep analysis triggered for "${widget.area.name}" — '
+            'Deep analysis triggered for "${widget.area.name}" ($details) — '
             'results will appear in ~1–2 minutes.',
           ),
         ),

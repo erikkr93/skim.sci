@@ -128,6 +128,21 @@ Deno.serve(async (req: Request): Promise<Response> => {
     }
   }
 
+  let workId: string | null = null;
+  if (
+    payload.work_id !== undefined &&
+    payload.work_id !== null &&
+    payload.work_id !== ""
+  ) {
+    if (
+      typeof payload.work_id !== "string" ||
+      !UUID_REGEX.test(payload.work_id.trim())
+    ) {
+      return jsonResponse({ ok: false, error: "Invalid work_id UUID" }, 400);
+    }
+    workId = payload.work_id.trim();
+  }
+
   let lookbackDays: number | null = null;
   if (
     payload.lookback_days !== undefined &&
@@ -265,8 +280,11 @@ Deno.serve(async (req: Request): Promise<Response> => {
     `https://api.github.com/repos/${repo}/actions/workflows/${workflowFile}/dispatches`;
   const supportsLookback = modeRaw !== "analyze" && modeRaw !== "synthesize";
   const supportsSynthesisTarget = modeRaw === "synthesize";
+  const supportsWorkId = modeRaw === "analyze";
   const supportsModelOverride =
-    modeRaw === "synthesize" || modeRaw === "analyze";
+    modeRaw === "synthesize" ||
+    modeRaw === "analyze" ||
+    modeRaw === "run-daily";
   const inputs: Record<string, string> = {
     mode: modeRaw,
     area_id: areaId ?? "",
@@ -283,6 +301,9 @@ Deno.serve(async (req: Request): Promise<Response> => {
         ? String(autoDeclineThreshold)
         : "",
   };
+  if (supportsWorkId && workId !== null) {
+    inputs.work_id = workId;
+  }
   if (supportsSynthesisTarget && synthesisTarget !== null) {
     inputs.synthesis_target = synthesisTarget;
   }
@@ -326,6 +347,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
     ok: true,
     mode: modeRaw,
     area_id: areaId,
+    work_id: supportsWorkId ? workId : null,
     lookback_days: supportsLookback ? lookbackDays : null,
     max_candidates: supportsLookback ? maxCandidates : null,
     auto_decline_threshold: supportsLookback ? autoDeclineThreshold : null,

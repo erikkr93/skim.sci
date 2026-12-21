@@ -2,9 +2,9 @@
 
 Usage:
     python -m app.cli scan [--area-id ID] [--lookback-days N]
-    python -m app.cli analyze [--area-id ID] [--work-id ID] [--limit N]
+    python -m app.cli analyze [--area-id ID] [--work-id ID] [--limit N] [--model MODEL]
     python -m app.cli synthesize [--area-id ID] [--target all|insights|frontier] [--model MODEL]
-    python -m app.cli run-daily [--area-id ID] [--lookback-days N] [--limit N]
+    python -m app.cli run-daily [--area-id ID] [--lookback-days N] [--limit N] [--model MODEL]
 """
 
 from __future__ import annotations
@@ -71,6 +71,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=20,
         help="Maximum number of included papers to analyze.",
     )
+    analyze_parser.add_argument(
+        "--model",
+        default=None,
+        help="Optional Gemini model override for deep analysis and extraction backfill.",
+    )
 
     synthesize_parser = subparsers.add_parser(
         "synthesize",
@@ -121,6 +126,11 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=20,
         help="Maximum number of included papers to analyze.",
+    )
+    daily_parser.add_argument(
+        "--model",
+        default=None,
+        help="Optional Gemini model override for deep analysis and extraction backfill.",
     )
 
     return parser
@@ -190,6 +200,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 area_id=args.area_id,
                 work_id=args.work_id,
                 limit=args.limit,
+                model_override=args.model,
             )
             completed = sum(1 for r in results if r.get("status") == "completed")
             failed = sum(1 for r in results if r.get("status") == "failed")
@@ -200,6 +211,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 settings=settings,
                 area_id=args.area_id,
                 limit=args.limit,
+                model_override=args.model,
             )
             backfill_completed = sum(
                 1 for r in backfill_results if r.get("status") == "completed"
@@ -256,6 +268,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 settings=settings,
                 area_id=args.area_id,
                 limit=args.limit,
+                model_override=args.model,
             )
             completed = sum(1 for r in results if r.get("status") == "completed")
             failed = sum(1 for r in results if r.get("status") == "failed")
@@ -266,6 +279,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 settings=settings,
                 area_id=args.area_id,
                 limit=args.limit,
+                model_override=args.model,
             )
             backfill_completed = sum(
                 1 for r in backfill_results if r.get("status") == "completed"

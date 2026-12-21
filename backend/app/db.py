@@ -442,7 +442,7 @@ class SkimRepository:
         """Return included area candidates needing deep analysis."""
         query = (
             self.client.table("area_candidates")
-            .select("area_id, work_id, scientific_areas(*), works(*)")
+            .select("area_id, work_id, priority, is_seed, scientific_areas(*), works(*)")
             .eq("decision", "included")
         )
         if area_id is not None:
@@ -451,6 +451,9 @@ class SkimRepository:
             query = query.eq("work_id", force_work_id)
         resp = query.execute()
         candidates = list(resp.data or [])
+        candidates.sort(
+            key=lambda row: 0 if (row.get("priority") == 1 or bool(row.get("is_seed"))) else 1
+        )
 
         completed_pairs: set[tuple[str, str]] = set()
         if force_work_id is None and candidates:

@@ -261,6 +261,9 @@ class FakeGemini:
         fulltext: FullTextResult,
         missing_questions: list[dict[str, Any]],
         analysis_summary: str | None = None,
+        *,
+        model: str | None = None,
+        prompts: dict[str, str] | None = None,
     ) -> BackfillAnswersOutput:
         self.backfill_calls.append(
             {
@@ -270,6 +273,8 @@ class FakeGemini:
                 "fulltext": fulltext,
                 "missing_questions": missing_questions,
                 "analysis_summary": analysis_summary,
+                "model": model,
+                "prompts": prompts,
             }
         )
         if str(work.get("id")) in self.raise_on_backfill_work_ids:
@@ -873,3 +878,78 @@ def test_backfill_missing_extraction_answers_filters_and_isolates_errors() -> No
     assert gemini.backfill_calls[0]["analysis_summary"] == "Prior summary text."
     assert len(repo.saved_question_answers) == 1
     assert [a.question_id for a in repo.saved_question_answers[0][2]] == ["eq-new"]
+
+
+def test_analysis_model_override_precedence_and_cli_flags() -> None:
+    repo = FakeRepo()
+    repo.areas = {
+        "area-1": {
+            "id": "area-1",
+            "user_id": "u-1",
+            "name": "Bio",
+            "description": "Biology",
+        }
+    }
+    repo.get_user_llm_settings = lambda _uid: {  # type: ignore[attr-defined]
+        "models": {"analysis": "gemini-3.5-flash"},
+        "prompts": {},
+    }
+    work = {"id": "w-1", "title": "Seed Paper", "abstract": "Findings.", "embedding": [0.1, 0.2]}
+    repo.pending_items = [
+        {"area_id": "area-1", "work_id": "w-1", "area": repo.areas["area-1"], "work": work}
+    ]
+    repo.missing_extraction_items = [
+        {
+            "area_id": "area-1",
+            "work_id": "w-1",
+            "area": repo.areas["area-1"],
+            "work": work,
+            "missing_questions": [{"id": "eq-1", "label": "Methods", "question_text": "Methods?"}],
+        }
+    ]
+    gemini = FakeGemini(
+        backfill_output=BackfillAnswersOutput(
+            question_answers=[
+                PaperQuestionAnswerOutput(
+                    question_id="eq-1",
+                    answer_text="Diffusion model.",
+                    confidence="high",
+                )
+            ]
+        )
+    )
+    cascade = FullTextCascade([StubProvider("miss", result=None)])
+    settings = _make_settings(gemini_analysis_model="gemini-3.5-flash-lite")
+
+    results = run_pending_analyses(
+        repo,
+        gemini,
+        cascade,
+        settings,
+        area_id="area-1",
+        model_override="gemini-4-carbon",
+    )
+    assert results[0]["status"] == "completed"
+    assert gemini.analyze_calls[0]["model"] == "gemini-4-carbon"
+    assert repo.analysis_upserts[-1][2]["model_used"] == "gemini-4-carbon"
+
+    backfill_results = backfill_missing_extraction_answers(
+        repo,
+        gemini,
+        cascade,
+        settings,
+        area_id="area-1",
+        model_override="gemini-4-neon",
+    )
+    assert backfill_results[0]["status"] == "completed"
+    assert gemini.backfill_calls[0]["model"] == "gemini-4-neon"
+
+    parser = _build_parser()
+    parsed_analyze = parser.parse_args(["analyze", "--work-id", "w-1", "--model", "gemini-4-carbon"])
+    assert parsed_analyze.command == "analyze"
+    assert parsed_analyze.work_id == "w-1"
+    assert parsed_analyze.model == "gemini-4-carbon"
+
+    parsed_daily = parser.parse_args(["run-daily", "--model", "gemini-4-neon"])
+    assert parsed_daily.command == "run-daily"
+    assert parsed_daily.model == "gemini-4-neon"

@@ -36,7 +36,11 @@ on:
         required: false
         type: string
       model_override:
-        description: Optional Gemini model override for synthesize runs
+        description: Optional Gemini model override for synthesize, analyze, or run-daily runs
+        required: false
+        type: string
+      work_id:
+        description: Optional single work UUID to force-analyze when mode is analyze
         required: false
         type: string
 
@@ -78,6 +82,7 @@ jobs:
           INPUT_AUTO_DECLINE_THRESHOLD: ${{ inputs.auto_decline_threshold }}
           INPUT_SYNTHESIS_TARGET: ${{ inputs.synthesis_target }}
           INPUT_MODEL_OVERRIDE: ${{ inputs.model_override }}
+          INPUT_WORK_ID: ${{ inputs.work_id }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -123,13 +128,16 @@ jobs:
             args+=(--auto-decline-threshold "${INPUT_AUTO_DECLINE_THRESHOLD}")
           fi
 
-          if [ "${SCAN_MODE}" = "synthesize" ]; then
-            if [ -n "${INPUT_SYNTHESIS_TARGET:-}" ]; then
-              args+=(--target "${INPUT_SYNTHESIS_TARGET}")
-            fi
-            if [ -n "${INPUT_MODEL_OVERRIDE:-}" ]; then
-              args+=(--model "${INPUT_MODEL_OVERRIDE}")
-            fi
+          if [ "${SCAN_MODE}" = "analyze" ] && [ -n "${INPUT_WORK_ID:-}" ]; then
+            args+=(--work-id "${INPUT_WORK_ID}")
+          fi
+
+          if [ "${SCAN_MODE}" = "synthesize" ] && [ -n "${INPUT_SYNTHESIS_TARGET:-}" ]; then
+            args+=(--target "${INPUT_SYNTHESIS_TARGET}")
+          fi
+
+          if [ -n "${INPUT_MODEL_OVERRIDE:-}" ] && { [ "${SCAN_MODE}" = "synthesize" ] || [ "${SCAN_MODE}" = "analyze" ] || [ "${SCAN_MODE}" = "run-daily" ]; }; then
+            args+=(--model "${INPUT_MODEL_OVERRIDE}")
           fi
 
           python -m app.cli "${args[@]}"

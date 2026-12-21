@@ -9,6 +9,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../models/skim_models.dart';
 import '../providers/skim_providers.dart';
 import '../theme/skim_theme.dart';
+import '../widgets/analysis_options_dialog.dart';
 import '../widgets/status_badges.dart';
 
 String _formatAcademicCitation(Work? work) {
@@ -126,6 +127,7 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
   bool _uploadingPdf = false;
   bool _togglingPriority = false;
   bool _returningToTriage = false;
+  bool _triggeringAnalysis = false;
   int? _priorityOverride;
 
   @override
@@ -236,6 +238,65 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Could not open $uri')),
       );
+    }
+  }
+
+  Future<void> _analyzeThisPaper() async {
+    if (_triggeringAnalysis) return;
+    final areas = ref.read(areasProvider).valueOrNull ?? const <ScientificArea>[];
+    var areaName = 'Current area';
+    for (final a in areas) {
+      if (a.id == widget.item.areaId) {
+        areaName = a.name;
+        break;
+      }
+    }
+    final paperTitle = widget.item.work?.title.trim();
+    final options = await AnalysisOptionsDialog.show(
+      context,
+      areaName: areaName,
+      singlePaperTitle: (paperTitle != null && paperTitle.isNotEmpty)
+          ? paperTitle
+          : 'Selected paper',
+    );
+    if (options == null || !mounted) return;
+
+    setState(() => _triggeringAnalysis = true);
+    try {
+      final repo = ref.read(skimRepositoryProvider);
+      await repo.queuePapersForReanalysis(
+        areaId: widget.item.areaId,
+        workIds: <String>[widget.item.workId],
+      );
+      await repo.triggerPipeline(
+        mode: 'analyze',
+        areaId: widget.item.areaId,
+        workId: widget.item.workId,
+        modelOverride: options.modelOverride,
+      );
+      ref.invalidate(includedPapersProvider(widget.item.areaId));
+      if (!mounted) return;
+      final modelLabel = options.modelOverride;
+      final suffix = modelLabel != null && modelLabel.isNotEmpty
+          ? ' ($modelLabel)'
+          : '';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Analysis triggered for this paper$suffix — '
+            'results will appear in ~1–2 minutes.',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not trigger analysis: $e')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _triggeringAnalysis = false);
+      }
     }
   }
 
@@ -415,6 +476,13 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                             : skimColors.info,
                         compact: false,
                       ),
+                    if (modelUsed != null && modelUsed.trim().isNotEmpty)
+                      StatusPill(
+                        label: modelUsed.trim(),
+                        color: skimColors.frontier,
+                        icon: Icons.auto_awesome_outlined,
+                        compact: false,
+                      ),
                   ],
                 ),
                 const SizedBox(height: 14),
@@ -514,6 +582,23 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                         icon: const Icon(Icons.link_rounded, size: 18),
                         label: Text(copyableId.buttonLabel),
                       ),
+                    OutlinedButton.icon(
+                      onPressed: _triggeringAnalysis ? null : _analyzeThisPaper,
+                      icon: _triggeringAnalysis
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.auto_awesome_outlined, size: 18),
+                      label: Text(
+                        _triggeringAnalysis
+                            ? 'Triggering...'
+                            : (analysis?.status == AnalysisStatus.completed
+                                ? 'Re-analyze'
+                                : 'Analyze now'),
+                      ),
+                    ),
                     OutlinedButton.icon(
                       onPressed: _uploadingPdf ? null : _attachPdf,
                       icon: _uploadingPdf
