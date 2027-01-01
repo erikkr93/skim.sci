@@ -1,9 +1,8 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:file_picker/file_picker.dart';
-
 import '../models/skim_models.dart';
+import 'csv_saver.dart';
 
 /// Escapes a single CSV field according to RFC 4180.
 String escapeCsvField(String value) {
@@ -78,11 +77,8 @@ Future<String?> exportExtractionCsv({
   required String fileName,
   required String csvContent,
 }) {
-  return FilePicker.platform.saveFile(
-    dialogTitle: 'Export extraction table as CSV',
+  return saveCsvBytes(
     fileName: fileName,
-    type: FileType.custom,
-    allowedExtensions: const <String>['csv'],
     bytes: Uint8List.fromList(utf8.encode(csvContent)),
   );
 }

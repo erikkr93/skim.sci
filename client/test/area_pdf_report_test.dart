@@ -643,5 +643,285 @@ void main() {
       expect(bytes.length, greaterThan(1000));
       expect(ascii.decode(bytes.sublist(0, 5)), '%PDF-');
     });
+
+    test('splitPdfSafeChunks breaks long prose at sentence/word boundaries', () {
+      final sentence =
+          'Horizontal gene transfer reshapes microbial evolution across ecological niches. ';
+      final longText = List<String>.filled(30, sentence).join();
+      final chunks = splitPdfSafeChunks(longText, maxChars: 400);
+      expect(chunks.length, greaterThan(4));
+      for (final chunk in chunks) {
+        expect(chunk.length, lessThanOrEqualTo(400));
+        expect(chunk, isNotEmpty);
+      }
+
+      // Single giant token with no spaces still splits cleanly at maxChars.
+      final unbroken = 'x' * 1100;
+      final unbrokenChunks = splitPdfSafeChunks(unbroken, maxChars: 400);
+      expect(unbrokenChunks, hasLength(3));
+      expect(unbrokenChunks[0].length, 400);
+      expect(unbrokenChunks[1].length, 400);
+      expect(unbrokenChunks[2].length, 300);
+    });
+
+    test(
+        'handles large multi-page corpus (90 papers, 12k-char monograph, 40 boundaries, 20 evidence rows) without hanging or overflowing',
+        () async {
+      final now = DateTime.utc(2027, 1, 1, 18, 0);
+      final area = ScientificArea(
+        id: 'area_large',
+        userId: 'user_1',
+        name: 'Modelling of horizontal gene transfer',
+        description:
+            'Mathematical, ecological, and phylogenetic modelling of horizontal gene transfer (HGT) across bacterial populations and plasmids. ' *
+                6,
+        queryConfig: const <String, dynamic>{'question_horizon': 'project'},
+        lastSynthesizedAt: now,
+        createdAt: now,
+        updatedAt: now,
+      );
+
+      final papers = <IncludedPaperItem>[
+        for (var i = 0; i < 90; i++)
+          _makePaper(
+            id: '00000000-0000-4000-8000-${i.toString().padLeft(12, '0')}',
+            title:
+                'HGT Model Study #$i: Plasmid Persistence, Conjugation Rates & Selection Trade-offs',
+            authors: <String>['Author$i One', 'Author$i Two', 'Author$i Three'],
+            year: 2018 + (i % 9),
+            priority: i < 12 ? 1 : 2,
+            doi: '10.1000/hgt.$i',
+            venue: 'Journal of Theoretical Biology',
+          ),
+      ];
+
+      final synthQuestions = <AreaSynthesisQuestion>[
+        AreaSynthesisQuestion(
+          id: 'sq1',
+          areaId: area.id,
+          key: 'area_regimes_core',
+          questionText: 'Core Paradigm & Defining Regimes',
+          isDefault: true,
+          displayOrder: 1,
+          createdAt: now,
+          updatedAt: now,
+        ),
+        AreaSynthesisQuestion(
+          id: 'sq2',
+          areaId: area.id,
+          key: 'mechanisms_consensus_arc',
+          questionText: 'Established Mechanisms & Dead-Zone Length Test',
+          isDefault: true,
+          displayOrder: 2,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      ];
+
+      final giantUnbrokenParagraph = List<String>.generate(
+        22,
+        (int i) =>
+            'Across regime $i, conjugation rate thresholds interact non-linearly with fitness costs and plasmid copy number dynamics [${papers[i].workId}] so equilibrium persistence depends jointly on immigration, segregation loss, and compensatory mutations.',
+      ).join(' ');
+      expect(giantUnbrokenParagraph.length, greaterThan(3000));
+
+      final bulletBlock = List<String>.generate(
+        40,
+        (int i) =>
+            '- **Finding ${i + 1}:** Parameter regime $i shifts coexistence boundary under spatial structuring [${papers[i].workId}, ${papers[(i + 1) % papers.length].workId}] — verified across deterministic ODE and stochastic individual-based simulations.',
+      ).join('\n');
+
+      final longSection1 =
+          '### Core Regimes\n$giantUnbrokenParagraph\n\n### Detailed Synthesis\n$bulletBlock';
+      expect(longSection1.length, greaterThan(12000));
+
+      // ~750pt dead-zone length section (multiple paragraphs that previously
+      // fell between usable page height and full page height).
+      final deadZoneSection = List<String>.generate(
+        10,
+        (int i) =>
+            'Paragraph $i: Spatial meta-population coupling shifts plasmid persistence thresholds across heterogeneous niches [${papers[i].workId}], creating transient bistability before compensatory adaptation stabilizes carriage.',
+      ).join('\n\n');
+
+      final synthAnswers = <String, AreaSynthesisAnswer>{
+        'sq1': AreaSynthesisAnswer(
+          id: 'sa1',
+          areaId: area.id,
+          questionId: 'sq1',
+          answerMarkdown: longSection1,
+          citedWorkIds: <String>[for (final p in papers.take(20)) p.workId],
+          seedCount: 12,
+          priority2Count: 78,
+          modelUsed: 'gemini-4-neon',
+          generatedAt: now,
+        ),
+        'sq2': AreaSynthesisAnswer(
+          id: 'sa2',
+          areaId: area.id,
+          questionId: 'sq2',
+          answerMarkdown: deadZoneSection,
+          citedWorkIds: <String>[for (final p in papers.take(10)) p.workId],
+          seedCount: 12,
+          priority2Count: 78,
+          modelUsed: 'gemini-4-neon',
+          generatedAt: now,
+        ),
+      };
+
+      final activeQuestions = <ScientificQuestion>[
+        for (var i = 0; i < 15; i++)
+          ScientificQuestion(
+            id: 'q_$i',
+            areaId: area.id,
+            questionText:
+                'Frontier Question $i: Does spatial niche heterogeneity expand plasmid coexistence boundaries beyond mean-field predictions?',
+            rationale:
+                'Synthesizes analytical ODE stability limits with stochastic biofilm simulations.',
+            status: QuestionStatus.active,
+            momentumScore: 0.4 + (i % 6) * 0.1,
+            archetype: i.isEven
+                ? QuestionArchetype.paretoBridge
+                : QuestionArchetype.foundationalGap,
+            tierProfile: i.isEven
+                ? QuestionTierProfile.t1T2Bridge
+                : QuestionTierProfile.t1Core,
+            impactScore: 1 + (i % 5),
+            feasibilityScore: 1 + ((i * 2) % 5),
+            unlockSummary: 'Unlocks predictive antibiotic resistance risk maps.',
+            firstWedge: 'Compare 2-patch ODE against lattice ABM at fixed cost.',
+            isPinned: i < 2,
+            bridgeRecipe: i == 0
+                ? const BridgeRecipe(
+                    t1Chassis: 'Two-patch plasmid conjugation ODE',
+                    t2Intrusion: 'Ecological metacommunity percolation bounds',
+                    droppedLeap: 'Assumes homogeneous spatial mixing',
+                  )
+                : null,
+            createdAt: now,
+            updatedAt: now,
+            evidence: i == 0
+                ? <QuestionEvidenceItem>[
+                    for (var e = 0; e < 20; e++)
+                      QuestionEvidenceItem(
+                        id: 'ev_$e',
+                        questionId: 'q_0',
+                        areaId: area.id,
+                        workId: papers[e].workId,
+                        evidenceRole: EvidenceRole.supports,
+                        findingNote:
+                            'Evidence item $e demonstrating spatial rescue effect under episodic antibiotic selection with quantitative threshold bounds.',
+                        createdAt: now,
+                        updatedAt: now,
+                        work: papers[e].work,
+                        corpusTier: e < 6
+                            ? CorpusTier.coreAnchor
+                            : CorpusTier.peripheralBridging,
+                      ),
+                  ]
+                : const <QuestionEvidenceItem>[],
+            parentEdges: i > 0
+                ? <QuestionLineageEdge>[
+                    QuestionLineageEdge(
+                      id: 'edge_$i',
+                      areaId: area.id,
+                      parentQuestionId: 'q_${i - 1}',
+                      childQuestionId: 'q_$i',
+                      relationType: LineageRelationType.branchedInto,
+                      rationale: 'Refined mechanism hypothesis $i',
+                      createdAt: now,
+                    ),
+                  ]
+                : const <QuestionLineageEdge>[],
+          ),
+      ];
+
+      final retiredQuestions = <ScientificQuestion>[
+        for (var i = 0; i < 12; i++)
+          ScientificQuestion(
+            id: 'h_$i',
+            areaId: area.id,
+            questionText: 'Retired or dismissed hypothesis #$i on neutral drift.',
+            status: i.isEven ? QuestionStatus.dismissed : QuestionStatus.resolved,
+            boundaryReason: i.isEven ? 'Out of empirical modelling scope.' : null,
+            createdAt: now,
+            updatedAt: now,
+          ),
+      ];
+
+      final excluded = <AreaCandidate>[
+        for (var i = 0; i < 40; i++)
+          AreaCandidate(
+            id: 'exc_$i',
+            areaId: area.id,
+            workId: '99999999-0000-4000-8000-${i.toString().padLeft(12, '0')}',
+            decision: CandidateDecision.excluded,
+            excludeReason: 'off-topic experimental assay #$i',
+            discoveredAt: now,
+            decidedAt: now,
+            work: Work(
+              id: '99999999-0000-4000-8000-${i.toString().padLeft(12, '0')}',
+              title: 'Excluded Clinical Cohort Study #$i',
+              publishedAt: DateTime.utc(2024, 1, 1),
+              createdAt: now,
+              updatedAt: now,
+            ),
+          ),
+      ];
+
+      final eqs = <AreaExtractionQuestion>[
+        for (var i = 0; i < 4; i++)
+          AreaExtractionQuestion(
+            id: 'eq_$i',
+            areaId: area.id,
+            key: 'col_$i',
+            label: 'Extraction Col $i',
+            questionText: 'What value for column $i?',
+            displayOrder: i + 1,
+            createdAt: now,
+            updatedAt: now,
+          ),
+      ];
+
+      final eqAnswers = <PaperQuestionAnswer>[
+        for (final p in papers)
+          for (final eq in eqs)
+            PaperQuestionAnswer(
+              id: 'pqa_${p.workId}_${eq.id}',
+              areaId: area.id,
+              workId: p.workId,
+              questionId: eq.id,
+              answerText:
+                  'Structured extraction answer for ${p.work?.title} on ${eq.label}.',
+              updatedAt: now,
+            ),
+      ];
+
+      for (final format in PdfDossierPageFormat.values) {
+        final bytes = await buildAreaPdfReport(
+          area: area,
+          options: PdfDossierOptions(
+            pageFormat: format,
+            includeAreaDecomposition: true,
+            includeParetoAndFrontier: true,
+            includeGenealogyAndBoundaries: true,
+            includeExtractionMatrix: true,
+          ),
+          synthesisQuestions: synthQuestions,
+          synthesisAnswers: synthAnswers,
+          frontierQuestions: <ScientificQuestion>[
+            ...activeQuestions,
+            ...retiredQuestions,
+          ],
+          includedPapers: papers,
+          excludedBoundaries: excluded,
+          extractionQuestions: eqs,
+          paperQuestionAnswers: eqAnswers,
+          generatedAt: now,
+        );
+
+        expect(bytes.length, greaterThan(15000));
+        expect(ascii.decode(bytes.sublist(0, 5)), '%PDF-');
+      }
+    });
   });
 }

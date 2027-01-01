@@ -1,13 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
-import 'package:printing/printing.dart';
 
 import '../models/llm_defaults.dart';
 import '../models/skim_models.dart';
 import '../providers/skim_providers.dart';
 import '../theme/skim_theme.dart';
 import '../utils/area_pdf_report.dart';
+import '../utils/pdf_dossier_delivery.dart';
 import '../widgets/area_grounded_chat_pane.dart';
 import '../widgets/area_questions_dialog.dart';
 import '../widgets/pdf_export_options_dialog.dart';
@@ -347,9 +347,13 @@ class _SynthesisOverviewPaneState
 
     setState(() => _isExportingPdf = true);
     try {
+      // Yield a frame so the dialog closes and the Exporting... spinner paints
+      // on Web before synchronous vector PDF layout begins.
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+
       Future<T> safeRead<T>(Future<T> future, T fallback) async {
         try {
-          return await future;
+          return await future.timeout(const Duration(seconds: 15));
         } catch (_) {
           return fallback;
         }
@@ -411,16 +415,15 @@ class _SynthesisOverviewPaneState
       );
       final filename = buildAreaDossierFilename(widget.area.name);
 
-      if (opts.action == PdfDossierAction.preview) {
-        await Printing.layoutPdf(
-          name: filename,
-          format: opts.pageFormat.pdfPageFormat,
-          onLayout: (_) async => pdfBytes,
-        );
-      } else {
-        await Printing.sharePdf(
-          bytes: pdfBytes,
-          filename: filename,
+      final statusMsg = await deliverPdfDossier(
+        bytes: pdfBytes,
+        filename: filename,
+        action: opts.action,
+        pageFormat: opts.pageFormat.pdfPageFormat,
+      );
+      if (mounted && statusMsg.isNotEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(statusMsg)),
         );
       }
     } catch (e) {

@@ -11,6 +11,7 @@ analyzer:
     - build/**
     - windows/**
     - android/**
+    - web/**
 
 linter:
   rules:

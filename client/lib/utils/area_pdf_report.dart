@@ -258,6 +258,44 @@ String _truncate(String value, int maxLength) {
   return '${clean.substring(0, math.max(0, maxLength - 3))}...';
 }
 
+/// Splits long prose into page-safe chunks at sentence, clause, or word
+/// boundaries so no single non-spanning PDF widget can exceed page height.
+List<String> splitPdfSafeChunks(String text, {int maxChars = 750}) {
+  final clean = text.trim();
+  if (clean.isEmpty) return const <String>[];
+  if (clean.length <= maxChars) return <String>[clean];
+
+  final chunks = <String>[];
+  var remaining = clean;
+  final minBreak = (maxChars * 0.4).round();
+  while (remaining.length > maxChars) {
+    final slice = remaining.substring(0, maxChars);
+    var breakAt = slice.lastIndexOf('. ');
+    if (breakAt >= minBreak) {
+      breakAt += 1; // keep period with preceding chunk
+    } else {
+      breakAt = slice.lastIndexOf('; ');
+      if (breakAt >= minBreak) {
+        breakAt += 1;
+      } else {
+        breakAt = slice.lastIndexOf(' ');
+        if (breakAt < minBreak) {
+          breakAt = maxChars;
+        }
+      }
+    }
+    final part = remaining.substring(0, breakAt).trim();
+    if (part.isNotEmpty) {
+      chunks.add(part);
+    }
+    remaining = remaining.substring(breakAt).trimLeft();
+  }
+  if (remaining.isNotEmpty) {
+    chunks.add(remaining);
+  }
+  return chunks;
+}
+
 /// Generates a 100% client-side vector PDF dossier for a research area.
 Future<Uint8List> buildAreaPdfReport({
   required ScientificArea area,
@@ -416,8 +454,8 @@ Future<Uint8List> buildAreaPdfReport({
             : 'C${++customIndex}';
         final title = canonMeta?.shortTitle ?? q.questionText;
         final ans = synthesisAnswers[q.id];
-        contentWidgets.add(
-          _buildMonographSection(
+        contentWidgets.addAll(
+          _buildMonographSectionWidgets(
             badge: badge,
             title: title,
             fullQuestionText: canonMeta != null ? q.questionText : null,
@@ -473,8 +511,8 @@ Future<Uint8List> buildAreaPdfReport({
       for (var i = 0; i < activeQuestions.length; i++) {
         final q = activeQuestions[i];
         final label = questionLabelById[q.id] ?? 'Q${i + 1}';
-        contentWidgets.add(
-          _buildFrontierQuestionCard(
+        contentWidgets.addAll(
+          _buildFrontierQuestionWidgets(
             label: label,
             question: q,
             citationMapper: citationMapper,
@@ -498,8 +536,8 @@ Future<Uint8List> buildAreaPdfReport({
             'Question evolution edges, retired or dismissed hypotheses, and manually excluded scope boundaries.',
       ),
     );
-    contentWidgets.add(
-      _buildGenealogyAndBoundariesSection(
+    contentWidgets.addAll(
+      _buildGenealogyAndBoundariesWidgets(
         allQuestions: flaggedQuestions,
         retiredQuestions: retiredQuestions,
         excludedBoundaries: excludedBoundaries,
@@ -521,8 +559,8 @@ Future<Uint8List> buildAreaPdfReport({
             'Structured extraction answers across included Core Anchor (T1) and Bridging (T2) papers.',
       ),
     );
-    contentWidgets.add(
-      _buildExtractionMatrix(
+    contentWidgets.addAll(
+      _buildExtractionMatrixWidgets(
         includedPapers: includedPapers,
         extractionQuestions: extractionQuestions,
         paperQuestionAnswers: paperQuestionAnswers,
@@ -550,8 +588,8 @@ Future<Uint8List> buildAreaPdfReport({
             'Sequential numeric index tagged by corpus tier with clickable DOI / arXiv / source links.',
       ),
     );
-    contentWidgets.add(
-      _buildBibliography(
+    contentWidgets.addAll(
+      _buildBibliographyWidgets(
         orderedWorkIds: citationMapper.orderedWorkIds,
         paperById: paperById,
         excludedByWorkId: excludedByWorkId,
@@ -691,7 +729,7 @@ pw.Widget _buildCoverBanner({
         if (area.description.trim().isNotEmpty) ...<pw.Widget>[
           pw.SizedBox(height: 6),
           pw.Text(
-            sanitizePdfText(area.description.trim()),
+            sanitizePdfText(_truncate(area.description.trim(), 550)),
             style: const pw.TextStyle(
               fontSize: 9,
               lineSpacing: 2.2,
@@ -838,7 +876,7 @@ pw.Widget _buildMutedNotice(String message) {
   );
 }
 
-pw.Widget _buildMonographSection({
+List<pw.Widget> _buildMonographSectionWidgets({
   required String badge,
   required String title,
   String? fullQuestionText,
@@ -864,101 +902,145 @@ pw.Widget _buildMonographSection({
     extraCitationNumbers.sort();
   }
 
-  return pw.Container(
-    padding: const pw.EdgeInsets.all(10),
-    decoration: pw.BoxDecoration(
-      color: PdfColors.white,
-      borderRadius: pw.BorderRadius.circular(5),
-      border: pw.Border.all(color: _kLightBorder, width: 0.8),
-    ),
-    child: pw.Column(
-      crossAxisAlignment: pw.CrossAxisAlignment.start,
-      children: <pw.Widget>[
-        pw.Row(
-          crossAxisAlignment: pw.CrossAxisAlignment.center,
-          children: <pw.Widget>[
-            pw.Container(
-              padding: const pw.EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-              decoration: pw.BoxDecoration(
-                color: _kAccentTeal,
-                borderRadius: pw.BorderRadius.circular(3),
-              ),
-              child: pw.Text(
-                sanitizePdfText(badge),
-                style: pw.TextStyle(
-                  font: monoFont,
-                  fontSize: 8,
-                  fontWeight: pw.FontWeight.bold,
-                  color: PdfColors.white,
+  final safeTitle = _truncate(title, 180);
+  final safeFullQ = fullQuestionText != null
+      ? _truncate(fullQuestionText.trim(), 240)
+      : null;
+
+  final widgets = <pw.Widget>[
+    pw.Container(
+      padding: const pw.EdgeInsets.fromLTRB(9, 8, 9, 6),
+      decoration: const pw.BoxDecoration(
+        color: _kPanelBg,
+        border: pw.Border(
+          left: pw.BorderSide(color: _kAccentTeal, width: 3.0),
+          top: pw.BorderSide(color: _kLightBorder, width: 0.7),
+          right: pw.BorderSide(color: _kLightBorder, width: 0.7),
+          bottom: pw.BorderSide(color: _kLightBorder, width: 0.5),
+        ),
+      ),
+      child: pw.Column(
+        crossAxisAlignment: pw.CrossAxisAlignment.start,
+        children: <pw.Widget>[
+          pw.Row(
+            crossAxisAlignment: pw.CrossAxisAlignment.center,
+            children: <pw.Widget>[
+              pw.Container(
+                padding:
+                    const pw.EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: pw.BoxDecoration(
+                  color: _kAccentTeal,
+                  borderRadius: pw.BorderRadius.circular(3),
+                ),
+                child: pw.Text(
+                  sanitizePdfText(badge),
+                  style: pw.TextStyle(
+                    font: monoFont,
+                    fontSize: 8,
+                    fontWeight: pw.FontWeight.bold,
+                    color: PdfColors.white,
+                  ),
                 ),
               ),
-            ),
-            pw.SizedBox(width: 7),
-            pw.Expanded(
-              child: pw.Text(
-                sanitizePdfText(title),
-                style: pw.TextStyle(
-                  fontSize: 10.5,
-                  fontWeight: pw.FontWeight.bold,
-                  color: _kInk,
+              pw.SizedBox(width: 7),
+              pw.Expanded(
+                child: pw.Text(
+                  sanitizePdfText(safeTitle),
+                  style: pw.TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: pw.FontWeight.bold,
+                    color: _kInk,
+                  ),
                 ),
+              ),
+            ],
+          ),
+          if (safeFullQ != null &&
+              safeFullQ != title.trim()) ...<pw.Widget>[
+            pw.SizedBox(height: 2),
+            pw.Text(
+              sanitizePdfText(safeFullQ),
+              style: pw.TextStyle(
+                fontSize: 7.4,
+                color: _kMuted,
+                fontStyle: pw.FontStyle.italic,
               ),
             ),
           ],
-        ),
-        if (fullQuestionText != null &&
-            fullQuestionText.trim() != title.trim()) ...<pw.Widget>[
-          pw.SizedBox(height: 2),
-          pw.Text(
-            sanitizePdfText(fullQuestionText.trim()),
-            style: pw.TextStyle(
-              fontSize: 7.4,
-              color: _kMuted,
-              fontStyle: pw.FontStyle.italic,
+          if (answer != null) ...<pw.Widget>[
+            pw.SizedBox(height: 3.5),
+            pw.Text(
+              sanitizePdfText(
+                'T1 Core Anchors: ${answer.seedCount} · T2 Bridging: ${answer.priority2Count}'
+                '${answer.modelUsed != null && answer.modelUsed!.trim().isNotEmpty ? ' · ${answer.modelUsed!.trim()}' : ''}'
+                ' · Updated ${_formatDate(answer.generatedAt)}',
+              ),
+              style: pw.TextStyle(
+                font: monoFont,
+                fontSize: 6.7,
+                color: _kMuted,
+              ),
             ),
-          ),
+          ],
         ],
-        if (answer != null) ...<pw.Widget>[
-          pw.SizedBox(height: 4),
-          pw.Text(
-            sanitizePdfText(
-              'T1 Core Anchors: ${answer.seedCount} · T2 Bridging: ${answer.priority2Count}'
-              '${answer.modelUsed != null && answer.modelUsed!.trim().isNotEmpty ? ' · ${answer.modelUsed!.trim()}' : ''}'
-              ' · Updated ${_formatDate(answer.generatedAt)}',
-            ),
-            style: pw.TextStyle(
-              font: monoFont,
-              fontSize: 6.7,
-              color: _kMuted,
-            ),
-          ),
-        ],
-        pw.SizedBox(height: 6),
-        if (converted.isEmpty)
-          pw.Text(
-            'Not synthesized yet.',
-            style: pw.TextStyle(
-              fontSize: 8.2,
-              color: _kMuted,
-              fontStyle: pw.FontStyle.italic,
-            ),
-          )
-        else
-          ..._buildPdfMarkdownBlocks(converted, monoFont: monoFont),
-        if (extraCitationNumbers.isNotEmpty) ...<pw.Widget>[
-          pw.SizedBox(height: 5),
-          pw.Text(
-            sanitizePdfText('Cited references: [${extraCitationNumbers.join(', ')}]'),
-            style: pw.TextStyle(
-              font: monoFont,
-              fontSize: 7,
-              color: _kSlate,
-            ),
-          ),
-        ],
-      ],
+      ),
+    ),
+  ];
+
+  const bodyGuide = pw.BoxDecoration(
+    border: pw.Border(
+      left: pw.BorderSide(color: _kLightBorder, width: 1.5),
     ),
   );
+
+  if (converted.isEmpty) {
+    widgets.add(
+      pw.Container(
+        decoration: bodyGuide,
+        padding: const pw.EdgeInsets.fromLTRB(9, 5, 4, 4),
+        child: pw.Text(
+          'Not synthesized yet.',
+          style: pw.TextStyle(
+            fontSize: 8.2,
+            color: _kMuted,
+            fontStyle: pw.FontStyle.italic,
+          ),
+        ),
+      ),
+    );
+  } else {
+    final blocks = _buildPdfMarkdownBlocks(converted, monoFont: monoFont);
+    for (final block in blocks) {
+      widgets.add(
+        pw.Container(
+          decoration: bodyGuide,
+          padding: const pw.EdgeInsets.only(left: 8, top: 1.5, bottom: 2.5),
+          child: block,
+        ),
+      );
+    }
+  }
+
+  if (extraCitationNumbers.isNotEmpty) {
+    widgets.add(
+      pw.Container(
+        decoration: bodyGuide,
+        padding: const pw.EdgeInsets.fromLTRB(8, 3, 4, 3),
+        child: pw.Text(
+          sanitizePdfText(
+            'Cited references: [${extraCitationNumbers.join(', ')}]',
+          ),
+          style: pw.TextStyle(
+            font: monoFont,
+            fontSize: 7,
+            color: _kSlate,
+          ),
+        ),
+      ),
+    );
+  }
+
+  return widgets;
 }
 
 List<pw.Widget> _buildPdfMarkdownBlocks(
@@ -970,7 +1052,7 @@ List<pw.Widget> _buildPdfMarkdownBlocks(
   for (final rawLine in lines) {
     final trimmed = rawLine.trim();
     if (trimmed.isEmpty) {
-      widgets.add(pw.SizedBox(height: 3.5));
+      widgets.add(pw.SizedBox(height: 3));
       continue;
     }
     if (trimmed.startsWith('### ') ||
@@ -979,9 +1061,9 @@ List<pw.Widget> _buildPdfMarkdownBlocks(
       final heading = trimmed.replaceFirst(RegExp(r'^#+\s+'), '');
       widgets.add(
         pw.Padding(
-          padding: const pw.EdgeInsets.only(top: 4, bottom: 2),
+          padding: const pw.EdgeInsets.only(top: 3.5, bottom: 1.5),
           child: pw.Text(
-            sanitizePdfText(heading),
+            sanitizePdfText(_truncate(heading, 240)),
             style: pw.TextStyle(
               fontSize: 8.8,
               fontWeight: pw.FontWeight.bold,
@@ -994,39 +1076,50 @@ List<pw.Widget> _buildPdfMarkdownBlocks(
     }
     if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
       final itemText = trimmed.substring(2).trim();
+      final chunks = splitPdfSafeChunks(itemText, maxChars: 750);
+      for (var i = 0; i < chunks.length; i++) {
+        widgets.add(
+          pw.Padding(
+            padding: const pw.EdgeInsets.only(left: 6, bottom: 1.5),
+            child: pw.Row(
+              crossAxisAlignment: pw.CrossAxisAlignment.start,
+              children: <pw.Widget>[
+                pw.SizedBox(
+                  width: 10,
+                  child: i == 0
+                      ? pw.Text(
+                          '-',
+                          style: pw.TextStyle(
+                            fontSize: 8.2,
+                            fontWeight: pw.FontWeight.bold,
+                            color: _kAccentTeal,
+                          ),
+                        )
+                      : pw.SizedBox(),
+                ),
+                pw.Expanded(
+                  child: pw.RichText(
+                    text: _parsePdfInlineSpans(chunks[i], monoFont: monoFont),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      }
+      continue;
+    }
+    final chunks = splitPdfSafeChunks(trimmed, maxChars: 750);
+    for (final chunk in chunks) {
       widgets.add(
         pw.Padding(
-          padding: const pw.EdgeInsets.only(left: 6, bottom: 2.5),
-          child: pw.Row(
-            crossAxisAlignment: pw.CrossAxisAlignment.start,
-            children: <pw.Widget>[
-              pw.Text(
-                '-  ',
-                style: pw.TextStyle(
-                  fontSize: 8.2,
-                  fontWeight: pw.FontWeight.bold,
-                  color: _kAccentTeal,
-                ),
-              ),
-              pw.Expanded(
-                child: pw.RichText(
-                  text: _parsePdfInlineSpans(itemText, monoFont: monoFont),
-                ),
-              ),
-            ],
+          padding: const pw.EdgeInsets.only(bottom: 2),
+          child: pw.RichText(
+            text: _parsePdfInlineSpans(chunk, monoFont: monoFont),
           ),
         ),
       );
-      continue;
     }
-    widgets.add(
-      pw.Padding(
-        padding: const pw.EdgeInsets.only(bottom: 3),
-        child: pw.RichText(
-          text: _parsePdfInlineSpans(trimmed, monoFont: monoFont),
-        ),
-      ),
-    );
   }
   return widgets;
 }
@@ -1429,7 +1522,7 @@ pw.Widget _buildLegendChip(String label, PdfColor color) {
 
 // --- Frontier Question Cards ---
 
-pw.Widget _buildFrontierQuestionCard({
+List<pw.Widget> _buildFrontierQuestionWidgets({
   required String label,
   required ScientificQuestion question,
   required AcademicCitationMapper citationMapper,
@@ -1443,190 +1536,228 @@ pw.Widget _buildFrontierQuestionCard({
       final db = (b.workPublishedAt ?? b.createdAt).toUtc();
       return da.compareTo(db);
     });
-
-  return pw.Container(
-    padding: const pw.EdgeInsets.all(9),
-    decoration: pw.BoxDecoration(
-      color: PdfColors.white,
-      borderRadius: pw.BorderRadius.circular(5),
-      border: pw.Border.all(
-        color: question.isParetoNonDominated ? _kEmerald : _kLightBorder,
-        width: question.isParetoNonDominated ? 1.1 : 0.7,
+  final accentColor =
+      question.isParetoNonDominated ? _kEmerald : _kLightBorder;
+  final evidenceGuide = pw.BoxDecoration(
+    border: pw.Border(
+      left: pw.BorderSide(
+        color: accentColor,
+        width: question.isParetoNonDominated ? 1.8 : 1.3,
       ),
     ),
-    child: pw.Column(
-      crossAxisAlignment: pw.CrossAxisAlignment.start,
-      children: <pw.Widget>[
-        pw.Row(
-          crossAxisAlignment: pw.CrossAxisAlignment.start,
-          children: <pw.Widget>[
-            pw.Container(
-              padding: const pw.EdgeInsets.symmetric(horizontal: 5.5, vertical: 2),
-              decoration: pw.BoxDecoration(
-                color: question.isParetoNonDominated ? _kEmerald : _kIndigo,
-                borderRadius: pw.BorderRadius.circular(3),
-              ),
-              child: pw.Text(
-                sanitizePdfText(label),
-                style: pw.TextStyle(
-                  font: monoBoldFont,
-                  fontSize: 7.5,
-                  color: PdfColors.white,
-                ),
-              ),
-            ),
-            pw.SizedBox(width: 7),
-            pw.Expanded(
-              child: pw.Text(
-                sanitizePdfText(question.questionText),
-                style: pw.TextStyle(
-                  fontSize: 9.4,
-                  fontWeight: pw.FontWeight.bold,
-                  color: _kInk,
-                ),
-              ),
-            ),
-          ],
+  );
+
+  final widgets = <pw.Widget>[
+    pw.Container(
+      padding: const pw.EdgeInsets.all(9),
+      decoration: pw.BoxDecoration(
+        color: PdfColors.white,
+        borderRadius: pw.BorderRadius.circular(5),
+        border: pw.Border.all(
+          color: accentColor,
+          width: question.isParetoNonDominated ? 1.1 : 0.7,
         ),
-        pw.SizedBox(height: 5),
-        pw.Wrap(
-          spacing: 5,
-          runSpacing: 3,
-          children: <pw.Widget>[
-            _buildPdfTag(question.status.label, _kAccentTeal),
-            if (question.isPinned) _buildPdfTag('Pinned', _kGold),
-            if (question.isParetoNonDominated)
-              _buildPdfTag('Pareto Frontier', _kEmerald),
-            if (question.archetype != null)
-              _buildPdfTag(question.archetype!.label, _kIndigo),
-            if (question.tierProfile != null)
-              _buildPdfTag(question.tierProfile!.label, _kSlate),
-            _buildPdfTag(
-              'Impact: ${question.impactScore ?? '-'}/5',
-              _kInk,
-            ),
-            _buildPdfTag(
-              'Feasibility: ${question.feasibilityScore ?? '-'}/5',
-              _kInk,
-            ),
-            _buildPdfTag(
-              'Momentum: ${question.momentumScore.toStringAsFixed(2)}',
-              _kSlate,
-            ),
-          ],
-        ),
-        if (question.rationale != null &&
-            question.rationale!.trim().isNotEmpty) ...<pw.Widget>[
-          pw.SizedBox(height: 5),
-          pw.Text(
-            sanitizePdfText(question.rationale!.trim()),
-            style: const pw.TextStyle(
-              fontSize: 7.9,
-              lineSpacing: 1.6,
-              color: _kSlate,
-            ),
-          ),
-        ],
-        if (question.unlockSummary != null &&
-            question.unlockSummary!.trim().isNotEmpty) ...<pw.Widget>[
-          pw.SizedBox(height: 4),
-          pw.RichText(
-            text: pw.TextSpan(
-              style: const pw.TextStyle(fontSize: 7.7, color: _kInk),
-              children: <pw.InlineSpan>[
-                pw.TextSpan(
-                  text: 'Why Now / Unlocks: ',
-                  style: pw.TextStyle(fontWeight: pw.FontWeight.bold),
+      ),
+      child: pw.Column(
+        crossAxisAlignment: pw.CrossAxisAlignment.start,
+        children: <pw.Widget>[
+          pw.Row(
+            crossAxisAlignment: pw.CrossAxisAlignment.start,
+            children: <pw.Widget>[
+              pw.Container(
+                padding: const pw.EdgeInsets.symmetric(
+                  horizontal: 5.5,
+                  vertical: 2,
                 ),
-                pw.TextSpan(
-                  text: sanitizePdfText(question.unlockSummary!.trim()),
+                decoration: pw.BoxDecoration(
+                  color: question.isParetoNonDominated ? _kEmerald : _kIndigo,
+                  borderRadius: pw.BorderRadius.circular(3),
                 ),
-              ],
-            ),
-          ),
-        ],
-        if (question.firstWedge != null &&
-            question.firstWedge!.trim().isNotEmpty) ...<pw.Widget>[
-          pw.SizedBox(height: 3),
-          pw.RichText(
-            text: pw.TextSpan(
-              style: const pw.TextStyle(fontSize: 7.7, color: _kInk),
-              children: <pw.InlineSpan>[
-                pw.TextSpan(
-                  text: 'First Wedge: ',
-                  style: pw.TextStyle(fontWeight: pw.FontWeight.bold),
-                ),
-                pw.TextSpan(
-                  text: sanitizePdfText(question.firstWedge!.trim()),
-                ),
-              ],
-            ),
-          ),
-        ],
-        if (bridge != null && bridge.isNotEmpty) ...<pw.Widget>[
-          pw.SizedBox(height: 5),
-          pw.Container(
-            padding: const pw.EdgeInsets.all(6),
-            decoration: pw.BoxDecoration(
-              color: _kQuadStrategic,
-              borderRadius: pw.BorderRadius.circular(4),
-              border: pw.Border.all(
-                color: const PdfColor.fromInt(0xFFA7F3D0),
-                width: 0.7,
-              ),
-            ),
-            child: pw.Column(
-              crossAxisAlignment: pw.CrossAxisAlignment.start,
-              children: <pw.Widget>[
-                pw.Text(
-                  'CHASSIS × INTRUSION BRIDGE RECIPE',
+                child: pw.Text(
+                  sanitizePdfText(label),
                   style: pw.TextStyle(
                     font: monoBoldFont,
-                    fontSize: 6.4,
-                    color: _kEmerald,
+                    fontSize: 7.5,
+                    color: PdfColors.white,
                   ),
                 ),
-                if (bridge.t1Chassis.isNotEmpty)
-                  pw.Text(
-                    sanitizePdfText('T1 Chassis: ${bridge.t1Chassis}'),
-                    style: const pw.TextStyle(fontSize: 7.3, color: _kInk),
+              ),
+              pw.SizedBox(width: 7),
+              pw.Expanded(
+                child: pw.Text(
+                  sanitizePdfText(_truncate(question.questionText, 420)),
+                  style: pw.TextStyle(
+                    fontSize: 9.4,
+                    fontWeight: pw.FontWeight.bold,
+                    color: _kInk,
                   ),
-                if (bridge.t2Intrusion.isNotEmpty)
-                  pw.Text(
-                    sanitizePdfText('T2 Intrusion: ${bridge.t2Intrusion}'),
-                    style: const pw.TextStyle(fontSize: 7.3, color: _kInk),
-                  ),
-                if (bridge.droppedLeap.isNotEmpty)
-                  pw.Text(
-                    sanitizePdfText('Dropped Leap: ${bridge.droppedLeap}'),
-                    style: const pw.TextStyle(fontSize: 7.3, color: _kSlate),
-                  ),
-              ],
-            ),
+                ),
+              ),
+            ],
           ),
-        ],
-        if (sortedEvidence.isNotEmpty) ...<pw.Widget>[
-          pw.SizedBox(height: 6),
-          pw.Text(
-            'HINDSIGHT EVIDENCE TIMELINE (PUBLISHED_AT ORDER)',
-            style: pw.TextStyle(
-              font: monoBoldFont,
-              fontSize: 6.3,
-              color: _kMuted,
-            ),
+          pw.SizedBox(height: 5),
+          pw.Wrap(
+            spacing: 5,
+            runSpacing: 3,
+            children: <pw.Widget>[
+              _buildPdfTag(question.status.label, _kAccentTeal),
+              if (question.isPinned) _buildPdfTag('Pinned', _kGold),
+              if (question.isParetoNonDominated)
+                _buildPdfTag('Pareto Frontier', _kEmerald),
+              if (question.archetype != null)
+                _buildPdfTag(question.archetype!.label, _kIndigo),
+              if (question.tierProfile != null)
+                _buildPdfTag(question.tierProfile!.label, _kSlate),
+              _buildPdfTag(
+                'Impact: ${question.impactScore ?? '-'}/5',
+                _kInk,
+              ),
+              _buildPdfTag(
+                'Feasibility: ${question.feasibilityScore ?? '-'}/5',
+                _kInk,
+              ),
+              _buildPdfTag(
+                'Momentum: ${question.momentumScore.toStringAsFixed(2)}',
+                _kSlate,
+              ),
+            ],
           ),
-          pw.SizedBox(height: 3),
-          for (final ev in sortedEvidence) ...<pw.Widget>[
-            _buildEvidenceTimelineRow(
-              ev: ev,
-              citationMapper: citationMapper,
-              monoFont: monoFont,
+          if (question.rationale != null &&
+              question.rationale!.trim().isNotEmpty) ...<pw.Widget>[
+            pw.SizedBox(height: 5),
+            pw.Text(
+              sanitizePdfText(_truncate(question.rationale!.trim(), 850)),
+              style: const pw.TextStyle(
+                fontSize: 7.9,
+                lineSpacing: 1.6,
+                color: _kSlate,
+              ),
+            ),
+          ],
+          if (question.unlockSummary != null &&
+              question.unlockSummary!.trim().isNotEmpty) ...<pw.Widget>[
+            pw.SizedBox(height: 4),
+            pw.RichText(
+              text: pw.TextSpan(
+                style: const pw.TextStyle(fontSize: 7.7, color: _kInk),
+                children: <pw.InlineSpan>[
+                  pw.TextSpan(
+                    text: 'Why Now / Unlocks: ',
+                    style: pw.TextStyle(fontWeight: pw.FontWeight.bold),
+                  ),
+                  pw.TextSpan(
+                    text: sanitizePdfText(
+                      _truncate(question.unlockSummary!.trim(), 500),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (question.firstWedge != null &&
+              question.firstWedge!.trim().isNotEmpty) ...<pw.Widget>[
+            pw.SizedBox(height: 3),
+            pw.RichText(
+              text: pw.TextSpan(
+                style: const pw.TextStyle(fontSize: 7.7, color: _kInk),
+                children: <pw.InlineSpan>[
+                  pw.TextSpan(
+                    text: 'First Wedge: ',
+                    style: pw.TextStyle(fontWeight: pw.FontWeight.bold),
+                  ),
+                  pw.TextSpan(
+                    text: sanitizePdfText(
+                      _truncate(question.firstWedge!.trim(), 500),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (bridge != null && bridge.isNotEmpty) ...<pw.Widget>[
+            pw.SizedBox(height: 5),
+            pw.Container(
+              padding: const pw.EdgeInsets.all(6),
+              decoration: pw.BoxDecoration(
+                color: _kQuadStrategic,
+                borderRadius: pw.BorderRadius.circular(4),
+                border: pw.Border.all(
+                  color: const PdfColor.fromInt(0xFFA7F3D0),
+                  width: 0.7,
+                ),
+              ),
+              child: pw.Column(
+                crossAxisAlignment: pw.CrossAxisAlignment.start,
+                children: <pw.Widget>[
+                  pw.Text(
+                    'CHASSIS × INTRUSION BRIDGE RECIPE',
+                    style: pw.TextStyle(
+                      font: monoBoldFont,
+                      fontSize: 6.4,
+                      color: _kEmerald,
+                    ),
+                  ),
+                  if (bridge.t1Chassis.isNotEmpty)
+                    pw.Text(
+                      sanitizePdfText(
+                        'T1 Chassis: ${_truncate(bridge.t1Chassis, 320)}',
+                      ),
+                      style: const pw.TextStyle(fontSize: 7.3, color: _kInk),
+                    ),
+                  if (bridge.t2Intrusion.isNotEmpty)
+                    pw.Text(
+                      sanitizePdfText(
+                        'T2 Intrusion: ${_truncate(bridge.t2Intrusion, 320)}',
+                      ),
+                      style: const pw.TextStyle(fontSize: 7.3, color: _kInk),
+                    ),
+                  if (bridge.droppedLeap.isNotEmpty)
+                    pw.Text(
+                      sanitizePdfText(
+                        'Dropped Leap: ${_truncate(bridge.droppedLeap, 320)}',
+                      ),
+                      style: const pw.TextStyle(fontSize: 7.3, color: _kSlate),
+                    ),
+                ],
+              ),
             ),
           ],
         ],
-      ],
+      ),
     ),
-  );
+  ];
+
+  if (sortedEvidence.isNotEmpty) {
+    widgets.add(
+      pw.Container(
+        decoration: evidenceGuide,
+        padding: const pw.EdgeInsets.fromLTRB(9, 4, 4, 2),
+        child: pw.Text(
+          'HINDSIGHT EVIDENCE TIMELINE (PUBLISHED_AT ORDER)',
+          style: pw.TextStyle(
+            font: monoBoldFont,
+            fontSize: 6.3,
+            color: _kMuted,
+          ),
+        ),
+      ),
+    );
+    for (final ev in sortedEvidence) {
+      widgets.add(
+        pw.Container(
+          decoration: evidenceGuide,
+          padding: const pw.EdgeInsets.only(left: 9, right: 4),
+          child: _buildEvidenceTimelineRow(
+            ev: ev,
+            citationMapper: citationMapper,
+            monoFont: monoFont,
+          ),
+        ),
+      );
+    }
+  }
+
+  return widgets;
 }
 
 pw.Widget _buildEvidenceTimelineRow({
@@ -1642,7 +1773,7 @@ pw.Widget _buildEvidenceTimelineRow({
   final tierLabel = ev.corpusTier != null
       ? (ev.corpusTier == CorpusTier.coreAnchor ? 'T1' : 'T2')
       : '';
-  final note = sanitizePdfText(ev.findingNote.trim());
+  final note = sanitizePdfText(_truncate(ev.findingNote.trim(), 500));
   final shortAuthor = ev.work?.shortAuthorYearLabel() ?? '';
 
   return pw.Padding(
@@ -1708,7 +1839,7 @@ pw.Widget _buildPdfTag(String text, PdfColor color) {
 
 // --- Part III: Genealogy & Negative Boundaries ---
 
-pw.Widget _buildGenealogyAndBoundariesSection({
+List<pw.Widget> _buildGenealogyAndBoundariesWidgets({
   required List<ScientificQuestion> allQuestions,
   required List<ScientificQuestion> retiredQuestions,
   required List<AreaCandidate> excludedBoundaries,
@@ -1731,32 +1862,44 @@ pw.Widget _buildGenealogyAndBoundariesSection({
           a.createdAt.compareTo(b.createdAt),
     );
 
+  const guide = pw.BoxDecoration(
+    border: pw.Border(
+      left: pw.BorderSide(color: _kLightBorder, width: 1.5),
+    ),
+  );
   final children = <pw.Widget>[];
 
   if (edges.isNotEmpty) {
     children.add(
-      pw.Text(
-        'Lineage DAG Transitions (${edges.length})',
-        style: pw.TextStyle(
-          fontSize: 9,
-          fontWeight: pw.FontWeight.bold,
-          color: _kInk,
+      pw.Container(
+        decoration: guide,
+        padding: const pw.EdgeInsets.fromLTRB(9, 2, 4, 3),
+        child: pw.Text(
+          'Lineage DAG Transitions (${edges.length})',
+          style: pw.TextStyle(
+            fontSize: 9,
+            fontWeight: pw.FontWeight.bold,
+            color: _kInk,
+          ),
         ),
       ),
     );
-    children.add(pw.SizedBox(height: 4));
     for (final e in edges) {
       final parentLbl = questionLabelById[e.parentQuestionId] ??
           _truncate(e.parentQuestionId, 8);
       final childLbl = questionLabelById[e.childQuestionId] ??
           _truncate(e.childQuestionId, 8);
       children.add(
-        pw.Padding(
-          padding: const pw.EdgeInsets.only(bottom: 2.5),
+        pw.Container(
+          decoration: guide,
+          padding: const pw.EdgeInsets.fromLTRB(9, 0, 4, 2.5),
           child: pw.Text(
             sanitizePdfText(
-              '$parentLbl --[${e.relationType.label}]--> $childLbl'
-              '${e.rationale != null && e.rationale!.trim().isNotEmpty ? ': ${e.rationale!.trim()}' : ''}',
+              _truncate(
+                '$parentLbl --[${e.relationType.label}]--> $childLbl'
+                '${e.rationale != null && e.rationale!.trim().isNotEmpty ? ': ${e.rationale!.trim()}' : ''}',
+                420,
+              ),
             ),
             style: pw.TextStyle(
               font: monoFont,
@@ -1767,27 +1910,31 @@ pw.Widget _buildGenealogyAndBoundariesSection({
         ),
       );
     }
-    children.add(pw.SizedBox(height: 8));
+    children.add(pw.SizedBox(height: 6));
   }
 
   if (retiredQuestions.isNotEmpty) {
     children.add(
-      pw.Text(
-        'Resolved, Retired & Dismissed Questions (${retiredQuestions.length})',
-        style: pw.TextStyle(
-          fontSize: 9,
-          fontWeight: pw.FontWeight.bold,
-          color: _kInk,
+      pw.Container(
+        decoration: guide,
+        padding: const pw.EdgeInsets.fromLTRB(9, 2, 4, 3),
+        child: pw.Text(
+          'Resolved, Retired & Dismissed Questions (${retiredQuestions.length})',
+          style: pw.TextStyle(
+            fontSize: 9,
+            fontWeight: pw.FontWeight.bold,
+            color: _kInk,
+          ),
         ),
       ),
     );
-    children.add(pw.SizedBox(height: 4));
     for (final q in retiredQuestions) {
       final lbl = questionLabelById[q.id] ?? 'H';
       final reason = q.boundaryReason?.trim() ?? '';
       children.add(
-        pw.Padding(
-          padding: const pw.EdgeInsets.only(bottom: 3),
+        pw.Container(
+          decoration: guide,
+          padding: const pw.EdgeInsets.fromLTRB(9, 0, 4, 3),
           child: pw.RichText(
             text: pw.TextSpan(
               style: const pw.TextStyle(fontSize: 7.6, color: _kSlate),
@@ -1801,10 +1948,14 @@ pw.Widget _buildGenealogyAndBoundariesSection({
                         : _kMuted,
                   ),
                 ),
-                pw.TextSpan(text: sanitizePdfText(q.questionText)),
+                pw.TextSpan(
+                  text: sanitizePdfText(_truncate(q.questionText, 360)),
+                ),
                 if (reason.isNotEmpty)
                   pw.TextSpan(
-                    text: sanitizePdfText(' (Boundary: $reason)'),
+                    text: sanitizePdfText(
+                      ' (Boundary: ${_truncate(reason, 220)})',
+                    ),
                     style: pw.TextStyle(
                       fontStyle: pw.FontStyle.italic,
                       color: _kRose,
@@ -1816,34 +1967,41 @@ pw.Widget _buildGenealogyAndBoundariesSection({
         ),
       );
     }
-    children.add(pw.SizedBox(height: 8));
+    children.add(pw.SizedBox(height: 6));
   }
 
   if (excludedBoundaries.isNotEmpty) {
     children.add(
-      pw.Text(
-        'Negative Boundary Literature (${excludedBoundaries.length})',
-        style: pw.TextStyle(
-          fontSize: 9,
-          fontWeight: pw.FontWeight.bold,
-          color: _kInk,
+      pw.Container(
+        decoration: guide,
+        padding: const pw.EdgeInsets.fromLTRB(9, 2, 4, 3),
+        child: pw.Text(
+          'Negative Boundary Literature (${excludedBoundaries.length})',
+          style: pw.TextStyle(
+            fontSize: 9,
+            fontWeight: pw.FontWeight.bold,
+            color: _kInk,
+          ),
         ),
       ),
     );
-    children.add(pw.SizedBox(height: 4));
     for (final c in excludedBoundaries.take(25)) {
       final title = c.work?.title ?? 'Work ${_truncate(c.workId, 8)}';
       final year = c.work?.publishedAt?.year;
       final reason = c.excludeReason?.trim() ?? '';
       final cit = citationMapper.registerWorkId(c.workId);
       children.add(
-        pw.Padding(
-          padding: const pw.EdgeInsets.only(bottom: 2.5),
+        pw.Container(
+          decoration: guide,
+          padding: const pw.EdgeInsets.fromLTRB(9, 0, 4, 2.5),
           child: pw.Text(
             sanitizePdfText(
-              '- ${cit != null ? '[$cit] ' : ''}$title'
-              '${year != null ? ' ($year)' : ''}'
-              '${reason.isNotEmpty ? ' - Excluded: $reason' : ''}',
+              _truncate(
+                '- ${cit != null ? '[$cit] ' : ''}$title'
+                '${year != null ? ' ($year)' : ''}'
+                '${reason.isNotEmpty ? ' - Excluded: $reason' : ''}',
+                420,
+              ),
             ),
             style: const pw.TextStyle(fontSize: 7.5, color: _kSlate),
           ),
@@ -1853,28 +2011,19 @@ pw.Widget _buildGenealogyAndBoundariesSection({
   }
 
   if (children.isEmpty) {
-    return _buildMutedNotice(
-      'No lineage transitions, retired questions, or negative boundary exclusions recorded yet.',
-    );
+    return <pw.Widget>[
+      _buildMutedNotice(
+        'No lineage transitions, retired questions, or negative boundary exclusions recorded yet.',
+      ),
+    ];
   }
 
-  return pw.Container(
-    padding: const pw.EdgeInsets.all(10),
-    decoration: pw.BoxDecoration(
-      color: PdfColors.white,
-      borderRadius: pw.BorderRadius.circular(5),
-      border: pw.Border.all(color: _kLightBorder, width: 0.7),
-    ),
-    child: pw.Column(
-      crossAxisAlignment: pw.CrossAxisAlignment.start,
-      children: children,
-    ),
-  );
+  return children;
 }
 
 // --- Appendix: Per-Paper Extraction Matrix ---
 
-pw.Widget _buildExtractionMatrix({
+List<pw.Widget> _buildExtractionMatrixWidgets({
   required List<IncludedPaperItem> includedPapers,
   required List<AreaExtractionQuestion> extractionQuestions,
   required List<PaperQuestionAnswer> paperQuestionAnswers,
@@ -1888,9 +2037,11 @@ pw.Widget _buildExtractionMatrix({
           a.displayOrder.compareTo(b.displayOrder),
     );
   if (includedPapers.isEmpty || activeEqs.isEmpty) {
-    return _buildMutedNotice(
-      'No active extraction questions or included papers available for the extraction matrix.',
-    );
+    return <pw.Widget>[
+      _buildMutedNotice(
+        'No active extraction questions or included papers available for the extraction matrix.',
+      ),
+    ];
   }
 
   // Cap visible columns for legible print layout.
@@ -1928,25 +2079,33 @@ pw.Widget _buildExtractionMatrix({
       i + 1: const pw.FlexColumnWidth(2.0),
   };
 
-  return pw.Column(
-    crossAxisAlignment: pw.CrossAxisAlignment.start,
-    children: <pw.Widget>[
-      if (activeEqs.length > cols.length) ...<pw.Widget>[
-        pw.Text(
-          sanitizePdfText(
-            'Showing first ${cols.length} of ${activeEqs.length} active extraction columns for print legibility.',
-          ),
-          style: pw.TextStyle(
-            fontSize: 7,
-            color: _kMuted,
-            fontStyle: pw.FontStyle.italic,
-          ),
+  // Emit tables directly as top-level MultiPage children (never inside Column)
+  // in 20-row chunks so package:pdf lays out strictly in linear time.
+  const chunkSize = 20;
+  final widgets = <pw.Widget>[
+    if (activeEqs.length > cols.length) ...<pw.Widget>[
+      pw.Text(
+        sanitizePdfText(
+          'Showing first ${cols.length} of ${activeEqs.length} active extraction columns for print legibility.',
         ),
-        pw.SizedBox(height: 4),
-      ],
+        style: pw.TextStyle(
+          fontSize: 7,
+          color: _kMuted,
+          fontStyle: pw.FontStyle.italic,
+        ),
+      ),
+      pw.SizedBox(height: 4),
+    ],
+  ];
+
+  for (var start = 0; start < dataRows.length; start += chunkSize) {
+    final end = math.min(start + chunkSize, dataRows.length);
+    final chunkRows = dataRows.sublist(start, end);
+    widgets.add(
       pw.TableHelper.fromTextArray(
         headers: headers,
-        data: dataRows,
+        headerCount: 1,
+        data: chunkRows,
         columnWidths: colWidths,
         border: pw.TableBorder.all(color: _kLightBorder, width: 0.5),
         headerDecoration: const pw.BoxDecoration(color: _kCoverBg),
@@ -1961,13 +2120,18 @@ pw.Widget _buildExtractionMatrix({
         headerAlignment: pw.Alignment.centerLeft,
         cellAlignment: pw.Alignment.topLeft,
       ),
-    ],
-  );
+    );
+    if (end < dataRows.length) {
+      widgets.add(pw.SizedBox(height: 6));
+    }
+  }
+
+  return widgets;
 }
 
 // --- Unified Hyperlinked Bibliography ---
 
-pw.Widget _buildBibliography({
+List<pw.Widget> _buildBibliographyWidgets({
   required List<String> orderedWorkIds,
   required Map<String, IncludedPaperItem> paperById,
   required Map<String, AreaCandidate> excludedByWorkId,
@@ -1999,7 +2163,7 @@ pw.Widget _buildBibliography({
 
     final authors = work?.formattedAuthors ?? 'Unknown authors';
     final year = work?.publishedAt?.year;
-    final title = work?.title ?? 'Paper ${_truncate(workId, 8)}';
+    final title = _truncate(work?.title ?? 'Paper ${_truncate(workId, 8)}', 350);
     final venue = work?.venue?.trim();
     final url = work?.primaryUrl;
     final doi = work?.doi?.trim();
@@ -2087,8 +2251,5 @@ pw.Widget _buildBibliography({
     );
   }
 
-  return pw.Column(
-    crossAxisAlignment: pw.CrossAxisAlignment.start,
-    children: rows,
-  );
+  return rows;
 }

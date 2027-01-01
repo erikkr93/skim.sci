@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:pdf/pdf.dart';
 
@@ -370,7 +371,7 @@ class _PdfExportOptionsDialogState extends State<PdfExportOptionsDialog> {
               ? () => _submit(PdfDossierAction.preview)
               : null,
           icon: const Icon(Icons.print_outlined, size: 17),
-          label: const Text('Preview / Print'),
+          label: const Text(kIsWeb ? 'Open / Print' : 'Preview / Print'),
         ),
         FilledButton.icon(
           key: const Key('pdf_action_share'),
@@ -378,7 +379,7 @@ class _PdfExportOptionsDialogState extends State<PdfExportOptionsDialog> {
               ? () => _submit(PdfDossierAction.share)
               : null,
           icon: const Icon(Icons.share_outlined, size: 17),
-          label: const Text('Share / Save PDF'),
+          label: const Text(kIsWeb ? 'Download PDF' : 'Share / Save PDF'),
         ),
       ],
     );
