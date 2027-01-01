@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../theme/skim_theme.dart';
 
@@ -23,7 +24,7 @@ class SwipeCardController {
 }
 
 /// Smooth draggable card stack supporting right (Include), left (Exclude),
-/// and up (Defer) gestures with animated return and fly-out.
+/// and optionally up (Defer) gestures with animated return and fly-out.
 class SwipeCardDeck<T> extends StatefulWidget {
   const SwipeCardDeck({
     super.key,
@@ -33,6 +34,7 @@ class SwipeCardDeck<T> extends StatefulWidget {
     required this.onSwiped,
     this.controller,
     this.maxVisibleCards = 3,
+    this.enableUpSwipe = true,
   });
 
   final List<T> items;
@@ -42,6 +44,10 @@ class SwipeCardDeck<T> extends StatefulWidget {
   final void Function(T item, SwipeDirection direction) onSwiped;
   final SwipeCardController? controller;
   final int maxVisibleCards;
+
+  /// When `false`, only horizontal drags are recognized so nested vertical
+  /// scroll views work smoothly on touch screens without triggering Defer.
+  final bool enableUpSwipe;
 
   @override
   State<SwipeCardDeck<T>> createState() => _SwipeCardDeckState<T>();
@@ -54,6 +60,7 @@ class _SwipeCardDeckState<T> extends State<SwipeCardDeck<T>>
   Offset _animEnd = Offset.zero;
   SwipeDirection? _pendingSwipeDirection;
   String? _animatingItemId;
+  bool _crossedThreshold = false;
 
   late final AnimationController _animController;
   late final Animation<double> _animation;
@@ -129,6 +136,8 @@ class _SwipeCardDeckState<T> extends State<SwipeCardDeck<T>>
 
   void _animateOut(SwipeDirection direction) {
     if (widget.items.isEmpty) return;
+    HapticFeedback.mediumImpact();
+    _crossedThreshold = false;
     final size = MediaQuery.sizeOf(context);
     _animStart = _dragOffset;
     _animEnd = switch (direction) {
@@ -142,11 +151,39 @@ class _SwipeCardDeckState<T> extends State<SwipeCardDeck<T>>
   }
 
   void _animateBack() {
+    _crossedThreshold = false;
     _animStart = _dragOffset;
     _animEnd = Offset.zero;
     _pendingSwipeDirection = null;
     _animatingItemId = null;
     _animController.forward(from: 0);
+  }
+
+  void _onDragDelta(Offset delta) {
+    if (_animController.isAnimating) return;
+    final nextOffset = widget.enableUpSwipe
+        ? _dragOffset + delta
+        : Offset(_dragOffset.dx + delta.dx, 0);
+    final isPastThreshold = widget.enableUpSwipe
+        ? (nextOffset.dx.abs() >= 110.0 || nextOffset.dy <= -95.0)
+        : nextOffset.dx.abs() >= 110.0;
+    if (isPastThreshold && !_crossedThreshold) {
+      HapticFeedback.selectionClick();
+    }
+    _crossedThreshold = isPastThreshold;
+    setState(() {
+      _dragOffset = nextOffset;
+    });
+  }
+
+  void _onDragFinish(Offset velocity) {
+    if (_animController.isAnimating) return;
+    final direction = _detectSwipeDirection(_dragOffset, velocity);
+    if (direction != null) {
+      _animateOut(direction);
+    } else {
+      _animateBack();
+    }
   }
 
   SwipeDirection? _detectSwipeDirection(Offset offset, Offset velocity) {
@@ -157,13 +194,16 @@ class _SwipeCardDeckState<T> extends State<SwipeCardDeck<T>>
     final absDx = offset.dx.abs();
     final absDy = offset.dy.abs();
 
-    if (offset.dy < -upDistanceThreshold && absDy > absDx * 0.85) {
+    if (widget.enableUpSwipe &&
+        offset.dy < -upDistanceThreshold &&
+        absDy > absDx * 0.85) {
       return SwipeDirection.defer;
     }
     if (offset.dx > distanceThreshold) return SwipeDirection.include;
     if (offset.dx < -distanceThreshold) return SwipeDirection.exclude;
 
-    if (velocity.dy < -velocityThreshold &&
+    if (widget.enableUpSwipe &&
+        velocity.dy < -velocityThreshold &&
         velocity.dy.abs() > velocity.dx.abs()) {
       return SwipeDirection.defer;
     }
@@ -190,9 +230,10 @@ class _SwipeCardDeckState<T> extends State<SwipeCardDeck<T>>
 
     final includeStrength = (dx / 120.0).clamp(0.0, 1.0);
     final excludeStrength = (-dx / 120.0).clamp(0.0, 1.0);
-    final deferStrength = (dy < 0 && dy.abs() > dx.abs() * 0.8)
-        ? (-dy / 105.0).clamp(0.0, 1.0)
-        : 0.0;
+    final deferStrength =
+        (widget.enableUpSwipe && dy < 0 && dy.abs() > dx.abs() * 0.8)
+            ? (-dy / 105.0).clamp(0.0, 1.0)
+            : 0.0;
 
     if (deferStrength >= includeStrength && deferStrength >= excludeStrength) {
       return (
@@ -274,28 +315,32 @@ class _SwipeCardDeckState<T> extends State<SwipeCardDeck<T>>
           Positioned.fill(
             key: ValueKey<String>('card_$id'),
             child: GestureDetector(
-              onPanUpdate: (DragUpdateDetails details) {
-                if (_animController.isAnimating) return;
-                setState(() {
-                  _dragOffset += details.delta;
-                });
-              },
-              onPanEnd: (DragEndDetails details) {
-                if (_animController.isAnimating) return;
-                final direction = _detectSwipeDirection(
-                  _dragOffset,
-                  details.velocity.pixelsPerSecond,
-                );
-                if (direction != null) {
-                  _animateOut(direction);
-                } else {
-                  _animateBack();
-                }
-              },
-              onPanCancel: () {
-                if (_animController.isAnimating) return;
-                _animateBack();
-              },
+              onPanUpdate: widget.enableUpSwipe
+                  ? (DragUpdateDetails details) => _onDragDelta(details.delta)
+                  : null,
+              onPanEnd: widget.enableUpSwipe
+                  ? (DragEndDetails details) =>
+                      _onDragFinish(details.velocity.pixelsPerSecond)
+                  : null,
+              onPanCancel: widget.enableUpSwipe
+                  ? () {
+                      if (_animController.isAnimating) return;
+                      _animateBack();
+                    }
+                  : null,
+              onHorizontalDragUpdate: widget.enableUpSwipe
+                  ? null
+                  : (DragUpdateDetails details) => _onDragDelta(details.delta),
+              onHorizontalDragEnd: widget.enableUpSwipe
+                  ? null
+                  : (DragEndDetails details) =>
+                      _onDragFinish(details.velocity.pixelsPerSecond),
+              onHorizontalDragCancel: widget.enableUpSwipe
+                  ? null
+                  : () {
+                      if (_animController.isAnimating) return;
+                      _animateBack();
+                    },
               child: Transform.translate(
                 offset: _dragOffset,
                 child: Transform.rotate(

@@ -7,6 +7,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../models/skim_models.dart';
 import '../repositories/skim_repository.dart';
+import '../services/scan_notification_service.dart';
 
 const String _selectedAreaPrefKey = 'skim_selected_area_id';
 const String themeModePrefKey = 'skim_theme_mode';
@@ -132,6 +133,17 @@ final activeAreaProvider = Provider<ScientificArea?>((ref) {
     }
   }
   return areas.first;
+});
+
+final scanNotificationServiceProvider = Provider<ScanNotificationService>(
+  (ref) => ScanNotificationService(),
+);
+
+final pendingCountsByAreaProvider =
+    FutureProvider<Map<String, int>>((ref) async {
+  final user = ref.watch(currentUserProvider);
+  if (user == null) return const <String, int>{};
+  return ref.watch(skimRepositoryProvider).fetchPendingCandidateCountsByArea();
 });
 
 final triageCandidatesProvider =
@@ -870,6 +882,7 @@ class PipelineActivityNotifier
     _ref.invalidate(areasProvider);
     _ref.invalidate(scanRunsProvider(areaId));
     _ref.invalidate(triageCandidatesProvider(areaId));
+    _ref.invalidate(pendingCountsByAreaProvider);
     _ref.invalidate(seedPapersProvider(areaId));
     _ref.invalidate(includedPapersProvider(areaId));
 
@@ -932,6 +945,18 @@ class PipelineActivityNotifier
               '${addedCount == 1 ? 'candidate' : 'candidates'} ready for triage'
           : 'Scan finished';
       _completeJob(job, summary, now);
+
+      try {
+        final user = _ref.read(currentUserProvider);
+        if (user != null) {
+          unawaited(
+            _ref.read(scanNotificationServiceProvider).checkNow(
+                  repo: repo,
+                  userId: user.id,
+                ),
+          );
+        }
+      } catch (_) {}
     }
   }
 

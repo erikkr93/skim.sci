@@ -7,6 +7,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../models/skim_models.dart';
 import '../providers/skim_providers.dart';
 import '../theme/skim_theme.dart';
+import '../widgets/scan_notifications_sheet.dart';
 import '../widgets/status_badges.dart';
 import '../widgets/swipe_card_deck.dart';
 
@@ -134,6 +135,7 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
 
   void _includeAsSeedTopCard() {
     if (_localDeck.isEmpty || _isMutating) return;
+    HapticFeedback.selectionClick();
     _pendingPriorityOverride = 1;
     _deckController.swipe(SwipeDirection.include);
   }
@@ -204,6 +206,7 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
         ref.invalidate(excludedPapersProvider(candidate.areaId));
       }
       ref.invalidate(triageCandidatesProvider(candidate.areaId));
+      ref.invalidate(pendingCountsByAreaProvider);
       if (!mounted) return;
       setState(() => _isMutating = false);
 
@@ -254,6 +257,7 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
 
   Future<void> _undoLast() async {
     if (_undoStack.isEmpty || _isMutating) return;
+    HapticFeedback.lightImpact();
     ScaffoldMessenger.of(context).clearSnackBars();
     final last = _undoStack.removeLast();
 
@@ -278,6 +282,7 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
         ref.invalidate(seedPapersProvider(last.candidate.areaId));
       }
       ref.invalidate(triageCandidatesProvider(last.candidate.areaId));
+      ref.invalidate(pendingCountsByAreaProvider);
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -435,9 +440,13 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
     final candidatesAsync = ref.watch(triageCandidatesProvider(widget.area.id));
     final institutionalSettings = ref.watch(institutionalSettingsProvider);
     final activeJob = ref.watch(areaPipelineJobProvider(widget.area.id));
+    final showAndroidBell =
+        ref.read(scanNotificationServiceProvider).isSupported;
     final theme = Theme.of(context);
     final skimColors = SkimColors.of(context);
-    final isWide = MediaQuery.sizeOf(context).width >= 840;
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final isWide = screenWidth >= 840;
+    final isCompact = screenWidth < 600;
 
     return Listener(
       behavior: HitTestBehavior.translucent,
@@ -464,22 +473,28 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
               onRefresh: () async {
                 _lastSnapshotIdentity = null;
                 ref.invalidate(triageCandidatesProvider(widget.area.id));
+                ref.invalidate(pendingCountsByAreaProvider);
                 await ref.read(triageCandidatesProvider(widget.area.id).future);
               },
               child: LayoutBuilder(
                 builder: (BuildContext context, BoxConstraints constraints) {
                   return Padding(
                     padding: EdgeInsets.symmetric(
-                      horizontal: isWide ? 32 : 16,
-                      vertical: 16,
+                      horizontal: isCompact ? 12 : (isWide ? 32 : 16),
+                      vertical: isCompact ? 8 : 16,
                     ),
                     child: Center(
                       child: ConstrainedBox(
                         constraints: const BoxConstraints(maxWidth: 680),
                         child: Column(
                           children: <Widget>[
-                            _buildHeaderBar(theme, skimColors, isWide),
-                            const SizedBox(height: 12),
+                            _buildHeaderBar(
+                              theme,
+                              skimColors,
+                              isWide,
+                              showNotificationBell: showAndroidBell,
+                            ),
+                            SizedBox(height: isCompact ? 8 : 12),
                             Expanded(
                               child: _localDeck.isEmpty
                                   ? _buildEmptyState(
@@ -492,6 +507,7 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
                                       itemId: (AreaCandidate c) => c.id,
                                       onSwiped: _handleDecision,
                                       controller: _deckController,
+                                      enableUpSwipe: !isCompact,
                                       cardBuilder: (
                                         BuildContext ctx,
                                         AreaCandidate candidate,
@@ -502,6 +518,7 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
                                         return _TriageCard(
                                           candidate: candidate,
                                           isTopCard: isTopCard,
+                                          isCompact: isCompact,
                                           isExpanded: _expandedCardIds
                                               .contains(candidate.id),
                                           onToggleExpand: isTopCard
@@ -517,12 +534,21 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
                                       },
                                     ),
                             ),
-                            const SizedBox(height: 12),
+                            SizedBox(height: isCompact ? 8 : 12),
                             if (_localDeck.isNotEmpty) ...<Widget>[
-                              _buildExcludeReasonChips(theme, skimColors),
-                              const SizedBox(height: 12),
+                              _buildExcludeReasonChips(
+                                theme,
+                                skimColors,
+                                isCompact: isCompact,
+                              ),
+                              SizedBox(height: isCompact ? 8 : 12),
                             ],
-                            _buildActionBar(theme, skimColors, isWide),
+                            _buildActionBar(
+                              theme,
+                              skimColors,
+                              isWide,
+                              isCompact: isCompact,
+                            ),
                           ],
                         ),
                       ),
@@ -540,8 +566,9 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
   Widget _buildHeaderBar(
     ThemeData theme,
     SkimColors skimColors,
-    bool isWide,
-  ) {
+    bool isWide, {
+    bool showNotificationBell = false,
+  }) {
     final count = _localDeck.length;
     final reviewedCount = _undoStack.length;
     final canUndo = reviewedCount > 0 && !_isMutating;
@@ -672,12 +699,21 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
             ],
           ),
         ),
-        const SizedBox(width: 4),
+        if (showNotificationBell) ...<Widget>[
+          const SizedBox(width: 2),
+          IconButton(
+            tooltip: 'Scan notifications',
+            onPressed: () => ScanNotificationsSheet.show(context),
+            icon: const Icon(Icons.notifications_outlined),
+          ),
+        ],
+        const SizedBox(width: 2),
         IconButton(
           tooltip: 'Refresh queue',
           onPressed: () {
             _lastSnapshotIdentity = null;
             ref.invalidate(triageCandidatesProvider(widget.area.id));
+            ref.invalidate(pendingCountsByAreaProvider);
           },
           icon: const Icon(Icons.refresh_rounded),
         ),
@@ -685,76 +721,160 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
     );
   }
 
-  Widget _buildExcludeReasonChips(ThemeData theme, SkimColors skimColors) {
+  Widget _buildExcludeReasonChips(
+    ThemeData theme,
+    SkimColors skimColors, {
+    bool isCompact = false,
+  }) {
     final isArmed = _selectedExcludeReason != null;
+    final chipWidgets = <Widget>[
+      CorpusTierBadge(
+        tier: CorpusTier.negativeBoundary,
+        compact: true,
+        labelOverride: isCompact
+            ? (isArmed ? 'NB armed:' : 'NB:')
+            : (isArmed ? 'Negative Boundary armed:' : 'Negative Boundary:'),
+      ),
+      for (final reason in _excludeReasons)
+        if (_selectedExcludeReason == reason)
+          InputChip(
+            label: Text(reason),
+            tooltip:
+                'Tag as "$reason" (${CorpusTier.negativeBoundary.fullLabel})',
+            selected: true,
+            showCheckmark: false,
+            visualDensity: VisualDensity.compact,
+            selectedColor: skimColors.exclude.withValues(alpha: 0.14),
+            side: BorderSide(
+              color: skimColors.exclude.withValues(alpha: 0.65),
+              width: 1.2,
+            ),
+            labelStyle: theme.textTheme.labelMedium?.copyWith(
+              color: skimColors.exclude,
+              fontWeight: FontWeight.w700,
+            ),
+            deleteIcon: Icon(
+              Icons.close_rounded,
+              size: 15,
+              color: skimColors.exclude,
+            ),
+            deleteButtonTooltipMessage: 'Clear exclude tag',
+            onDeleted: () {
+              HapticFeedback.selectionClick();
+              setState(() => _selectedExcludeReason = null);
+            },
+            onPressed: () {
+              HapticFeedback.selectionClick();
+              setState(() => _selectedExcludeReason = null);
+            },
+          )
+        else
+          ChoiceChip(
+            label: Text(reason),
+            tooltip:
+                'Tag as "$reason" (${CorpusTier.negativeBoundary.fullLabel})',
+            selected: false,
+            visualDensity: VisualDensity.compact,
+            onSelected: (bool selected) {
+              HapticFeedback.selectionClick();
+              setState(() {
+                _selectedExcludeReason = selected ? reason : null;
+              });
+            },
+          ),
+    ];
+
+    if (isCompact) {
+      return SizedBox(
+        height: 36,
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: <Widget>[
+              for (int i = 0; i < chipWidgets.length; i++) ...<Widget>[
+                if (i > 0) const SizedBox(width: 6),
+                chipWidgets[i],
+              ],
+            ],
+          ),
+        ),
+      );
+    }
+
     return Wrap(
       alignment: WrapAlignment.center,
       crossAxisAlignment: WrapCrossAlignment.center,
       spacing: 8,
       runSpacing: 6,
-      children: <Widget>[
-        CorpusTierBadge(
-          tier: CorpusTier.negativeBoundary,
-          compact: true,
-          labelOverride:
-              isArmed ? 'Negative Boundary armed:' : 'Negative Boundary:',
-        ),
-        for (final reason in _excludeReasons)
-          if (_selectedExcludeReason == reason)
-            InputChip(
-              label: Text(reason),
-              tooltip:
-                  'Tag as "$reason" (${CorpusTier.negativeBoundary.fullLabel})',
-              selected: true,
-              showCheckmark: false,
-              visualDensity: VisualDensity.compact,
-              selectedColor: skimColors.exclude.withValues(alpha: 0.14),
-              side: BorderSide(
-                color: skimColors.exclude.withValues(alpha: 0.65),
-                width: 1.2,
-              ),
-              labelStyle: theme.textTheme.labelMedium?.copyWith(
-                color: skimColors.exclude,
-                fontWeight: FontWeight.w700,
-              ),
-              deleteIcon: Icon(
-                Icons.close_rounded,
-                size: 15,
-                color: skimColors.exclude,
-              ),
-              deleteButtonTooltipMessage: 'Clear exclude tag',
-              onDeleted: () {
-                setState(() => _selectedExcludeReason = null);
-              },
-              onPressed: () {
-                setState(() => _selectedExcludeReason = null);
-              },
-            )
-          else
-            ChoiceChip(
-              label: Text(reason),
-              tooltip:
-                  'Tag as "$reason" (${CorpusTier.negativeBoundary.fullLabel})',
-              selected: false,
-              visualDensity: VisualDensity.compact,
-              onSelected: (bool selected) {
-                setState(() {
-                  _selectedExcludeReason = selected ? reason : null;
-                });
-              },
-            ),
-      ],
+      children: chipWidgets,
     );
   }
 
   Widget _buildActionBar(
     ThemeData theme,
     SkimColors skimColors,
-    bool isWide,
-  ) {
+    bool isWide, {
+    bool isCompact = false,
+  }) {
     final disabled = _localDeck.isEmpty || _isMutating;
     final armedReason = _selectedExcludeReason;
     final hasArmedExclude = armedReason != null && !disabled;
+
+    if (isCompact) {
+      return Row(
+        children: <Widget>[
+          Expanded(
+            child: _MobileDockButton(
+              icon: Icons.close_rounded,
+              label: 'Exclude',
+              color: skimColors.exclude,
+              isHighlighted: hasArmedExclude,
+              tooltip: hasArmedExclude
+                  ? 'Exclude as "$armedReason"'
+                  : CorpusTier.negativeBoundary.tooltipMessage,
+              onPressed: disabled
+                  ? null
+                  : () => _deckController.swipe(SwipeDirection.exclude),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: _MobileDockButton(
+              icon: Icons.schedule_rounded,
+              label: 'Defer',
+              color: skimColors.defer,
+              tooltip: 'Defer decision for later review',
+              onPressed: disabled
+                  ? null
+                  : () => _deckController.swipe(SwipeDirection.defer),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: _MobileDockButton(
+              icon: Icons.check_rounded,
+              label: 'T2',
+              color: skimColors.include,
+              tooltip: CorpusTier.peripheralBridging.tooltipMessage,
+              onPressed: disabled
+                  ? null
+                  : () => _deckController.swipe(SwipeDirection.include),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: _MobileDockButton(
+              icon: Icons.star_rounded,
+              label: 'T1 Core',
+              color: skimColors.defer,
+              tooltip: CorpusTier.coreAnchor.tooltipMessage,
+              onPressed: disabled ? null : _includeAsSeedTopCard,
+            ),
+          ),
+        ],
+      );
+    }
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
@@ -872,6 +992,21 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
         ? Uri.tryParse(activeJob!.workflowUrl!)
         : null;
     final scanBusy = _isTriggeringScan || isScanRunning;
+
+    final areas =
+        ref.watch(areasProvider).valueOrNull ?? const <ScientificArea>[];
+    final pendingByArea = ref.watch(pendingCountsByAreaProvider).valueOrNull ??
+        const <String, int>{};
+    ScientificArea? nextAreaWithPending;
+    var nextAreaPendingCount = 0;
+    for (final candidateArea in areas) {
+      if (candidateArea.id == widget.area.id) continue;
+      final count = pendingByArea[candidateArea.id] ?? 0;
+      if (count > nextAreaPendingCount) {
+        nextAreaPendingCount = count;
+        nextAreaWithPending = candidateArea;
+      }
+    }
 
     return ListView(
       physics: const AlwaysScrollableScrollPhysics(),
@@ -1024,6 +1159,20 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
                     runSpacing: 8,
                     alignment: WrapAlignment.center,
                     children: <Widget>[
+                      if (nextAreaWithPending != null)
+                        FilledButton.icon(
+                          onPressed: () {
+                            ref
+                                .read(selectedAreaIdProvider.notifier)
+                                .select(nextAreaWithPending!.id);
+                            ref.read(selectedPaperWorkIdProvider.notifier).state =
+                                null;
+                          },
+                          icon: const Icon(Icons.arrow_forward_rounded, size: 18),
+                          label: Text(
+                            'Review $nextAreaPendingCount pending in "${_truncateTitle(nextAreaWithPending.name, 26)}"',
+                          ),
+                        ),
                       FilledButton.icon(
                         onPressed: scanBusy ? null : _triggerScanNow,
                         icon: scanBusy
@@ -1073,6 +1222,7 @@ class _TriageCard extends StatelessWidget {
     required this.candidate,
     required this.isTopCard,
     required this.isExpanded,
+    this.isCompact = false,
     this.onToggleExpand,
     required this.onOpenUrl,
     required this.onCopyIdentifier,
@@ -1083,6 +1233,7 @@ class _TriageCard extends StatelessWidget {
   final AreaCandidate candidate;
   final bool isTopCard;
   final bool isExpanded;
+  final bool isCompact;
   final VoidCallback? onToggleExpand;
   final void Function(Uri uri) onOpenUrl;
   final void Function(String value, String shortLabel) onCopyIdentifier;
@@ -1120,7 +1271,7 @@ class _TriageCard extends StatelessWidget {
         ),
       ),
       child: Padding(
-        padding: const EdgeInsets.all(22),
+        padding: EdgeInsets.all(isCompact ? 16 : 22),
         child: SingleChildScrollView(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -1144,14 +1295,19 @@ class _TriageCard extends StatelessWidget {
                     ChannelBadge(channel: channel),
                 ],
               ),
-              const SizedBox(height: 14),
+              SizedBox(height: isCompact ? 10 : 14),
               Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
                   Expanded(
                     child: SelectableText(
                       work?.title ?? 'Untitled paper',
-                      style: theme.textTheme.headlineSmall,
+                      style: isCompact
+                          ? theme.textTheme.titleLarge?.copyWith(
+                              fontWeight: FontWeight.w700,
+                              height: 1.25,
+                            )
+                          : theme.textTheme.headlineSmall,
                     ),
                   ),
                   const SizedBox(width: 4),
@@ -1366,6 +1522,73 @@ class _TriageCard extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+class _MobileDockButton extends StatelessWidget {
+  const _MobileDockButton({
+    required this.icon,
+    required this.label,
+    required this.color,
+    required this.onPressed,
+    this.tooltip,
+    this.isHighlighted = false,
+  });
+
+  final IconData icon;
+  final String label;
+  final Color color;
+  final String? tooltip;
+  final bool isHighlighted;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled = onPressed != null;
+    final effectiveColor = enabled ? color : color.withValues(alpha: 0.35);
+
+    final button = SizedBox(
+      height: 52,
+      child: OutlinedButton(
+        onPressed: onPressed,
+        style: OutlinedButton.styleFrom(
+          foregroundColor: effectiveColor,
+          backgroundColor: isHighlighted && enabled
+              ? color.withValues(alpha: 0.14)
+              : color.withValues(alpha: enabled ? 0.05 : 0.0),
+          side: BorderSide(
+            color: isHighlighted && enabled
+                ? color.withValues(alpha: 0.85)
+                : effectiveColor.withValues(alpha: 0.50),
+            width: isHighlighted && enabled ? 1.5 : 1.0,
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+          shape: const RoundedRectangleBorder(
+            borderRadius: BorderRadius.all(Radius.circular(14)),
+          ),
+        ),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: <Widget>[
+            Icon(icon, size: 19),
+            const SizedBox(height: 2),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (tooltip != null && tooltip!.isNotEmpty) {
+      return Tooltip(message: tooltip!, child: button);
+    }
+    return button;
   }
 }
 

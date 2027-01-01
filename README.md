@@ -171,6 +171,22 @@ Every push or pull request to `main` runs `.github/workflows/ci.yml`, which scaf
 2. Scroll to **Artifacts** and download **`skim-sci-windows`**.
 3. Extract the archive and launch the executable inside (keep all bundled `.dll` files and `data/` next to it).
 
+### Android Triage App & Post-Scan Notifications
+
+The Android app is optimized for fast thumb triage (horizontal left/right swiping without interfering with vertical card scrolling, tactile haptics, a compact single-row action dock, and cross-area queue jumping). After each completed scan run — whether the `05:00 UTC` scheduled GitHub Actions scan or a manual scan — it sends a native Android notification showing how many new papers are awaiting decision, using a zero-server `WorkManager` periodic check + `flutter_local_notifications` (no Firebase/FCM required).
+
+Build the release APK locally using the same `client/.dart_defines.local.json`:
+
+```powershell
+.\scripts\build-android.ps1
+# Optional flags:
+.\scripts\build-android.ps1 -Install      # Build and install directly via adb
+.\scripts\build-android.ps1 -SplitPerAbi  # Smaller per-ABI APKs
+.\scripts\build-android.ps1 -Clean        # Full clean rebuild
+```
+
+You can also double-click `scripts\build-android.cmd` in File Explorer. The APK is staged at `dist\skim-sci-android\skim-sci-release.apk` for direct sideloading, and `.github/workflows/ci.yml` also uploads the **`skim-sci-android`** artifact on every CI run (no formal GitHub Releases).
+
 ## 5. Future Bibsam Institutional Full-Text Hook
 
 `backend/app/fulltext/providers.py` includes a stubbed `BibsamInstitutionalProvider` designed for future Swedish Bibsam consortium TDM/institutional API access without bypassing publisher terms. It remains disabled until both env vars are configured:

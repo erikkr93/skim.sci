@@ -31,6 +31,7 @@ build/
 coverage/
 client/pubspec.lock
 client/windows/
+client/android/
 client/.dart_defines.local.json
 **/android/.gradle/
 **/android/local.properties

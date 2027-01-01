@@ -6,8 +6,10 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../models/skim_models.dart';
 import '../providers/skim_providers.dart';
+import '../services/scan_notification_models.dart';
 import '../theme/skim_theme.dart';
 import '../widgets/pipeline_activity_banner.dart';
+import '../widgets/scan_notifications_sheet.dart';
 import '../widgets/theme_mode_button.dart';
 import 'area_synthesis_screen.dart';
 import 'areas_screen.dart';
@@ -28,6 +30,7 @@ class _HomeShellState extends ConsumerState<HomeShell>
   static const String _menuThemeSystem = 'theme_system';
   static const String _menuThemeLight = 'theme_light';
   static const String _menuThemeDark = 'theme_dark';
+  static const String _menuScanNotifications = 'scan_notifications';
   static const String _menuLlmSettings = 'llm_settings';
   static const String _menuSignOut = 'sign_out';
 
@@ -46,6 +49,7 @@ class _HomeShellState extends ConsumerState<HomeShell>
   Timer? _foregroundRefreshTimer;
   bool _isForeground = true;
   bool _hasExternalActivity = false;
+  String? _notifInitializedUserId;
 
   @override
   void initState() {
@@ -62,6 +66,10 @@ class _HomeShellState extends ConsumerState<HomeShell>
       final areaId = _subscribedAreaId;
       if (areaId != null && _subscribedUserId != null) {
         _refreshAreaSnapshot(areaId);
+      }
+      final userId = _subscribedUserId;
+      if (userId != null) {
+        _checkScanNotifications(userId);
       }
       _syncTimers();
     } else {
@@ -104,7 +112,54 @@ class _HomeShellState extends ConsumerState<HomeShell>
         _subscribeRealtime(areaId);
       }
     }
+    if (userId != null && userId != _notifInitializedUserId) {
+      _notifInitializedUserId = userId;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _initScanNotifications(userId);
+      });
+    } else if (userId == null) {
+      _notifInitializedUserId = null;
+    }
     _syncTimers();
+  }
+
+  void _initScanNotifications(String userId) {
+    try {
+      final repo = ref.read(skimRepositoryProvider);
+      unawaited(
+        ref.read(scanNotificationServiceProvider).initializeForSignedInUser(
+              repo: repo,
+              userId: userId,
+              onTap: _handleNotificationTap,
+            ),
+      );
+    } catch (_) {
+      // Guarded so widget tests without Supabase never fail.
+    }
+  }
+
+  void _checkScanNotifications(String userId) {
+    try {
+      final repo = ref.read(skimRepositoryProvider);
+      unawaited(
+        ref.read(scanNotificationServiceProvider).checkNow(
+              repo: repo,
+              userId: userId,
+            ),
+      );
+    } catch (_) {}
+  }
+
+  void _handleNotificationTap(ScanNotificationPayload payload) {
+    if (!mounted) return;
+    ref.read(activeTabIndexProvider.notifier).state = payload.tabIndex;
+    if (payload.areaId.isNotEmpty) {
+      unawaited(
+        ref.read(selectedAreaIdProvider.notifier).select(payload.areaId),
+      );
+      ref.read(selectedPaperWorkIdProvider.notifier).state = null;
+    }
   }
 
   void _subscribeRealtime(String areaId) {
@@ -179,9 +234,14 @@ class _HomeShellState extends ConsumerState<HomeShell>
     }
     if (tables.contains('area_scan_runs')) {
       ref.invalidate(scanRunsProvider(areaId));
+      final userId = _subscribedUserId;
+      if (userId != null) {
+        _checkScanNotifications(userId);
+      }
     }
     if (tables.contains('area_candidates')) {
       ref.invalidate(triageCandidatesProvider(areaId));
+      ref.invalidate(pendingCountsByAreaProvider);
       ref.invalidate(seedPapersProvider(areaId));
       ref.invalidate(excludedPapersProvider(areaId));
       ref.invalidate(includedPapersProvider(areaId));
@@ -242,6 +302,7 @@ class _HomeShellState extends ConsumerState<HomeShell>
       ref.invalidate(areasProvider);
       ref.invalidate(scanRunsProvider(areaId));
       ref.invalidate(triageCandidatesProvider(areaId));
+      ref.invalidate(pendingCountsByAreaProvider);
       ref.invalidate(includedPapersProvider(areaId));
     } catch (_) {}
   }
@@ -251,6 +312,7 @@ class _HomeShellState extends ConsumerState<HomeShell>
       ref.invalidate(areasProvider);
       ref.invalidate(scanRunsProvider(areaId));
       ref.invalidate(triageCandidatesProvider(areaId));
+      ref.invalidate(pendingCountsByAreaProvider);
       ref.invalidate(seedPapersProvider(areaId));
       ref.invalidate(excludedPapersProvider(areaId));
       ref.invalidate(includedPapersProvider(areaId));
@@ -284,6 +346,9 @@ class _HomeShellState extends ConsumerState<HomeShell>
                 ?.length ??
             0)
         : 0;
+    final pendingCountsByArea =
+        ref.watch(pendingCountsByAreaProvider).valueOrNull ??
+            const <String, int>{};
     final includedPapers = activeArea != null
         ? (ref.watch(includedPapersProvider(activeArea.id)).valueOrNull ??
             const <IncludedPaperItem>[])
@@ -475,6 +540,7 @@ class _HomeShellState extends ConsumerState<HomeShell>
             child: _AreaSwitcher(
               areas: areas,
               activeArea: activeArea,
+              pendingCountsByArea: pendingCountsByArea,
               onChanged: (String areaId) async {
                 await ref.read(selectedAreaIdProvider.notifier).select(areaId);
                 ref.read(selectedPaperWorkIdProvider.notifier).state = null;
@@ -516,6 +582,8 @@ class _HomeShellState extends ConsumerState<HomeShell>
                 await ref
                     .read(themeModeProvider.notifier)
                     .setThemeMode(ThemeMode.dark);
+              case _menuScanNotifications:
+                ScanNotificationsSheet.show(context);
               case _menuLlmSettings:
                 LlmSettingsScreen.open(context);
               case _menuSignOut:
@@ -568,6 +636,16 @@ class _HomeShellState extends ConsumerState<HomeShell>
               skimColors: skimColors,
             ),
             const PopupMenuDivider(),
+            const PopupMenuItem<String>(
+              value: _menuScanNotifications,
+              child: Row(
+                children: <Widget>[
+                  Icon(Icons.notifications_outlined, size: 18),
+                  SizedBox(width: 10),
+                  Text('Scan notifications'),
+                ],
+              ),
+            ),
             const PopupMenuItem<String>(
               value: _menuLlmSettings,
               child: Row(
@@ -802,11 +880,13 @@ class _AreaSwitcher extends StatelessWidget {
   const _AreaSwitcher({
     required this.areas,
     required this.activeArea,
+    required this.pendingCountsByArea,
     required this.onChanged,
   });
 
   final List<ScientificArea> areas;
   final ScientificArea? activeArea;
+  final Map<String, int> pendingCountsByArea;
   final ValueChanged<String> onChanged;
 
   @override
@@ -861,20 +941,52 @@ class _AreaSwitcher extends StatelessWidget {
                       size: 19,
                       color: skimColors.subtleText,
                     ),
-                    items: areas
-                        .map(
-                          (ScientificArea area) => DropdownMenuItem<String>(
-                            value: area.id,
-                            child: Text(
-                              area.name,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.bodyMedium?.copyWith(
-                                fontWeight: FontWeight.w600,
+                    items: areas.map((ScientificArea area) {
+                      final pending = pendingCountsByArea[area.id] ?? 0;
+                      return DropdownMenuItem<String>(
+                        value: area.id,
+                        child: Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: Text(
+                                area.name,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodyMedium?.copyWith(
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
                             ),
-                          ),
-                        )
-                        .toList(),
+                            if (pending > 0) ...<Widget>[
+                              const SizedBox(width: 8),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 1.5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: scheme.primary.withValues(alpha: 0.14),
+                                  borderRadius: const BorderRadius.all(
+                                    Radius.circular(999),
+                                  ),
+                                ),
+                                child: Text(
+                                  '$pending',
+                                  style: TextStyle(
+                                    color: scheme.primary,
+                                    fontFamily: SkimTheme.monoFontFamily,
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w700,
+                                    fontFeatures: const <FontFeature>[
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      );
+                    }).toList(),
                     onChanged: (String? value) {
                       if (value != null) onChanged(value);
                     },

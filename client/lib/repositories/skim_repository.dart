@@ -336,6 +336,35 @@ class SkimRepository {
     return rows.map(AreaScanRun.fromJson).toList();
   }
 
+  /// Fetches recent completed scan runs across all accessible areas.
+  Future<List<AreaScanRun>> listRecentCompletedScanRuns({
+    int limit = 30,
+  }) async {
+    final rows = await _client
+        .from('area_scan_runs')
+        .select()
+        .eq('status', ScanRunStatus.completed.value)
+        .order('finished_at', ascending: false, nullsFirst: false)
+        .order('started_at', ascending: false)
+        .limit(limit);
+    return rows.map(AreaScanRun.fromJson).toList();
+  }
+
+  /// Fetches pending triage candidate counts aggregated by `area_id`.
+  Future<Map<String, int>> fetchPendingCandidateCountsByArea() async {
+    final rows = await _client
+        .from('area_candidates')
+        .select('area_id')
+        .eq('decision', CandidateDecision.pending.value);
+    final counts = <String, int>{};
+    for (final row in rows) {
+      final areaId = row['area_id']?.toString().trim() ?? '';
+      if (areaId.isEmpty) continue;
+      counts[areaId] = (counts[areaId] ?? 0) + 1;
+    }
+    return counts;
+  }
+
   Future<String> addSeedPaper({
     required String areaId,
     String? doi,
