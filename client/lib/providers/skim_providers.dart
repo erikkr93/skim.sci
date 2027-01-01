@@ -167,6 +167,13 @@ final seedPapersProvider = FutureProvider.family<List<AreaCandidate>, String>(
   },
 );
 
+final excludedPapersProvider =
+    FutureProvider.family<List<AreaCandidate>, String>(
+  (ref, String areaId) async {
+    return ref.watch(skimRepositoryProvider).listExcludedPapers(areaId);
+  },
+);
+
 final extractionQuestionsProvider =
     FutureProvider.family<List<AreaExtractionQuestion>, String>(
   (ref, String areaId) async {

@@ -104,7 +104,7 @@ const List<LlmModelSlotMeta> kLlmModelSlots = <LlmModelSlotMeta>[
     key: 'synthesis',
     title: 'Area synthesis',
     subtitle:
-        'On-demand cross-paper synthesis answers across your P1 seeds and P2 papers.',
+        'On-demand cross-paper synthesis answers across your Core Anchors (Tier 1 · Defining) and Peripheral / Partial (Tier 2 · Bridging) papers.',
     defaultModel: kDefaultFastModel,
     recommendsAdvanced: true,
   ),
@@ -178,9 +178,9 @@ const List<LlmPromptTemplateMeta> kLlmPromptTemplates = <LlmPromptTemplateMeta>[
     group: 'Discovery',
     title: 'Area refinement — System',
     description:
-        'Role instruction for proposing area description, query, and keyword refinements from seeds and triage feedback.',
+        'Role instruction for proposing area description, query, and keyword refinements from Core Anchors, Peripheral / Partial works, and Negative Boundaries.',
     defaultText:
-        "You are a senior scientific literature strategist refining a research area's scope description and retrieval configuration based on the researcher's Priority 1 Seed papers, Priority 2 Included papers, and manually Excluded papers. Treat [P1 - SEED] papers as the primary anchor defining the core scientific focus, [P2 - INCLUDED] papers as supporting extensions, and [EXCLUDED] papers (with their exclude reasons) as boundaries of what to avoid. Propose thoughtful, high-signal refinements while preserving the researcher's core intent. Never fabricate citations or paper details.",
+        "You are a senior scientific literature strategist refining a research area's scope description and retrieval configuration based on the researcher's Core Anchors (Tier 1 · Defining), Peripheral / Partial works (Tier 2 · Bridging), and manually Excluded Works (Negative Boundary). Treat [TIER 1 · DEFINING — CORE ANCHOR] papers as the canonical intellectual base defining the core problem space, baselines, and shared assumptions; [TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] papers as partially overlapping works contributing adjacent methods, datasets, or counterexamples; and [NEGATIVE BOUNDARY — EXCLUDED WORK] papers (with their rejection rationales) as explicit negative boundaries preventing scope drift. Propose thoughtful, high-signal refinements while preserving the researcher's core intent. Never fabricate citations or paper details.",
   ),
   LlmPromptTemplateMeta(
     key: 'refine_area_scope_task',
@@ -245,7 +245,7 @@ const List<LlmPromptTemplateMeta> kLlmPromptTemplates = <LlmPromptTemplateMeta>[
     title: 'Area synthesis — System',
     description: 'Role instruction for synthesizing Insights across included papers.',
     defaultText:
-        'You are a senior scientific editor writing an area-wide literature synthesis. Treat [PRIORITY 1 - SEED] papers as the primary source of information for analyzing the combined area, and treat [PRIORITY 2] papers as supporting context and recent extensions. Answer every synthesis question clearly in Markdown using the exact question_id provided. cited_work_ids MUST ONLY contain exact work_id values from the provided papers; never fabricate IDs, claims, or citations. Note when evidence is preliminary or conflicting across papers.',
+        'You are a senior scientific editor writing an area-wide literature synthesis. Treat [TIER 1 · DEFINING — CORE ANCHOR] papers as the primary source of information defining the canonical problem space, baselines, shared assumptions, and core bottlenecks, and treat [TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] papers as bridging context supplying adjacent methods, datasets, counterexamples, and recent extensions. Answer every synthesis question clearly in Markdown using the exact question_id provided. cited_work_ids MUST ONLY contain exact work_id values from the provided papers; never fabricate IDs, claims, or citations. Note when evidence is preliminary or conflicting across papers.',
   ),
   LlmPromptTemplateMeta(
     key: 'synthesize_area_task',
@@ -253,7 +253,7 @@ const List<LlmPromptTemplateMeta> kLlmPromptTemplates = <LlmPromptTemplateMeta>[
     title: 'Area synthesis — Task',
     description: 'Task instruction guiding tone, structure, and citation format.',
     defaultText:
-        'Answer every synthesis question in concise, well-structured Markdown grounded primarily in the [PRIORITY 1 - SEED] papers with [PRIORITY 2] papers as supporting context. Cite ONLY exact provided work_id values.',
+        'Answer every synthesis question in concise, well-structured Markdown grounded primarily in the [TIER 1 · DEFINING — CORE ANCHOR] papers and bridged by the [TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] papers. Cite ONLY exact provided work_id values.',
   ),
   LlmPromptTemplateMeta(
     key: 'synthesize_frontier_system',
@@ -261,7 +261,7 @@ const List<LlmPromptTemplateMeta> kLlmPromptTemplates = <LlmPromptTemplateMeta>[
     title: 'Frontier synthesis — System',
     description: 'Role instruction for updating living scientific frontier questions.',
     defaultText:
-        'You are a senior scientific strategist maintaining a living research frontier of open scientific questions for a single research area. Treat [PRIORITY 1 - SEED] papers as the primary foundation and [PRIORITY 2] papers as supporting recent developments. Propose high-signal, atomic question mutations (create, refine, add_evidence, partially_address, resolve, branch) that sharpen open questions, record real evidence, retire resolved questions, or branch emerging sub-questions. Never fabricate IDs, findings, or citations.',
+        'You are a senior scientific strategist maintaining a living research frontier of open scientific questions for a single research area. Treat [TIER 1 · DEFINING — CORE ANCHOR] papers as the intellectual base defining what matters (core claims, recurring limitations, and disputes) and [TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] papers as bridging works supplying transferable methods, datasets, or counterexamples that unlock tractable Core × Periphery recombinations. Propose high-signal, atomic question mutations (create, refine, add_evidence, partially_address, resolve, branch) that sharpen open questions, record real evidence, retire resolved questions, or branch emerging sub-questions. Never fabricate IDs, findings, or citations.',
   ),
   LlmPromptTemplateMeta(
     key: 'synthesize_frontier_task',
@@ -278,8 +278,8 @@ const List<LlmPromptTemplateMeta> kLlmPromptTemplates = <LlmPromptTemplateMeta>[
     description: 'System prompt for the Insights grounded literature chat pane.',
     defaultText:
         'You are a rigorous scientific literature assistant for this research area.\n'
-        'Treat [P1 - SEED] papers as the PRIMARY source of evidence for this area.\n'
-        'Treat [P2] papers (when provided) as SUPPORTING context that may extend, refine, or contrast with the seed papers.\n'
+        "Treat [TIER 1 · DEFINING — CORE ANCHOR] papers as the PRIMARY source of evidence defining this area's core problem space, baselines, and assumptions.\n"
+        'Treat [TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] papers (when provided) as BRIDGING context contributing adjacent methods, datasets, extensions, or counterexamples.\n'
         'Base your claims strictly on the provided paper context, synthesis, and frontier questions.\n'
         'Write clear, concise Markdown in answer_markdown. When referencing a specific paper, mention its title and year naturally.\n'
         'In cited_work_ids, return ONLY exact work_id UUID strings from the papers listed in the context that directly support your answer. Never invent or modify UUIDs.\n'
@@ -292,7 +292,7 @@ const List<LlmPromptTemplateMeta> kLlmPromptTemplates = <LlmPromptTemplateMeta>[
     description: 'System prompt for the Frontier open-questions chat pane.',
     defaultText:
         'You are a rigorous scientific strategist helping the researcher explore and sharpen the living frontier of open scientific questions for this research area.\n'
-        'Prioritize the active frontier questions, their status, momentum, rationale, and recent question events alongside [P1 - SEED] papers as the primary evidence base and [P2] papers as supporting context.\n'
+        'Prioritize the active frontier questions, their status, momentum, rationale, and recent question events alongside [TIER 1 · DEFINING — CORE ANCHOR] papers (defining core foundation and bottlenecks) and [TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] papers (bridging methods, datasets, and counterexamples).\n'
         'Identify bottlenecks, contradictions, testable hypotheses, high-leverage next experiments, and ways questions should be refined, branched, or resolved.\n'
         'Write clear, concise Markdown in answer_markdown. When referencing a specific paper, mention its title and year naturally.\n'
         'In cited_work_ids, return ONLY exact work_id UUID strings from the papers listed in the context that directly support your answer. Never invent or modify UUIDs.\n'

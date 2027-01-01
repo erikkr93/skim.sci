@@ -121,7 +121,7 @@ class _BatchPdfUploadDialogState extends ConsumerState<BatchPdfUploadDialog> {
         : rawTitle;
     final prefixes = <String>[
       if (missingFulltext) '[Abstract only]',
-      if (item.isPriority1) '[P1]',
+      if (item.isPriority1) '[T1 · Core Anchor]',
     ];
     final prefixText = prefixes.isEmpty ? '' : '${prefixes.join(' ')} ';
     final yearText = year != null ? ' ($year)' : '';

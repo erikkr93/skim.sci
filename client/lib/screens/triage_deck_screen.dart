@@ -200,17 +200,20 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
         if (assignedPriority == 1) {
           ref.invalidate(seedPapersProvider(candidate.areaId));
         }
+      } else if (decision == CandidateDecision.excluded) {
+        ref.invalidate(excludedPapersProvider(candidate.areaId));
       }
       ref.invalidate(triageCandidatesProvider(candidate.areaId));
       if (!mounted) return;
       setState(() => _isMutating = false);
 
       final actionLabel = switch (decision) {
-        CandidateDecision.included =>
-          assignedPriority == 1 ? 'Included as Seed (P1)' : 'Included',
+        CandidateDecision.included => assignedPriority == 1
+            ? 'Included as Core Anchor (Tier 1 · Defining)'
+            : 'Included as Peripheral / Partial (Tier 2 · Bridging)',
         CandidateDecision.excluded => excludeReason != null
-            ? 'Excluded ($excludeReason)'
-            : 'Excluded',
+            ? 'Excluded as Negative Boundary ($excludeReason)'
+            : 'Excluded as Negative Boundary',
         CandidateDecision.deferred => 'Deferred',
         CandidateDecision.pending => 'Updated',
       };
@@ -268,6 +271,8 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
           );
       if (last.decision == CandidateDecision.included) {
         ref.invalidate(includedPapersProvider(last.candidate.areaId));
+      } else if (last.decision == CandidateDecision.excluded) {
+        ref.invalidate(excludedPapersProvider(last.candidate.areaId));
       }
       if (last.assignedPriority == 1 || last.candidate.isPriority1) {
         ref.invalidate(seedPapersProvider(last.candidate.areaId));
@@ -688,17 +693,18 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
       spacing: 8,
       runSpacing: 6,
       children: <Widget>[
-        Text(
-          isArmed ? 'Exclude armed:' : 'Exclude tag:',
-          style: theme.textTheme.bodySmall?.copyWith(
-            color: isArmed ? skimColors.exclude : skimColors.subtleText,
-            fontWeight: isArmed ? FontWeight.w600 : FontWeight.w500,
-          ),
+        CorpusTierBadge(
+          tier: CorpusTier.negativeBoundary,
+          compact: true,
+          labelOverride:
+              isArmed ? 'Negative Boundary armed:' : 'Negative Boundary:',
         ),
         for (final reason in _excludeReasons)
           if (_selectedExcludeReason == reason)
             InputChip(
               label: Text(reason),
+              tooltip:
+                  'Tag as "$reason" (${CorpusTier.negativeBoundary.fullLabel})',
               selected: true,
               showCheckmark: false,
               visualDensity: VisualDensity.compact,
@@ -727,6 +733,8 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
           else
             ChoiceChip(
               label: Text(reason),
+              tooltip:
+                  'Tag as "$reason" (${CorpusTier.negativeBoundary.fullLabel})',
               selected: false,
               visualDensity: VisualDensity.compact,
               onSelected: (bool selected) {
@@ -762,8 +770,8 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
               color: skimColors.exclude,
               skimColors: skimColors,
               tooltip: hasArmedExclude
-                  ? 'Exclude as "$armedReason"'
-                  : 'Exclude paper',
+                  ? 'Exclude as "$armedReason"\n${CorpusTier.negativeBoundary.tooltipMessage}'
+                  : CorpusTier.negativeBoundary.tooltipMessage,
               isHighlighted: hasArmedExclude,
               onPressed: disabled
                   ? null
@@ -775,26 +783,29 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
               shortcutKey: isWide ? '↑' : null,
               color: skimColors.defer,
               skimColors: skimColors,
+              tooltip: 'Defer decision and keep in queue for later review',
               onPressed: disabled
                   ? null
                   : () => _deckController.swipe(SwipeDirection.defer),
             ),
             _DeckActionButton(
               icon: Icons.check_rounded,
-              label: 'Include',
+              label: 'Peripheral (T2)',
               shortcutKey: isWide ? '→' : null,
               color: skimColors.include,
               skimColors: skimColors,
+              tooltip: CorpusTier.peripheralBridging.tooltipMessage,
               onPressed: disabled
                   ? null
                   : () => _deckController.swipe(SwipeDirection.include),
             ),
             _DeckActionButton(
               icon: Icons.star_rounded,
-              label: 'Seed (P1)',
+              label: 'Core Anchor (T1)',
               shortcutKey: isWide ? 'P' : null,
               color: skimColors.defer,
               skimColors: skimColors,
+              tooltip: CorpusTier.coreAnchor.tooltipMessage,
               onPressed: disabled ? null : _includeAsSeedTopCard,
             ),
           ],
@@ -808,7 +819,8 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
             children: <Widget>[
               _ShortcutHint(
                 keyLabel: '←',
-                actionLabel: 'Exclude',
+                actionLabel: 'Negative Boundary',
+                tooltip: CorpusTier.negativeBoundary.tooltipMessage,
                 skimColors: skimColors,
               ),
               _ShortcutHint(
@@ -818,12 +830,14 @@ class _TriageDeckScreenState extends ConsumerState<TriageDeckScreen> {
               ),
               _ShortcutHint(
                 keyLabel: '→',
-                actionLabel: 'Include',
+                actionLabel: 'Peripheral (T2)',
+                tooltip: CorpusTier.peripheralBridging.tooltipMessage,
                 skimColors: skimColors,
               ),
               _ShortcutHint(
                 keyLabel: 'P',
-                actionLabel: 'Seed P1',
+                actionLabel: 'Core Anchor (T1)',
+                tooltip: CorpusTier.coreAnchor.tooltipMessage,
                 skimColors: skimColors,
               ),
               _ShortcutHint(
@@ -1122,10 +1136,8 @@ class _TriageCard extends StatelessWidget {
                       score: candidate.relevanceScore!,
                     ),
                   if (candidate.isPriority1)
-                    StatusPill(
-                      label: 'P1 Seed',
-                      color: skimColors.defer,
-                      icon: Icons.star_rounded,
+                    const CorpusTierBadge(
+                      tier: CorpusTier.coreAnchor,
                       compact: true,
                     ),
                   for (final channel in candidate.discoveryChannels)
@@ -1474,15 +1486,17 @@ class _ShortcutHint extends StatelessWidget {
     required this.keyLabel,
     required this.actionLabel,
     required this.skimColors,
+    this.tooltip,
   });
 
   final String keyLabel;
   final String actionLabel;
   final SkimColors skimColors;
+  final String? tooltip;
 
   @override
   Widget build(BuildContext context) {
-    return Row(
+    final row = Row(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
         _KbdBadge(keyLabel: keyLabel, skimColors: skimColors),
@@ -1497,6 +1511,14 @@ class _ShortcutHint extends StatelessWidget {
         ),
       ],
     );
+    final trimmedTooltip = tooltip?.trim();
+    if (trimmedTooltip != null && trimmedTooltip.isNotEmpty) {
+      return Tooltip(
+        message: trimmedTooltip,
+        child: row,
+      );
+    }
+    return row;
   }
 }
 

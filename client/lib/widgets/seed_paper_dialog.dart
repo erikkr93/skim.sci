@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
+import '../models/skim_models.dart';
 import '../theme/skim_theme.dart';
+import 'status_badges.dart';
 
 class SeedPaperFormResult {
   const SeedPaperFormResult({
@@ -142,7 +144,13 @@ class _SeedPaperDialogState extends State<SeedPaperDialog> {
         children: <Widget>[
           Icon(Icons.bookmark_add_outlined, size: 22, color: scheme.primary),
           const SizedBox(width: 10),
-          const Expanded(child: Text('Add seed paper')),
+          const Expanded(child: Text('Add Core Anchor paper')),
+          const SizedBox(width: 8),
+          const CorpusTierBadge(
+            tier: CorpusTier.coreAnchor,
+            compact: true,
+            labelOverride: 'Tier 1 · Defining',
+          ),
         ],
       ),
       content: ConstrainedBox(
@@ -155,7 +163,7 @@ class _SeedPaperDialogState extends State<SeedPaperDialog> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
                 Text(
-                  'Anchor discovery for "${widget.areaName}" with a known P1 paper. '
+                  'Anchor discovery and synthesis for "${widget.areaName}" with a Core Anchor (Tier 1 · Defining) paper that squarely defines the canonical problem space and baselines. '
                   'Enter a DOI or arXiv ID — full doi.org and arxiv.org URLs are stripped automatically.',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: skimColors.subtleText,
@@ -282,7 +290,7 @@ class _SeedPaperDialogState extends State<SeedPaperDialog> {
         FilledButton.icon(
           onPressed: _submit,
           icon: const Icon(Icons.add, size: 18),
-          label: const Text('Add seed'),
+          label: const Text('Add Core Anchor'),
         ),
       ],
     );

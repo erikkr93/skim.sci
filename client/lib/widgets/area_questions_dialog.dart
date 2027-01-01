@@ -617,7 +617,7 @@ class _SynthesisQuestionsTabState
               children: <Widget>[
                 Expanded(
                   child: Text(
-                    'Active macro questions are answered across your seed (P1) and included (P2) papers in the Insights tab.',
+                    'Active macro questions are answered across your Core Anchors (Tier 1 · Defining) and Peripheral / Partial (Tier 2 · Bridging) papers in the Insights tab.',
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: skimColors.subtleText,
                     ),

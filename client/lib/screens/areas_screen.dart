@@ -314,16 +314,16 @@ class _AreasScreenState extends ConsumerState<AreasScreen> {
       ref.invalidate(seedPapersProvider(area.id));
       ref.invalidate(includedPapersProvider(area.id));
       if (!mounted) return;
-      final identifier = result.doi ?? result.arxivId ?? 'seed paper';
+      final identifier = result.doi ?? result.arxivId ?? 'Core Anchor paper';
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Added seed paper ($identifier) to "${area.name}".'),
+          content: Text('Added Core Anchor ($identifier) to "${area.name}".'),
         ),
       );
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not add seed paper: $e')),
+        SnackBar(content: Text('Could not add Core Anchor paper: $e')),
       );
     }
   }
@@ -631,52 +631,65 @@ class _AreaCardState extends ConsumerState<_AreaCard> {
 
     final tagChips = <Widget>[
       for (final kw in area.keywords)
-        Chip(
-          label: Text(kw),
-          visualDensity: VisualDensity.compact,
-          backgroundColor: skimColors.elevatedBg,
-          side: BorderSide(color: skimColors.border),
+        Tooltip(
+          message: 'Discovery keyword: "$kw"',
+          child: Chip(
+            label: Text(kw),
+            visualDensity: VisualDensity.compact,
+            backgroundColor: skimColors.elevatedBg,
+            side: BorderSide(color: skimColors.border),
+          ),
         ),
       for (final cat in area.arxivCategories)
-        Chip(
-          avatar: Icon(Icons.tag, size: 13, color: skimColors.info),
-          label: Text(
-            cat,
-            style: const TextStyle(
-              fontFamily: SkimTheme.monoFontFamily,
-              fontSize: 12,
+        Tooltip(
+          message: 'arXiv subject category: $cat',
+          child: Chip(
+            avatar: Icon(Icons.tag, size: 13, color: skimColors.info),
+            label: Text(
+              cat,
+              style: const TextStyle(
+                fontFamily: SkimTheme.monoFontFamily,
+                fontSize: 12,
+              ),
             ),
+            visualDensity: VisualDensity.compact,
+            backgroundColor: skimColors.info.withValues(alpha: 0.06),
+            side: BorderSide(color: skimColors.info.withValues(alpha: 0.28)),
           ),
-          visualDensity: VisualDensity.compact,
-          backgroundColor: skimColors.info.withValues(alpha: 0.06),
-          side: BorderSide(color: skimColors.info.withValues(alpha: 0.28)),
         ),
       for (final cat in area.biorxivCategories)
-        Chip(
-          avatar: Icon(
-            Icons.biotech_outlined,
-            size: 13,
-            color: skimColors.info,
+        Tooltip(
+          message: 'bioRxiv subject category: $cat',
+          child: Chip(
+            avatar: Icon(
+              Icons.biotech_outlined,
+              size: 13,
+              color: skimColors.info,
+            ),
+            label: Text(cat),
+            visualDensity: VisualDensity.compact,
+            backgroundColor: skimColors.info.withValues(alpha: 0.06),
+            side: BorderSide(color: skimColors.info.withValues(alpha: 0.28)),
           ),
-          label: Text(cat),
-          visualDensity: VisualDensity.compact,
-          backgroundColor: skimColors.info.withValues(alpha: 0.06),
-          side: BorderSide(color: skimColors.info.withValues(alpha: 0.28)),
         ),
       for (final ex in area.excludeTerms)
-        Chip(
-          avatar: Icon(
-            Icons.block,
-            size: 13,
-            color: skimColors.exclude,
+        Tooltip(
+          message:
+              'Negative Boundary filter term: "$ex"\nFilters out matching papers during discovery to prevent scope drift.',
+          child: Chip(
+            avatar: Icon(
+              Icons.block,
+              size: 13,
+              color: skimColors.exclude,
+            ),
+            label: Text(
+              ex,
+              style: TextStyle(color: skimColors.exclude),
+            ),
+            visualDensity: VisualDensity.compact,
+            backgroundColor: skimColors.exclude.withValues(alpha: 0.08),
+            side: BorderSide(color: skimColors.exclude.withValues(alpha: 0.42)),
           ),
-          label: Text(
-            ex,
-            style: TextStyle(color: skimColors.exclude),
-          ),
-          visualDensity: VisualDensity.compact,
-          backgroundColor: skimColors.exclude.withValues(alpha: 0.08),
-          side: BorderSide(color: skimColors.exclude.withValues(alpha: 0.42)),
         ),
     ];
     final hasOverflowTags = tagChips.length > _kDefaultMaxVisibleTags;
@@ -1100,16 +1113,19 @@ class _AreaCardState extends ConsumerState<_AreaCard> {
                               ),
                               label: const Text('Set active'),
                             ),
-                          TextButton.icon(
-                            onPressed: widget.onAddSeed,
-                            style: TextButton.styleFrom(
-                              visualDensity: VisualDensity.compact,
+                          Tooltip(
+                            message: CorpusTier.coreAnchor.tooltipMessage,
+                            child: TextButton.icon(
+                              onPressed: widget.onAddSeed,
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                              ),
+                              icon: const Icon(
+                                Icons.bookmark_add_outlined,
+                                size: 17,
+                              ),
+                              label: const Text('Add core anchor'),
                             ),
-                            icon: const Icon(
-                              Icons.bookmark_add_outlined,
-                              size: 17,
-                            ),
-                            label: const Text('Add seed'),
                           ),
                           TextButton.icon(
                             onPressed: widget.onEditQuestions,
@@ -1125,6 +1141,7 @@ class _AreaCardState extends ConsumerState<_AreaCard> {
                   ),
                   const SizedBox(height: 4),
                   _SeedPapersSection(areaId: area.id),
+                  _NegativeBoundaryPapersSection(areaId: area.id),
                   _ScanRunsSection(areaId: area.id),
                 ],
               ),
@@ -1843,7 +1860,19 @@ class _SeedPapersSectionState extends State<_SeedPapersSection> {
         tilePadding: EdgeInsets.zero,
         childrenPadding: const EdgeInsets.only(bottom: 8),
         leading: const Icon(Icons.bookmark_outline, size: 20),
-        title: Text('Seed papers', style: theme.textTheme.titleSmall),
+        title: Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: <Widget>[
+            Text('Core anchor papers', style: theme.textTheme.titleSmall),
+            const CorpusTierBadge(
+              tier: CorpusTier.coreAnchor,
+              compact: true,
+              labelOverride: 'Tier 1 · Defining',
+            ),
+          ],
+        ),
         onExpansionChanged: (bool expanded) =>
             setState(() => _expanded = expanded),
         children: <Widget>[
@@ -1882,7 +1911,7 @@ class _SeedPapersBody extends ConsumerWidget {
           children: <Widget>[
             Expanded(
               child: Text(
-                'Could not load seed papers: $error',
+                'Could not load Core Anchor papers: $error',
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: skimColors.exclude,
                 ),
@@ -1900,7 +1929,7 @@ class _SeedPapersBody extends ConsumerWidget {
           return Padding(
             padding: const EdgeInsets.symmetric(vertical: 6),
             child: Text(
-              'No seed papers yet. Use "Add seed" with a DOI or arXiv ID to anchor discovery.',
+              'No Core Anchor papers yet. Use "Add core anchor" with a DOI or arXiv ID to define the Tier 1 intellectual base.',
               style: theme.textTheme.bodySmall?.copyWith(
                 color: skimColors.subtleText,
               ),
@@ -1980,7 +2009,7 @@ class _SeedPaperTile extends StatelessWidget {
             ? doi
             : (arxivId != null && arxivId.isNotEmpty)
                 ? 'arXiv:$arxivId'
-                : 'Untitled seed paper';
+                : 'Untitled Core Anchor paper';
 
     final copyTarget = (doi != null && doi.isNotEmpty)
         ? doi
@@ -2064,6 +2093,329 @@ class _SeedPaperTile extends StatelessWidget {
                   color: skimColors.info,
                 ),
               ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _NegativeBoundaryPapersSection extends StatefulWidget {
+  const _NegativeBoundaryPapersSection({required this.areaId});
+
+  final String areaId;
+
+  @override
+  State<_NegativeBoundaryPapersSection> createState() =>
+      _NegativeBoundaryPapersSectionState();
+}
+
+class _NegativeBoundaryPapersSectionState
+    extends State<_NegativeBoundaryPapersSection> {
+  bool _expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final skimColors = SkimColors.of(context);
+    return Theme(
+      data: theme.copyWith(dividerColor: Colors.transparent),
+      child: ExpansionTile(
+        tilePadding: EdgeInsets.zero,
+        childrenPadding: const EdgeInsets.only(bottom: 8),
+        leading: Icon(
+          Icons.block_rounded,
+          size: 20,
+          color: skimColors.exclude,
+        ),
+        title: Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: <Widget>[
+            Text('Excluded works', style: theme.textTheme.titleSmall),
+            const CorpusTierBadge(
+              tier: CorpusTier.negativeBoundary,
+              compact: true,
+            ),
+          ],
+        ),
+        onExpansionChanged: (bool expanded) =>
+            setState(() => _expanded = expanded),
+        children: <Widget>[
+          if (_expanded) _NegativeBoundaryPapersBody(areaId: widget.areaId),
+        ],
+      ),
+    );
+  }
+}
+
+class _NegativeBoundaryPapersBody extends ConsumerWidget {
+  const _NegativeBoundaryPapersBody({required this.areaId});
+
+  final String areaId;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final excludedAsync = ref.watch(excludedPapersProvider(areaId));
+    final theme = Theme.of(context);
+    final skimColors = SkimColors.of(context);
+
+    return excludedAsync.when(
+      loading: () => const Padding(
+        padding: EdgeInsets.symmetric(vertical: 12),
+        child: Center(
+          child: SizedBox(
+            width: 20,
+            height: 20,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+        ),
+      ),
+      error: (Object error, StackTrace stack) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: Row(
+          children: <Widget>[
+            Expanded(
+              child: Text(
+                'Could not load excluded works: $error',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: skimColors.exclude,
+                ),
+              ),
+            ),
+            TextButton(
+              onPressed: () => ref.invalidate(excludedPapersProvider(areaId)),
+              child: const Text('Retry'),
+            ),
+          ],
+        ),
+      ),
+      data: (List<AreaCandidate> excluded) {
+        if (excluded.isEmpty) {
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: Text(
+              'No manually excluded works yet. Rejected triage candidates act as Negative Boundaries to prevent scope drift.',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: skimColors.subtleText,
+              ),
+            ),
+          );
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            for (final candidate in excluded)
+              _NegativeBoundaryPaperTile(
+                areaId: areaId,
+                candidate: candidate,
+              ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _NegativeBoundaryPaperTile extends ConsumerStatefulWidget {
+  const _NegativeBoundaryPaperTile({
+    required this.areaId,
+    required this.candidate,
+  });
+
+  final String areaId;
+  final AreaCandidate candidate;
+
+  @override
+  ConsumerState<_NegativeBoundaryPaperTile> createState() =>
+      _NegativeBoundaryPaperTileState();
+}
+
+class _NegativeBoundaryPaperTileState
+    extends ConsumerState<_NegativeBoundaryPaperTile> {
+  bool _restoring = false;
+
+  Uri? _resolveUrl(Work? work) {
+    final direct = work?.primaryUrl;
+    if (direct != null) return direct;
+    final doi = work?.doi?.trim();
+    if (doi != null && doi.isNotEmpty) {
+      final clean = doi.replaceFirst(RegExp(r'^https?://doi\.org/'), '');
+      return Uri.tryParse('https://doi.org/$clean');
+    }
+    final arxiv = work?.arxivId?.trim();
+    if (arxiv != null && arxiv.isNotEmpty) {
+      return Uri.tryParse('https://arxiv.org/abs/$arxiv');
+    }
+    return null;
+  }
+
+  Future<void> _openUrl(BuildContext context, Uri url) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final launched = await launchUrl(
+      url,
+      mode: LaunchMode.externalApplication,
+    );
+    if (!launched) {
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(content: Text('Could not open ${url.toString()}')),
+        );
+    }
+  }
+
+  Future<void> _restoreToTriage() async {
+    if (_restoring) return;
+    setState(() => _restoring = true);
+    try {
+      await ref.read(skimRepositoryProvider).updateCandidateDecision(
+            candidateId: widget.candidate.id,
+            decision: CandidateDecision.pending,
+          );
+      ref.invalidate(excludedPapersProvider(widget.areaId));
+      ref.invalidate(triageCandidatesProvider(widget.areaId));
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text('Returned work to triage queue.'),
+            duration: Duration(seconds: 2),
+          ),
+        );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not return work to triage: $e')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _restoring = false);
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final skimColors = SkimColors.of(context);
+    final work = widget.candidate.work;
+    final doi = work?.doi?.trim();
+    final arxivId = work?.arxivId?.trim();
+    final title = work?.title;
+    final displayTitle = (title != null && title.trim().isNotEmpty)
+        ? title.trim()
+        : (doi != null && doi.isNotEmpty)
+            ? doi
+            : (arxivId != null && arxivId.isNotEmpty)
+                ? 'arXiv:$arxivId'
+                : 'Untitled excluded work';
+    final reason = widget.candidate.excludeReason?.trim();
+    final externalUrl = _resolveUrl(work);
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+        decoration: BoxDecoration(
+          color: skimColors.elevatedBg.withValues(alpha: 0.65),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: skimColors.border),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: <Widget>[
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: <Widget>[
+                      const CorpusTierBadge(
+                        tier: CorpusTier.negativeBoundary,
+                        compact: true,
+                      ),
+                      if (reason != null && reason.isNotEmpty)
+                        StatusPill(
+                          label: reason,
+                          color: skimColors.exclude,
+                          compact: true,
+                          tooltip:
+                              'Rejection rationale recorded during manual curation',
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 5),
+                  Text(
+                    displayTitle,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  if ((doi != null && doi.isNotEmpty) ||
+                      (arxivId != null && arxivId.isNotEmpty)) ...<Widget>[
+                    const SizedBox(height: 4),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      children: <Widget>[
+                        if (doi != null && doi.isNotEmpty)
+                          Text(
+                            'DOI: $doi',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              fontFamily: SkimTheme.monoFontFamily,
+                              fontSize: 11,
+                              color: skimColors.subtleText,
+                            ),
+                          ),
+                        if (arxivId != null && arxivId.isNotEmpty)
+                          Text(
+                            'arXiv: $arxivId',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              fontFamily: SkimTheme.monoFontFamily,
+                              fontSize: 11,
+                              color: skimColors.subtleText,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(width: 6),
+            if (externalUrl != null)
+              IconButton(
+                tooltip: 'Open paper link',
+                visualDensity: VisualDensity.compact,
+                iconSize: 16,
+                onPressed: () => _openUrl(context, externalUrl),
+                icon: Icon(
+                  Icons.open_in_new_rounded,
+                  color: skimColors.info,
+                ),
+              ),
+            IconButton(
+              tooltip: 'Return to triage queue',
+              visualDensity: VisualDensity.compact,
+              iconSize: 18,
+              onPressed: _restoring ? null : _restoreToTriage,
+              icon: _restoring
+                  ? const SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : Icon(
+                      Icons.restore_rounded,
+                      color: skimColors.subtleText,
+                    ),
+            ),
           ],
         ),
       ),

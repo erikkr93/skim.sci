@@ -14,9 +14,9 @@ const VALID_SCOPES = new Set(["seeds_only", "all_included"]);
 const VALID_CHAT_KINDS = new Set(["insights", "frontier"]);
 const MODEL_ID_REGEX = /^[a-zA-Z0-9._-]{3,80}$/;
 const DEFAULT_AREA_CHAT_SYSTEM =
-  "You are a rigorous scientific literature assistant. Treat [P1 - SEED] papers as the PRIMARY source of evidence for this area. Treat [P2] papers (when provided) as SUPPORTING context that may extend, refine, or contrast with the seed papers. Base your claims strictly on the provided paper context, synthesis, and frontier questions. If the available papers do not contain enough evidence to answer part of the question, state that clearly.";
+  "You are a rigorous scientific literature assistant. Treat [TIER 1 · DEFINING — CORE ANCHOR] papers as the PRIMARY source of evidence defining this area's core problem space, baselines, and assumptions. Treat [TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] papers (when provided) as BRIDGING context contributing adjacent methods, datasets, extensions, or counterexamples. Base your claims strictly on the provided paper context, synthesis, and frontier questions. If the available papers do not contain enough evidence to answer part of the question, state that clearly.";
 const DEFAULT_FRONTIER_CHAT_SYSTEM =
-  "You are a scientific research strategist focused on living frontier questions for this research area. Use the LIVING FRONTIER QUESTIONS & EVOLUTION LOG alongside [P1 - SEED] (PRIMARY source) and [P2] (SUPPORTING context) papers to help the user analyze open problems, contradictions, methodological bottlenecks, evidence gaps, and concrete next experiments. Be explicit about what is established vs. unresolved, and ground every claim strictly in the provided context.";
+  "You are a scientific research strategist focused on living frontier questions for this research area. Use the LIVING FRONTIER QUESTIONS & EVOLUTION LOG alongside [TIER 1 · DEFINING — CORE ANCHOR] papers (defining core foundation and bottlenecks) and [TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] papers (bridging methods, datasets, and counterexamples) to help the user analyze open problems, contradictions, methodological bottlenecks, evidence gaps, and concrete next experiments. Be explicit about what is established vs. unresolved, and ground every claim strictly in the provided context.";
 const EMBEDDING_DIM = 768;
 const MAX_HISTORY_MESSAGES = 10;
 const MAX_ABSTRACT_CHARS = 1200;
@@ -244,7 +244,9 @@ async function embedQuery(
 }
 
 function formatPaperBlock(params: {
-  tierLabel: "[P1 - SEED]" | "[P2]";
+  tierLabel:
+    | "[TIER 1 · DEFINING — CORE ANCHOR]"
+    | "[TIER 2 · BRIDGING — PERIPHERAL / PARTIAL]";
   work: WorkSummary;
   analysis?: PaperAnalysisRow;
   answers?: PaperAnswerRow[];
@@ -779,7 +781,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
               });
               p2Blocks.push(
                 formatPaperBlock({
-                  tierLabel: "[P2]",
+                  tierLabel: "[TIER 2 · BRIDGING — PERIPHERAL / PARTIAL]",
                   work: workInfo,
                   analysis:
                     m.main_findings_summary || m.frontier_movement_summary
@@ -913,7 +915,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
   // Build prompt context.
   const seedBlocks = seedWorks.map((w) =>
     formatPaperBlock({
-      tierLabel: "[P1 - SEED]",
+      tierLabel: "[TIER 1 · DEFINING — CORE ANCHOR]",
       work: w,
       analysis: analysesByWorkId.get(w.id),
       answers: answersByWorkId.get(w.id),
@@ -931,20 +933,22 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   if (seedBlocks.length > 0) {
     contextSections.push(
-      `PRIORITY 1 SEED PAPERS (${seedBlocks.length}) — PRIMARY SOURCE:\n\n${seedBlocks.join("\n\n---\n\n")}`,
+      `[TIER 1 · DEFINING — CORE ANCHOR] PAPERS (${seedBlocks.length}) — PRIMARY SOURCE:\n\n${seedBlocks.join("\n\n---\n\n")}`,
     );
   } else {
-    contextSections.push("PRIORITY 1 SEED PAPERS (0): None marked as seed yet.");
+    contextSections.push(
+      "[TIER 1 · DEFINING — CORE ANCHOR] PAPERS (0): None marked as Core Anchor yet.",
+    );
   }
 
   if (scope === "all_included") {
     if (p2Blocks.length > 0) {
       contextSections.push(
-        `PRIORITY 2 SUPPORTING PAPERS (${p2Blocks.length}) — SEMANTICALLY RETRIEVED SUPPORTING CONTEXT:\n\n${p2Blocks.join("\n\n---\n\n")}`,
+        `[TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] PAPERS (${p2Blocks.length}) — SEMANTICALLY RETRIEVED BRIDGING CONTEXT:\n\n${p2Blocks.join("\n\n---\n\n")}`,
       );
     } else {
       contextSections.push(
-        "PRIORITY 2 SUPPORTING PAPERS (0): No additional P2 papers retrieved for this query.",
+        "[TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] PAPERS (0): No additional Tier 2 bridging papers retrieved for this query.",
       );
     }
   }

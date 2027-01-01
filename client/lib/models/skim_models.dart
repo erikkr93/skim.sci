@@ -18,6 +18,99 @@ enum CandidateDecision {
   }
 }
 
+/// Epistemic corpus tier nomenclature from the research synthesis monograph.
+enum CorpusTier {
+  coreAnchor(
+    priorityValue: 1,
+    name: 'Core Anchor',
+    pluralName: 'Core Anchors',
+    tierLabel: 'Tier 1 · Defining',
+    fullLabel: 'Core Anchor · Tier 1 Defining',
+    pluralFullLabel: 'Core Anchors · Tier 1 Defining',
+    shortLabel: 'T1 · Core Anchor',
+    csvLabel: 'Tier 1 · Defining (Core Anchor)',
+    epistemicRole:
+        'Establishes the canonical problem space, baseline assays/benchmarks, dominant paradigms, and shared assumptions.',
+    typicalSignal:
+        'Established claims, consensus trends, recurring methodological limitations, and unresolved disputes between peers.',
+    synthesisRole:
+        'Defines what matters (impact) and supplies the core bottlenecks or contradictions demanding resolution.',
+  ),
+  peripheralBridging(
+    priorityValue: 2,
+    name: 'Peripheral / Partial',
+    pluralName: 'Peripheral / Partial',
+    tierLabel: 'Tier 2 · Bridging',
+    fullLabel: 'Peripheral / Partial · Tier 2 Bridging',
+    pluralFullLabel: 'Peripheral / Partial · Tier 2 Bridging',
+    shortLabel: 'T2 · Peripheral / Partial',
+    csvLabel: 'Tier 2 · Bridging (Peripheral / Partial)',
+    epistemicRole:
+        'Contains partially overlapping mechanisms, adjacent techniques, new datasets, or counterexamples outside the strict core.',
+    typicalSignal:
+        'Transferable algorithms, emerging instrumentation, negative boundary results, and orthogonal evaluation regimes.',
+    synthesisRole:
+        'Supplies the unlock (feasibility)—enabling atypical Core × Periphery recombinations.',
+  ),
+  negativeBoundary(
+    priorityValue: null,
+    name: 'Excluded Work',
+    pluralName: 'Excluded Works',
+    tierLabel: 'Negative Boundary',
+    fullLabel: 'Excluded Work · Negative Boundary',
+    pluralFullLabel: 'Excluded Works · Negative Boundary',
+    shortLabel: 'Negative Boundary',
+    csvLabel: 'Negative Boundary (Excluded Work)',
+    epistemicRole:
+        'Topically adjacent false positives rejected during manual curation, paired with explicit rejection rationales.',
+    typicalSignal:
+        'Recurring noise patterns, out-of-scope modalities, wrong scale/organism, or already-solved regimes.',
+    synthesisRole:
+        'Prevents scope drift during area refinement and sharpens retrieval precision over successive cycles.',
+  );
+
+  const CorpusTier({
+    required this.priorityValue,
+    required this.name,
+    required this.pluralName,
+    required this.tierLabel,
+    required this.fullLabel,
+    required this.pluralFullLabel,
+    required this.shortLabel,
+    required this.csvLabel,
+    required this.epistemicRole,
+    required this.typicalSignal,
+    required this.synthesisRole,
+  });
+
+  final int? priorityValue;
+  final String name;
+  final String pluralName;
+  final String tierLabel;
+  final String fullLabel;
+  final String pluralFullLabel;
+  final String shortLabel;
+  final String csvLabel;
+  final String epistemicRole;
+  final String typicalSignal;
+  final String synthesisRole;
+
+  String get tooltipMessage =>
+      '$fullLabel\nRole: $epistemicRole\nSignal: $typicalSignal\nSynthesis: $synthesisRole';
+
+  static CorpusTier fromPriority(int priority, {bool isSeed = false}) =>
+      (priority == 1 || isSeed)
+          ? CorpusTier.coreAnchor
+          : CorpusTier.peripheralBridging;
+
+  static CorpusTier fromCandidate(AreaCandidate candidate) {
+    if (candidate.decision == CandidateDecision.excluded) {
+      return CorpusTier.negativeBoundary;
+    }
+    return fromPriority(candidate.priority, isSeed: candidate.isSeed);
+  }
+}
+
 enum FulltextSource {
   none('none', 'Abstract only'),
   epmcXml('epmc_xml', 'Europe PMC XML'),
@@ -677,6 +770,7 @@ class AreaCandidate {
   final Work? work;
 
   bool get isPriority1 => priority == 1 || isSeed;
+  CorpusTier get corpusTier => CorpusTier.fromCandidate(this);
 
   factory AreaCandidate.fromJson(Map<String, dynamic> json) {
     final workRaw = json['works'];
@@ -1115,6 +1209,8 @@ class IncludedPaperItem {
   String get areaId => candidate.areaId;
   int get priority => candidate.priority;
   bool get isPriority1 => candidate.isPriority1;
+  CorpusTier get corpusTier =>
+      isPriority1 ? CorpusTier.coreAnchor : CorpusTier.peripheralBridging;
   AnalysisStatus get analysisStatus =>
       analysis?.status ?? AnalysisStatus.queued;
   AnalysisDepth get analysisDepth =>

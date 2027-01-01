@@ -22,7 +22,7 @@ const MAX_ABSTRACT_CHARS = 700;
 const MAX_TLDR_CHARS = 400;
 
 const DEFAULT_REFINE_AREA_SCOPE_SYSTEM =
-  "You are a senior scientific literature strategist refining a research area's scope description and retrieval configuration based on the researcher's Priority 1 Seed papers, Priority 2 Included papers, and manually Excluded papers. Treat [P1 - SEED] papers as the primary anchor defining the core scientific focus, [P2 - INCLUDED] papers as supporting extensions, and [EXCLUDED] papers (with their exclude reasons) as boundaries of what to avoid. Propose thoughtful, high-signal refinements while preserving the researcher's core intent. Never fabricate citations or paper details.";
+  "You are a senior scientific literature strategist refining a research area's scope description and retrieval configuration based on the researcher's Core Anchors (Tier 1 · Defining), Peripheral / Partial works (Tier 2 · Bridging), and manually Excluded Works (Negative Boundary). Treat [TIER 1 · DEFINING — CORE ANCHOR] papers as the canonical intellectual base defining the core problem space, baselines, and shared assumptions; [TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] papers as partially overlapping works contributing adjacent methods, datasets, or counterexamples; and [NEGATIVE BOUNDARY — EXCLUDED WORK] papers (with their rejection rationales) as explicit negative boundaries preventing scope drift. Propose thoughtful, high-signal refinements while preserving the researcher's core intent. Never fabricate citations or paper details.";
 
 const DEFAULT_REFINE_AREA_SCOPE_TASK =
   "Based on the current area configuration and triage feedback, propose an updated natural-language research scope description (2-5 clear sentences), 3-5 high-recall academic search_queries (suitable for OpenAlex, Europe PMC, and arXiv), 6-12 focused keywords, relevant arxiv_categories and biorxiv_categories (empty list if not applicable), optional exclude_terms to filter recurring noise, and a concise rationale (2-3 sentences) explaining what shifted and why.";
@@ -165,7 +165,10 @@ function cleanStringList(raw: unknown): string[] {
 }
 
 function formatPaperEntry(
-  label: "[P1 - SEED]" | "[P2 - INCLUDED]" | "[EXCLUDED]",
+  label:
+    | "[TIER 1 · DEFINING — CORE ANCHOR]"
+    | "[TIER 2 · BRIDGING — PERIPHERAL / PARTIAL]"
+    | "[NEGATIVE BOUNDARY — EXCLUDED WORK]",
   entry: FeedbackWorkEntry,
 ): string {
   const { work, excludeReason, tldr } = entry;
@@ -175,7 +178,11 @@ function formatPaperEntry(
   if (work.venue && work.venue.trim().length > 0) {
     lines.push(`Venue: ${work.venue.trim()}`);
   }
-  if (label === "[EXCLUDED]" && excludeReason && excludeReason.trim().length > 0) {
+  if (
+    label === "[NEGATIVE BOUNDARY — EXCLUDED WORK]" &&
+    excludeReason &&
+    excludeReason.trim().length > 0
+  ) {
     lines.push(`Exclude reason: ${excludeReason.trim()}`);
   }
   if (work.abstract && work.abstract.trim().length > 0) {
@@ -582,37 +589,45 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const promptSeedEntries = seedEntries.slice(0, MAX_SEED_WORKS);
   if (promptSeedEntries.length > 0) {
     promptSections.push(
-      `[P1 - SEED] PAPERS (${seedCount} total, showing ${promptSeedEntries.length} newest):\n\n${promptSeedEntries
-        .map((entry) => formatPaperEntry("[P1 - SEED]", entry))
+      `[TIER 1 · DEFINING — CORE ANCHOR] PAPERS (${seedCount} total, showing ${promptSeedEntries.length} newest):\n\n${promptSeedEntries
+        .map((entry) =>
+          formatPaperEntry("[TIER 1 · DEFINING — CORE ANCHOR]", entry),
+        )
         .join("\n\n---\n\n")}`,
     );
   } else {
-    promptSections.push("[P1 - SEED] PAPERS (0): None marked as seed yet.");
+    promptSections.push(
+      "[TIER 1 · DEFINING — CORE ANCHOR] PAPERS (0): None marked as Core Anchor yet.",
+    );
   }
 
   const promptP2Entries = p2Entries.slice(0, MAX_P2_WORKS);
   if (promptP2Entries.length > 0) {
     promptSections.push(
-      `[P2 - INCLUDED] PAPERS (${p2Count} total, showing ${promptP2Entries.length} newest):\n\n${promptP2Entries
-        .map((entry) => formatPaperEntry("[P2 - INCLUDED]", entry))
+      `[TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] PAPERS (${p2Count} total, showing ${promptP2Entries.length} newest):\n\n${promptP2Entries
+        .map((entry) =>
+          formatPaperEntry("[TIER 2 · BRIDGING — PERIPHERAL / PARTIAL]", entry),
+        )
         .join("\n\n---\n\n")}`,
     );
   } else {
     promptSections.push(
-      "[P2 - INCLUDED] PAPERS (0): None included outside seeds yet.",
+      "[TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] PAPERS (0): None included outside Core Anchors yet.",
     );
   }
 
   const promptExcludedEntries = excludedEntries.slice(0, MAX_EXCLUDED_WORKS);
   if (promptExcludedEntries.length > 0) {
     promptSections.push(
-      `[EXCLUDED] PAPERS (${excludedCount} manual total, showing ${promptExcludedEntries.length} newest):\n\n${promptExcludedEntries
-        .map((entry) => formatPaperEntry("[EXCLUDED]", entry))
+      `[NEGATIVE BOUNDARY — EXCLUDED WORK] PAPERS (${excludedCount} manual total, showing ${promptExcludedEntries.length} newest):\n\n${promptExcludedEntries
+        .map((entry) =>
+          formatPaperEntry("[NEGATIVE BOUNDARY — EXCLUDED WORK]", entry),
+        )
         .join("\n\n---\n\n")}`,
     );
   } else {
     promptSections.push(
-      "[EXCLUDED] PAPERS (0): No manual exclusions recorded yet.",
+      "[NEGATIVE BOUNDARY — EXCLUDED WORK] PAPERS (0): No manual exclusions recorded yet.",
     );
   }
 

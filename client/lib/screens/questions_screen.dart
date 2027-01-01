@@ -14,7 +14,7 @@ import '../widgets/synthesis_options_dialog.dart';
 
 const List<String> _kFrontierStarterPrompts = <String>[
   'Which open frontier questions have the highest momentum and why?',
-  'Where do our P1 seed and P2 papers disagree on an open problem?',
+  'Where do our Core Anchors (Tier 1) and Peripheral / Partial (Tier 2) papers disagree on an open problem?',
   'Propose a concrete next study to address our top unresolved question.',
 ];
 
@@ -228,7 +228,7 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
                     Text(
                       isFrontierSynthRunning
                           ? 'Synthesizing frontier — updates appear automatically'
-                          : 'Open problems tracked across P1 seeds & P2 papers',
+                          : 'Open problems tracked across Core Anchors (Tier 1) & Peripheral / Partial (Tier 2) papers',
                       style: theme.textTheme.bodySmall?.copyWith(
                         color: isFrontierSynthRunning
                             ? scheme.primary
@@ -447,8 +447,8 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
                                   Text(
                                     allQuestions.isEmpty
                                         ? (isFrontierSynthRunning
-                                            ? 'Analyzing your P1 seeds and P2 papers. New frontier questions will appear here automatically.'
-                                            : 'Frontier questions are synthesized on demand from your P1 seed and P2 papers using your selected reasoning model.')
+                                            ? 'Analyzing your Core Anchors (Tier 1) and Peripheral / Partial (Tier 2) papers. New frontier questions will appear here automatically.'
+                                            : 'Frontier questions are synthesized on demand from your Core Anchors (Tier 1 · Defining) and Peripheral / Partial (Tier 2 · Bridging) papers using your selected reasoning model.')
                                         : 'Try clearing the search query or selecting a different status filter.',
                                     style:
                                         theme.textTheme.bodySmall?.copyWith(
@@ -539,7 +539,7 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
       badgeLabel: 'FRONTIER',
       emptyTitle: 'Explore frontier questions',
       emptyDescription:
-          'Grounded in your living frontier questions, evolution log, P1 seeds, and P2 papers.',
+          'Grounded in your living frontier questions, evolution log, Core Anchors (Tier 1), and Peripheral / Partial (Tier 2) papers.',
       starterPrompts: _kFrontierStarterPrompts,
       draftPrompt: _draftPrompt,
       draftRevision: _draftRevision,

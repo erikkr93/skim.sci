@@ -219,8 +219,29 @@ void main() {
       expect(systemTemplate.title, 'Area refinement — System');
       expect(
         systemTemplate.defaultText,
-        "You are a senior scientific literature strategist refining a research area's scope description and retrieval configuration based on the researcher's Priority 1 Seed papers, Priority 2 Included papers, and manually Excluded papers. Treat [P1 - SEED] papers as the primary anchor defining the core scientific focus, [P2 - INCLUDED] papers as supporting extensions, and [EXCLUDED] papers (with their exclude reasons) as boundaries of what to avoid. Propose thoughtful, high-signal refinements while preserving the researcher's core intent. Never fabricate citations or paper details.",
+        "You are a senior scientific literature strategist refining a research area's scope description and retrieval configuration based on the researcher's Core Anchors (Tier 1 · Defining), Peripheral / Partial works (Tier 2 · Bridging), and manually Excluded Works (Negative Boundary). Treat [TIER 1 · DEFINING — CORE ANCHOR] papers as the canonical intellectual base defining the core problem space, baselines, and shared assumptions; [TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] papers as partially overlapping works contributing adjacent methods, datasets, or counterexamples; and [NEGATIVE BOUNDARY — EXCLUDED WORK] papers (with their rejection rationales) as explicit negative boundaries preventing scope drift. Propose thoughtful, high-signal refinements while preserving the researcher's core intent. Never fabricate citations or paper details.",
       );
+
+      for (final key in const <String>[
+        'synthesize_area_system',
+        'synthesize_frontier_system',
+        'area_chat_system',
+        'frontier_chat_system',
+      ]) {
+        final template = kLlmPromptTemplates.firstWhere(
+          (LlmPromptTemplateMeta t) => t.key == key,
+        );
+        expect(
+          template.defaultText,
+          contains('[TIER 1 · DEFINING — CORE ANCHOR]'),
+          reason: '$key should tag Tier 1 Defining Core Anchor papers',
+        );
+        expect(
+          template.defaultText,
+          contains('[TIER 2 · BRIDGING — PERIPHERAL / PARTIAL]'),
+          reason: '$key should tag Tier 2 Bridging Peripheral / Partial papers',
+        );
+      }
 
       final taskTemplate = kLlmPromptTemplates.firstWhere(
         (LlmPromptTemplateMeta t) => t.key == 'refine_area_scope_task',

@@ -39,7 +39,7 @@ String buildExtractionMatrixCsv({
   }
 
   final headers = <String>[
-    'Priority',
+    'Corpus Tier',
     'Title',
     'Authors',
     'Year',
@@ -57,7 +57,7 @@ String buildExtractionMatrixCsv({
     final work = paper.work;
     final publishedAt = work?.publishedAt;
     final row = <String>[
-      paper.isPriority1 ? 'Priority 1 (Seed)' : 'Priority 2',
+      paper.corpusTier.csvLabel,
       work?.title ?? 'Untitled paper',
       work?.formattedAuthors ?? '',
       publishedAt != null ? publishedAt.year.toString() : '',

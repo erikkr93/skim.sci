@@ -181,6 +181,7 @@ class _HomeShellState extends ConsumerState<HomeShell>
     if (tables.contains('area_candidates')) {
       ref.invalidate(triageCandidatesProvider(areaId));
       ref.invalidate(seedPapersProvider(areaId));
+      ref.invalidate(excludedPapersProvider(areaId));
       ref.invalidate(includedPapersProvider(areaId));
     }
     if (tables.contains('paper_analyses')) {
@@ -247,6 +248,7 @@ class _HomeShellState extends ConsumerState<HomeShell>
       ref.invalidate(scanRunsProvider(areaId));
       ref.invalidate(triageCandidatesProvider(areaId));
       ref.invalidate(seedPapersProvider(areaId));
+      ref.invalidate(excludedPapersProvider(areaId));
       ref.invalidate(includedPapersProvider(areaId));
       ref.invalidate(paperQuestionAnswersProvider(areaId));
       ref.invalidate(paperRelationsProvider);

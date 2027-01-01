@@ -338,6 +338,115 @@ void main() {
       final item = IncludedPaperItem(candidate: promoted);
       expect(item.priority, 1);
       expect(item.isPriority1, isTrue);
+      expect(item.corpusTier, CorpusTier.coreAnchor);
+    });
+  });
+
+  group('CorpusTier nomenclature', () {
+    test('exposes monograph labels, mappings, and tooltip explanations', () {
+      expect(CorpusTier.coreAnchor.priorityValue, 1);
+      expect(CorpusTier.coreAnchor.name, 'Core Anchor');
+      expect(CorpusTier.coreAnchor.pluralName, 'Core Anchors');
+      expect(CorpusTier.coreAnchor.tierLabel, 'Tier 1 · Defining');
+      expect(CorpusTier.coreAnchor.fullLabel, 'Core Anchor · Tier 1 Defining');
+      expect(
+        CorpusTier.coreAnchor.csvLabel,
+        'Tier 1 · Defining (Core Anchor)',
+      );
+      expect(
+        CorpusTier.coreAnchor.tooltipMessage,
+        contains('canonical problem space'),
+      );
+      expect(
+        CorpusTier.coreAnchor.tooltipMessage,
+        contains('Defines what matters (impact)'),
+      );
+
+      expect(CorpusTier.peripheralBridging.priorityValue, 2);
+      expect(CorpusTier.peripheralBridging.name, 'Peripheral / Partial');
+      expect(CorpusTier.peripheralBridging.tierLabel, 'Tier 2 · Bridging');
+      expect(
+        CorpusTier.peripheralBridging.fullLabel,
+        'Peripheral / Partial · Tier 2 Bridging',
+      );
+      expect(
+        CorpusTier.peripheralBridging.csvLabel,
+        'Tier 2 · Bridging (Peripheral / Partial)',
+      );
+      expect(
+        CorpusTier.peripheralBridging.tooltipMessage,
+        contains('Core × Periphery recombinations'),
+      );
+
+      expect(CorpusTier.negativeBoundary.priorityValue, isNull);
+      expect(CorpusTier.negativeBoundary.name, 'Excluded Work');
+      expect(CorpusTier.negativeBoundary.pluralName, 'Excluded Works');
+      expect(CorpusTier.negativeBoundary.tierLabel, 'Negative Boundary');
+      expect(
+        CorpusTier.negativeBoundary.fullLabel,
+        'Excluded Work · Negative Boundary',
+      );
+      expect(
+        CorpusTier.negativeBoundary.csvLabel,
+        'Negative Boundary (Excluded Work)',
+      );
+      expect(
+        CorpusTier.negativeBoundary.tooltipMessage,
+        contains('Prevents scope drift'),
+      );
+
+      expect(CorpusTier.fromPriority(1), CorpusTier.coreAnchor);
+      expect(
+        CorpusTier.fromPriority(2, isSeed: true),
+        CorpusTier.coreAnchor,
+      );
+      expect(CorpusTier.fromPriority(2), CorpusTier.peripheralBridging);
+
+      final now = DateTime.utc(2026, 12, 19);
+      final coreCand = AreaCandidate(
+        id: 'c-core',
+        areaId: 'a1',
+        workId: 'w1',
+        priority: 1,
+        isSeed: true,
+        decision: CandidateDecision.included,
+        discoveredAt: now,
+      );
+      final bridgingCand = AreaCandidate(
+        id: 'c-bridge',
+        areaId: 'a1',
+        workId: 'w2',
+        priority: 2,
+        isSeed: false,
+        decision: CandidateDecision.included,
+        discoveredAt: now,
+      );
+      final excludedCand = AreaCandidate(
+        id: 'c-exc',
+        areaId: 'a1',
+        workId: 'w3',
+        priority: 2,
+        isSeed: false,
+        decision: CandidateDecision.excluded,
+        excludeReason: 'off-topic',
+        discoveredAt: now,
+      );
+
+      expect(coreCand.corpusTier, CorpusTier.coreAnchor);
+      expect(bridgingCand.corpusTier, CorpusTier.peripheralBridging);
+      expect(excludedCand.corpusTier, CorpusTier.negativeBoundary);
+      expect(
+        CorpusTier.fromCandidate(excludedCand),
+        CorpusTier.negativeBoundary,
+      );
+      expect(
+        IncludedPaperItem(candidate: coreCand).corpusTier,
+        CorpusTier.coreAnchor,
+      );
+      expect(
+        IncludedPaperItem(candidate: bridgingCand).corpusTier,
+        CorpusTier.peripheralBridging,
+      );
     });
   });
 
@@ -571,10 +680,22 @@ void main() {
 
       expect(
         csv,
-        startsWith('Priority,Title,Authors,Year,Venue,DOI,arXiv,Findings,Methods\r\n'),
+        startsWith(
+          'Corpus Tier,Title,Authors,Year,Venue,DOI,arXiv,Findings,Methods\r\n',
+        ),
       );
-      expect(csv, contains('Priority 1 (Seed),"Alpha, ""Beta""\nStudy",Ada Lovelace,2026,Nature,10.1000/xyz,,"2x improvement, p < 0.01","Flow ""matching"""'));
-      expect(csv, contains('Priority 2,Gamma Study,Alan Turing,,,,2612.00001,,'));
+      expect(
+        csv,
+        contains(
+          'Tier 1 · Defining (Core Anchor),"Alpha, ""Beta""\nStudy",Ada Lovelace,2026,Nature,10.1000/xyz,,"2x improvement, p < 0.01","Flow ""matching"""',
+        ),
+      );
+      expect(
+        csv,
+        contains(
+          'Tier 2 · Bridging (Peripheral / Partial),Gamma Study,Alan Turing,,,,2612.00001,,',
+        ),
+      );
       expect(csv, isNot(contains('Hidden')));
     });
   });

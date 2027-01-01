@@ -7,10 +7,11 @@ import '../providers/skim_providers.dart';
 import '../theme/skim_theme.dart';
 import '../widgets/area_grounded_chat_pane.dart';
 import '../widgets/area_questions_dialog.dart';
+import '../widgets/status_badges.dart';
 import '../widgets/synthesis_options_dialog.dart';
 
 const List<String> _kStarterPrompts = <String>[
-  'What are the biggest breakthroughs in our seed papers?',
+  'What are the biggest breakthroughs across our Core Anchor papers?',
   'Where do our papers agree or contradict each other?',
   'What high-impact experiment or question should we explore next?',
 ];
@@ -59,7 +60,7 @@ class AreaSynthesisScreen extends StatelessWidget {
       badgeLabel: 'SYNTHESIS',
       emptyTitle: 'Ask about your papers',
       emptyDescription:
-          'Answers are grounded in your P1 seed and P2 included papers and include clickable citations.',
+          'Answers are grounded in your Core Anchors (Tier 1 · Defining) and Peripheral / Partial (Tier 2 · Bridging) papers and include clickable citations.',
       starterPrompts: _kStarterPrompts,
     );
 
@@ -193,7 +194,7 @@ class _SynthesisOverviewPaneState
       count += 1;
       final modelUsed = answer.modelUsed?.trim();
       final metaParts = <String>[
-        'P1 ${answer.seedCount} · P2 ${answer.priority2Count}',
+        'Tier 1 Core Anchors: ${answer.seedCount} · Tier 2 Bridging: ${answer.priority2Count}',
         if (modelUsed != null && modelUsed.isNotEmpty) modelUsed,
         'Updated ${DateFormat.yMMMd().add_Hm().format(answer.generatedAt.toLocal())}',
       ];
@@ -649,7 +650,6 @@ class _SynthesisAnswerBody extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
     final skimColors = SkimColors.of(context);
     final updatedAt =
         DateFormat.yMMMd().add_Hm().format(answer.generatedAt.toLocal());
@@ -670,10 +670,16 @@ class _SynthesisAnswerBody extends StatelessWidget {
                 label: 'Just updated · $relativeAge',
                 accentColor: skimColors.include,
               ),
-            _TelemetryPill(
-              icon: Icons.layers_outlined,
-              label: 'P1 ${answer.seedCount} · P2 ${answer.priority2Count}',
-              accentColor: scheme.primary,
+            CorpusTierBadge(
+              tier: CorpusTier.coreAnchor,
+              compact: true,
+              labelOverride: 'Core Anchors (T1): ${answer.seedCount}',
+            ),
+            CorpusTierBadge(
+              tier: CorpusTier.peripheralBridging,
+              compact: true,
+              labelOverride:
+                  'Peripheral / Partial (T2): ${answer.priority2Count}',
             ),
             if (modelUsed != null && modelUsed.isNotEmpty)
               _TelemetryPill(

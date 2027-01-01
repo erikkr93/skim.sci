@@ -249,7 +249,10 @@ class _AnalysisOptionsDialogState extends ConsumerState<AnalysisOptionsDialog> {
                         },
                       ),
                       ChoiceChip(
-                        label: Text('Re-analyze P1 Seeds (${widget.seedCount})'),
+                        label: Text(
+                          'Re-analyze Core Anchors · T1 (${widget.seedCount})',
+                        ),
+                        tooltip: CorpusTier.coreAnchor.tooltipMessage,
                         selected: _scope == AnalysisScopeOption.seedsOnly,
                         onSelected: widget.seedCount > 0
                             ? (bool selected) {

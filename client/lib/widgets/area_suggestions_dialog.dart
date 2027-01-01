@@ -539,7 +539,7 @@ class _AreaSuggestionsDialogState extends ConsumerState<AreaSuggestionsDialog> {
                             const CircularProgressIndicator(),
                             const SizedBox(height: 14),
                             Text(
-                              'Analyzing seeds, included papers, and exclusions...',
+                              'Analyzing Core Anchors, Peripheral / Partial works, and Negative Boundaries...',
                               style: theme.textTheme.bodyMedium?.copyWith(
                                 color: skimColors.subtleText,
                               ),
@@ -996,13 +996,25 @@ class _AreaSuggestionsDialogState extends ConsumerState<AreaSuggestionsDialog> {
           ),
           const SizedBox(height: 6),
           Text(
-            'Generate suggestions from your Priority 1 seed papers, included '
-            'papers, and manual exclusions. You can review, edit, and selectively '
-            'accept each field before anything changes.',
+            'Generate suggestions from your Core Anchors (Tier 1 · Defining), '
+            'Peripheral / Partial works (Tier 2 · Bridging), and Excluded Works '
+            '(Negative Boundary). Hover over any tier tag below to see how it '
+            'shapes scope refinement.',
             style: theme.textTheme.bodySmall?.copyWith(
               color: skimColors.subtleText,
             ),
             textAlign: TextAlign.center,
+          ),
+          const SizedBox(height: 12),
+          const Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.center,
+            children: <Widget>[
+              CorpusTierBadge(tier: CorpusTier.coreAnchor),
+              CorpusTierBadge(tier: CorpusTier.peripheralBridging),
+              CorpusTierBadge(tier: CorpusTier.negativeBoundary),
+            ],
           ),
         ],
       ),
@@ -1065,18 +1077,27 @@ class _AreaSuggestionsDialogState extends ConsumerState<AreaSuggestionsDialog> {
             ],
           ),
           const SizedBox(height: 8),
-          Text(
-            '${suggestion.seedCount} seeds · '
-            '${suggestion.includedCount} included · '
-            '${suggestion.excludedCount} excluded',
-            style: theme.textTheme.labelSmall?.copyWith(
-              fontFamily: SkimTheme.monoFontFamily,
-              fontWeight: FontWeight.w600,
-              color: theme.colorScheme.onSurface,
-              fontFeatures: const <FontFeature>[
-                FontFeature.tabularFigures(),
-              ],
-            ),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: <Widget>[
+              CorpusTierBadge(
+                tier: CorpusTier.coreAnchor,
+                compact: true,
+                labelOverride: 'Core Anchors (T1): ${suggestion.seedCount}',
+              ),
+              CorpusTierBadge(
+                tier: CorpusTier.peripheralBridging,
+                compact: true,
+                labelOverride:
+                    'Peripheral / Partial (T2): ${suggestion.includedCount}',
+              ),
+              CorpusTierBadge(
+                tier: CorpusTier.negativeBoundary,
+                compact: true,
+                labelOverride: 'Negative Boundary: ${suggestion.excludedCount}',
+              ),
+            ],
           ),
           if (suggestion.rationale.trim().isNotEmpty) ...<Widget>[
             const SizedBox(height: 8),

@@ -22,7 +22,7 @@ enum _PriorityFilter { all, seeds, priority2 }
 enum _StatusDepthFilter { all, needsAnalysis, fulltextReady }
 
 enum _IncludedSortMode {
-  priorityRecent('Priority & recent'),
+  priorityRecent('Tier & recent'),
   novelty('Novelty'),
   publishedDate('Published date');
 
@@ -133,8 +133,8 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
         SnackBar(
           content: Text(
             nextPriority == 1
-                ? 'Promoted to Seed (Priority 1).'
-                : 'Moved to Priority 2.',
+                ? 'Promoted to Core Anchor (Tier 1 · Defining).'
+                : 'Moved to Peripheral / Partial (Tier 2 · Bridging).',
           ),
         ),
       );
@@ -442,8 +442,8 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
                                         _StatusDepthFilter.fulltextReady
                                     ? 'No papers have stored full text awaiting an upgrade.'
                                     : _priorityFilter == _PriorityFilter.seeds
-                                        ? 'No Seed (Priority 1) papers yet. Star a paper to promote it.'
-                                        : 'No Priority 2 papers in this area.',
+                                        ? 'No Core Anchor (Tier 1 · Defining) papers yet. Star a paper to promote it.'
+                                        : 'No Peripheral / Partial (Tier 2 · Bridging) papers in this area.',
                         style: theme.textTheme.bodyMedium?.copyWith(
                           color: skimColors.subtleText,
                         ),
@@ -634,7 +634,7 @@ class _IncludedHeaderBarState extends ConsumerState<_IncludedHeaderBar> {
         modelOverride: options.modelOverride,
       );
       final scopeLabel = switch (options.scope) {
-        AnalysisScopeOption.seedsOnly => 'P1 Seeds',
+        AnalysisScopeOption.seedsOnly => 'Core Anchors (Tier 1)',
         AnalysisScopeOption.allIncluded => 'all included papers',
         AnalysisScopeOption.singlePaper => 'selected paper',
         AnalysisScopeOption.pendingOnly => 'queued & missing Q&A',
@@ -979,6 +979,7 @@ class _IncludedHeaderBarState extends ConsumerState<_IncludedHeaderBar> {
                 children: <Widget>[
                   ChoiceChip(
                     label: Text('All (${widget.totalCount})'),
+                    tooltip: 'Show all included papers across Tier 1 and Tier 2',
                     selected: widget.priorityFilter == _PriorityFilter.all,
                     visualDensity: VisualDensity.compact,
                     onSelected: (_) =>
@@ -990,14 +991,23 @@ class _IncludedHeaderBarState extends ConsumerState<_IncludedHeaderBar> {
                       size: 15,
                       color: skimColors.defer,
                     ),
-                    label: Text('Seeds (${widget.seedCount})'),
+                    label: Text('Core Anchors · T1 (${widget.seedCount})'),
+                    tooltip: CorpusTier.coreAnchor.tooltipMessage,
                     selected: widget.priorityFilter == _PriorityFilter.seeds,
                     visualDensity: VisualDensity.compact,
                     onSelected: (_) =>
                         widget.onPriorityFilterChanged(_PriorityFilter.seeds),
                   ),
                   ChoiceChip(
-                    label: Text('P2 (${widget.priority2Count})'),
+                    avatar: Icon(
+                      Icons.alt_route_rounded,
+                      size: 15,
+                      color: skimColors.info,
+                    ),
+                    label: Text(
+                      'Peripheral / Partial · T2 (${widget.priority2Count})',
+                    ),
+                    tooltip: CorpusTier.peripheralBridging.tooltipMessage,
                     selected:
                         widget.priorityFilter == _PriorityFilter.priority2,
                     visualDensity: VisualDensity.compact,
@@ -1221,19 +1231,10 @@ class _IncludedPaperCard extends StatelessWidget {
                               spacing: 6,
                               runSpacing: 4,
                               children: <Widget>[
-                                if (isSeed)
-                                  StatusPill(
-                                    label: 'P1 Seed',
-                                    color: skimColors.defer,
-                                    icon: Icons.star_rounded,
-                                    compact: true,
-                                  )
-                                else
-                                  StatusPill(
-                                    label: 'P2',
-                                    color: skimColors.neutral,
-                                    compact: true,
-                                  ),
+                                CorpusTierBadge(
+                                  tier: item.corpusTier,
+                                  compact: true,
+                                ),
                                 AnalysisStatusBadge(
                                   status: item.analysisStatus,
                                 ),
@@ -1288,8 +1289,8 @@ class _IncludedPaperCard extends StatelessWidget {
                             ),
                           IconButton(
                             tooltip: isSeed
-                                ? 'Seed (Priority 1) — click to move to Priority 2'
-                                : 'Promote to Seed (Priority 1)',
+                                ? 'Core Anchor (Tier 1 · Defining) — click to move to Peripheral / Partial (Tier 2 · Bridging)'
+                                : 'Promote to Core Anchor (Tier 1 · Defining)',
                             visualDensity: VisualDensity.compact,
                             constraints: const BoxConstraints(
                               minWidth: 30,
@@ -1780,7 +1781,11 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
                                 letterSpacing: 0.3,
                               ),
                               columns: <DataColumn>[
-                                const DataColumn(label: Text('Priority')),
+                                DataColumn(
+                                  tooltip:
+                                      '${CorpusTier.coreAnchor.fullLabel} vs. ${CorpusTier.peripheralBridging.fullLabel}',
+                                  label: const Text('Corpus tier'),
+                                ),
                                 const DataColumn(label: Text('Paper')),
                                 for (final question in activeQuestions)
                                   DataColumn(
@@ -1872,8 +1877,8 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
             children: <Widget>[
               IconButton(
                 tooltip: isSeed
-                    ? 'Seed (P1) — click to move to P2'
-                    : 'Promote to Seed (P1)',
+                    ? 'Core Anchor (Tier 1 · Defining) — click to move to Tier 2'
+                    : 'Promote to Core Anchor (Tier 1 · Defining)',
                 visualDensity: VisualDensity.compact,
                 onPressed: isToggling
                     ? null
@@ -1893,13 +1898,10 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
                         size: 20,
                       ),
               ),
-              Text(
-                isSeed ? 'P1' : 'P2',
-                style: theme.textTheme.labelMedium?.copyWith(
-                  color: isSeed ? skimColors.defer : skimColors.subtleText,
-                  fontFamily: SkimTheme.monoFontFamily,
-                  fontWeight: FontWeight.w700,
-                ),
+              CorpusTierBadge(
+                tier: paper.corpusTier,
+                compact: true,
+                useShortLabel: true,
               ),
             ],
           ),

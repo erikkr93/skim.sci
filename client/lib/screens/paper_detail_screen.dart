@@ -178,8 +178,8 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
         SnackBar(
           content: Text(
             nextPriority == 1
-                ? 'Promoted to Seed (Priority 1).'
-                : 'Moved to Priority 2.',
+                ? 'Promoted to Core Anchor (Tier 1 · Defining).'
+                : 'Moved to Peripheral / Partial (Tier 2 · Bridging).',
           ),
         ),
       );
@@ -583,10 +583,10 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                   spacing: 8,
                   runSpacing: 6,
                   children: <Widget>[
-                    StatusPill(
-                      label: isSeed ? 'P1 Seed' : 'Priority 2',
-                      color: isSeed ? skimColors.defer : skimColors.neutral,
-                      icon: isSeed ? Icons.star_rounded : Icons.label_outline,
+                    CorpusTierBadge(
+                      tier: isSeed
+                          ? CorpusTier.coreAnchor
+                          : CorpusTier.peripheralBridging,
                       compact: false,
                     ),
                     AnalysisStatusBadge(
@@ -694,36 +694,43 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                                 ),
                           label: Text(analyzeButtonLabel),
                         ),
-                        OutlinedButton.icon(
-                          onPressed: _togglingPriority ? null : _togglePriority,
-                          style: isSeed
-                              ? OutlinedButton.styleFrom(
-                                  foregroundColor: skimColors.defer,
-                                  backgroundColor:
-                                      skimColors.defer.withValues(alpha: 0.1),
-                                  side: BorderSide(
-                                    color: skimColors.defer.withValues(
-                                      alpha: 0.55,
+                        Tooltip(
+                          message: isSeed
+                              ? CorpusTier.coreAnchor.tooltipMessage
+                              : 'Promote to ${CorpusTier.coreAnchor.fullLabel}\n${CorpusTier.coreAnchor.epistemicRole}',
+                          child: OutlinedButton.icon(
+                            onPressed: _togglingPriority ? null : _togglePriority,
+                            style: isSeed
+                                ? OutlinedButton.styleFrom(
+                                    foregroundColor: skimColors.defer,
+                                    backgroundColor:
+                                        skimColors.defer.withValues(alpha: 0.1),
+                                    side: BorderSide(
+                                      color: skimColors.defer.withValues(
+                                        alpha: 0.55,
+                                      ),
                                     ),
+                                  )
+                                : null,
+                            icon: _togglingPriority
+                                ? const SizedBox(
+                                    width: 15,
+                                    height: 15,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : Icon(
+                                    isSeed
+                                        ? Icons.star_rounded
+                                        : Icons.star_border_rounded,
+                                    size: 18,
                                   ),
-                                )
-                              : null,
-                          icon: _togglingPriority
-                              ? const SizedBox(
-                                  width: 15,
-                                  height: 15,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                  ),
-                                )
-                              : Icon(
-                                  isSeed
-                                      ? Icons.star_rounded
-                                      : Icons.star_border_rounded,
-                                  size: 18,
-                                ),
-                          label: Text(
-                            isSeed ? 'Seed (P1)' : 'Promote to P1',
+                            label: Text(
+                              isSeed
+                                  ? 'Core Anchor (Tier 1)'
+                                  : 'Promote to Core Anchor',
+                            ),
                           ),
                         ),
                       ],

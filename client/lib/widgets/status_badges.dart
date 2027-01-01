@@ -12,6 +12,7 @@ class StatusPill extends StatelessWidget {
     this.compact = false,
     this.tabularFigures = false,
     this.emphasized = false,
+    this.tooltip,
   });
 
   final String label;
@@ -20,6 +21,7 @@ class StatusPill extends StatelessWidget {
   final bool compact;
   final bool tabularFigures;
   final bool emphasized;
+  final String? tooltip;
 
   @override
   Widget build(BuildContext context) {
@@ -31,7 +33,7 @@ class StatusPill extends StatelessWidget {
         ? (isDark ? 0.58 : 0.48)
         : (isDark ? 0.36 : 0.28);
 
-    return Container(
+    final pill = Container(
       padding: EdgeInsets.symmetric(
         horizontal: compact ? 8 : 10,
         vertical: compact ? 3.5 : 5,
@@ -66,6 +68,61 @@ class StatusPill extends StatelessWidget {
           ),
         ],
       ),
+    );
+
+    final trimmedTooltip = tooltip?.trim();
+    if (trimmedTooltip != null && trimmedTooltip.isNotEmpty) {
+      return MouseRegion(
+        cursor: SystemMouseCursors.help,
+        child: Tooltip(
+          message: trimmedTooltip,
+          child: pill,
+        ),
+      );
+    }
+    return pill;
+  }
+}
+
+class CorpusTierBadge extends StatelessWidget {
+  const CorpusTierBadge({
+    super.key,
+    required this.tier,
+    this.compact = true,
+    this.useShortLabel = false,
+    this.labelOverride,
+    this.tooltipOverride,
+  });
+
+  final CorpusTier tier;
+  final bool compact;
+  final bool useShortLabel;
+  final String? labelOverride;
+  final String? tooltipOverride;
+
+  @override
+  Widget build(BuildContext context) {
+    final skimColors = SkimColors.of(context);
+    final (Color color, IconData icon, bool emphasized) = switch (tier) {
+      CorpusTier.coreAnchor => (skimColors.defer, Icons.star_rounded, true),
+      CorpusTier.peripheralBridging => (
+          skimColors.info,
+          Icons.alt_route_rounded,
+          false,
+        ),
+      CorpusTier.negativeBoundary => (
+          skimColors.exclude,
+          Icons.block_rounded,
+          false,
+        ),
+    };
+    return StatusPill(
+      label: labelOverride ?? (useShortLabel ? tier.shortLabel : tier.fullLabel),
+      color: color,
+      icon: icon,
+      compact: compact,
+      emphasized: emphasized,
+      tooltip: tooltipOverride ?? tier.tooltipMessage,
     );
   }
 }
@@ -242,7 +299,7 @@ class ChannelBadge extends StatelessWidget {
     final theme = Theme.of(context);
     final skimColors = SkimColors.of(context);
     final label = _friendlyChannelName(channel);
-    return Container(
+    final badge = Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       decoration: BoxDecoration(
         color: skimColors.elevatedBg,
@@ -258,6 +315,16 @@ class ChannelBadge extends StatelessWidget {
         ),
       ),
     );
+    if (channel == 'seed') {
+      return MouseRegion(
+        cursor: SystemMouseCursors.help,
+        child: Tooltip(
+          message: CorpusTier.coreAnchor.tooltipMessage,
+          child: badge,
+        ),
+      );
+    }
+    return badge;
   }
 
   String _friendlyChannelName(String raw) {
@@ -269,7 +336,7 @@ class ChannelBadge extends StatelessWidget {
       'epmc' || 'europe_pmc' => 'Europe PMC',
       'semantic_scholar_rec' || 's2_rec' => 'S2 Recs',
       'semantic_scholar_citation' || 'citation' => 'Citation',
-      'seed' => 'Seed',
+      'seed' => 'Core Anchor',
       _ => raw.replaceAll('_', ' '),
     };
   }

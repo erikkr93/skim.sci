@@ -552,7 +552,7 @@ def test_gemini_client_prompts_for_extraction_backfill_and_synthesis() -> None:
     assert "Brief existing summary." in backfill_prompt
     assert "eq-2" in backfill_prompt
 
-    # 3. synthesize_area explicitly marks [PRIORITY 1 - SEED] as primary source
+    # 3. synthesize_area explicitly marks [TIER 1 · DEFINING — CORE ANCHOR] as primary source
     out_synth = client.synthesize_area(
         area_name="ML",
         area_description="Machine learning",
@@ -577,10 +577,10 @@ def test_gemini_client_prompts_for_extraction_backfill_and_synthesis() -> None:
     )
     assert out_synth.answers[0].cited_work_ids == ["seed-1"]
     synth_call = captured_calls[-1]
-    assert "[PRIORITY 1 - SEED]" in synth_call["config"].system_instruction
+    assert "[TIER 1 · DEFINING — CORE ANCHOR]" in synth_call["config"].system_instruction
     assert "primary source" in synth_call["config"].system_instruction.lower()
-    assert "[PRIORITY 1 - SEED]" in synth_call["contents"]
-    assert "[PRIORITY 2]" in synth_call["contents"]
+    assert "[TIER 1 · DEFINING — CORE ANCHOR]" in synth_call["contents"]
+    assert "[TIER 2 · BRIDGING — PERIPHERAL / PARTIAL]" in synth_call["contents"]
     assert "seed-1" in synth_call["contents"]
     assert "p2-1" in synth_call["contents"]
 
@@ -679,8 +679,8 @@ def test_gemini_client_synthesize_frontier_and_prompt_overrides() -> None:
     assert f_call["model"] == "gemini-frontier-default"
     assert f_call["config"].system_instruction == "CUSTOM FRONTIER SYSTEM"
     assert "CUSTOM FRONTIER TASK" in f_call["contents"]
-    assert "[PRIORITY 1 - SEED]" in f_call["contents"]
-    assert "[PRIORITY 2]" in f_call["contents"]
+    assert "[TIER 1 · DEFINING — CORE ANCHOR]" in f_call["contents"]
+    assert "[TIER 2 · BRIDGING — PERIPHERAL / PARTIAL]" in f_call["contents"]
     assert "supporting_work_id" in f_call["contents"]
     assert "fq-1" in f_call["contents"]
     assert "momentum_score" in f_call["contents"]
@@ -1140,14 +1140,14 @@ def test_gemini_client_suggest_area_refinement_formats_feedback_and_guidance() -
     prompt = call["contents"]
     assert "CUSTOM REFINE TASK" in prompt
     assert "Emphasize generative backbone design over docking." in prompt
-    assert "[P1 - SEED]" in prompt
+    assert "[TIER 1 · DEFINING — CORE ANCHOR]" in prompt
     assert "Seed Backbone Paper (2025)" in prompt
     assert "A" * 347 + "..." in prompt
     assert "A" * 400 not in prompt
-    assert "[P2 - INCLUDED]" in prompt
+    assert "[TIER 2 · BRIDGING — PERIPHERAL / PARTIAL]" in prompt
     assert "Extension Paper (2026)" in prompt
     assert "Helpful extension." in prompt
-    assert "[EXCLUDED]" in prompt
+    assert "[NEGATIVE BOUNDARY — EXCLUDED WORK]" in prompt
     assert "[exclude_reason: clinical_only]" in prompt
     assert "pending_suggestions" not in prompt
     assert "last_suggestion_fingerprint" not in prompt

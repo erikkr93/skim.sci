@@ -331,7 +331,7 @@ class _AreaEditorDialogState extends State<AreaEditorDialog> {
                               color: scheme.primary,
                             ),
                             title: const Text(
-                              'Suggest refinements from Seeds & feedback…',
+                              'Suggest refinements from Core Anchors & feedback…',
                             ),
                             subtitle: Text(
                               'Review and edit non-destructive proposals before updating scope or queries.',

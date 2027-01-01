@@ -281,6 +281,25 @@ class SkimRepository {
     return rows.map(AreaCandidate.fromJson).toList();
   }
 
+  /// Lists manually excluded works (Negative Boundaries), excluding automatic
+  /// low-match auto-declines while preserving rows where `exclude_reason` is null.
+  Future<List<AreaCandidate>> listExcludedPapers(String areaId) async {
+    final rows = await _client
+        .from('area_candidates')
+        .select('*, works($_workColumns)')
+        .eq('area_id', areaId)
+        .eq('decision', CandidateDecision.excluded.value)
+        .or('exclude_reason.is.null,exclude_reason.neq.auto_declined_low_match')
+        .order('decided_at', ascending: false, nullsFirst: false)
+        .order('discovered_at', ascending: false);
+    return rows
+        .map(AreaCandidate.fromJson)
+        .where(
+          (AreaCandidate c) => c.excludeReason != 'auto_declined_low_match',
+        )
+        .toList();
+  }
+
   // --- Candidates & Triage ---
 
   Future<List<AreaCandidate>> listTriageCandidates(String areaId) async {

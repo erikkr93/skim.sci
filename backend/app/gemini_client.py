@@ -240,12 +240,14 @@ class GeminiClient:
             f"Current description: {description}\n"
             f"Current active query_config: {json.dumps(active_config, ensure_ascii=False)}\n"
             f"{guidance_block}\n"
-            f"[P1 - SEED] papers (primary anchor — showing up to 20 of {len(seed_works)}):\n"
+            f"[TIER 1 · DEFINING — CORE ANCHOR] papers "
+            f"(canonical intellectual base — showing up to 20 of {len(seed_works)}):\n"
             f"{seed_block}\n\n"
-            f"[P2 - INCLUDED] papers (supporting extensions — showing up to 20 of "
-            f"{len(p2_included_works)}):\n"
+            f"[TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] papers "
+            f"(adjacent bridging works — showing up to 20 of {len(p2_included_works)}):\n"
             f"{p2_block}\n\n"
-            f"[EXCLUDED] papers (boundaries to avoid — showing up to 15 of {len(excluded_works)}):\n"
+            f"[NEGATIVE BOUNDARY — EXCLUDED WORK] papers "
+            f"(boundaries to avoid — showing up to 15 of {len(excluded_works)}):\n"
             f"{exc_block}\n\n"
             f"{task}\n\n"
             "Return valid JSON matching the AreaRefinementOutput schema."
@@ -530,8 +532,13 @@ class GeminiClient:
         system = resolve_prompt(prompts, "synthesize_area_system")
         task = resolve_prompt(prompts, "synthesize_area_task")
 
-        p1_block = [_format_synthesis_paper(p, "[PRIORITY 1 - SEED]") for p in seed_papers]
-        p2_block = [_format_synthesis_paper(p, "[PRIORITY 2]") for p in priority2_papers]
+        p1_block = [
+            _format_synthesis_paper(p, "[TIER 1 · DEFINING — CORE ANCHOR]") for p in seed_papers
+        ]
+        p2_block = [
+            _format_synthesis_paper(p, "[TIER 2 · BRIDGING — PERIPHERAL / PARTIAL]")
+            for p in priority2_papers
+        ]
         frontier_summary = [
             {
                 "id": q.get("id"),
@@ -553,9 +560,10 @@ class GeminiClient:
         prompt = (
             f"Scientific area: {area_name}\n"
             f"Area description: {area_description}\n\n"
-            f"[PRIORITY 1 - SEED] Papers (PRIMARY SOURCE — {len(p1_block)} papers):\n"
+            f"[TIER 1 · DEFINING — CORE ANCHOR] Papers (PRIMARY SOURCE — {len(p1_block)} papers):\n"
             f"{json.dumps(p1_block, ensure_ascii=False)}\n\n"
-            f"[PRIORITY 2] Papers (SUPPORTING CONTEXT — {len(p2_block)} papers):\n"
+            f"[TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] Papers "
+            f"(BRIDGING CONTEXT — {len(p2_block)} papers):\n"
             f"{json.dumps(p2_block, ensure_ascii=False)}\n\n"
             f"Living frontier scientific questions in this area:\n"
             f"{json.dumps(frontier_summary, ensure_ascii=False)}\n\n"
@@ -594,8 +602,13 @@ class GeminiClient:
         system = resolve_prompt(prompts, "synthesize_frontier_system")
         task = resolve_prompt(prompts, "synthesize_frontier_task")
 
-        p1_block = [_format_synthesis_paper(p, "[PRIORITY 1 - SEED]") for p in seed_papers]
-        p2_block = [_format_synthesis_paper(p, "[PRIORITY 2]") for p in priority2_papers]
+        p1_block = [
+            _format_synthesis_paper(p, "[TIER 1 · DEFINING — CORE ANCHOR]") for p in seed_papers
+        ]
+        p2_block = [
+            _format_synthesis_paper(p, "[TIER 2 · BRIDGING — PERIPHERAL / PARTIAL]")
+            for p in priority2_papers
+        ]
         frontier_summary = [
             {
                 "id": q.get("id"),
@@ -610,9 +623,10 @@ class GeminiClient:
         prompt = (
             f"Scientific area: {area_name}\n"
             f"Area description: {area_description}\n\n"
-            f"[PRIORITY 1 - SEED] Papers (PRIMARY SOURCE — {len(p1_block)} papers):\n"
+            f"[TIER 1 · DEFINING — CORE ANCHOR] Papers (PRIMARY SOURCE — {len(p1_block)} papers):\n"
             f"{json.dumps(p1_block, ensure_ascii=False)}\n\n"
-            f"[PRIORITY 2] Papers (SUPPORTING CONTEXT — {len(p2_block)} papers):\n"
+            f"[TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] Papers "
+            f"(BRIDGING CONTEXT — {len(p2_block)} papers):\n"
             f"{json.dumps(p2_block, ensure_ascii=False)}\n\n"
             f"Existing active frontier scientific questions:\n"
             f"{json.dumps(frontier_summary, ensure_ascii=False)}\n\n"

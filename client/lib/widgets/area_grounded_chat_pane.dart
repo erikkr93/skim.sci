@@ -6,6 +6,7 @@ import '../models/llm_defaults.dart';
 import '../models/skim_models.dart';
 import '../providers/skim_providers.dart';
 import '../theme/skim_theme.dart';
+import 'status_badges.dart';
 
 const String _kResetModelSentinel = '__reset_default_model__';
 
@@ -39,8 +40,9 @@ class AreaGroundedChatPane extends ConsumerStatefulWidget {
     required this.emptyTitle,
     required this.emptyDescription,
     required this.starterPrompts,
-    this.composerHintSeeds = 'Ask across your P1 seed papers...',
-    this.composerHintAll = 'Ask across your seed (P1) and P2 papers...',
+    this.composerHintSeeds = 'Ask across your Core Anchor (Tier 1) papers...',
+    this.composerHintAll =
+        'Ask across Core Anchors (Tier 1) and Peripheral / Partial (Tier 2) papers...',
     this.draftPrompt,
     this.draftRevision = 0,
   });
@@ -553,14 +555,17 @@ class _AreaGroundedChatPaneState extends ConsumerState<AreaGroundedChatPane> {
     );
 
     final scopeSelector = SegmentedButton<String>(
-      segments: const <ButtonSegment<String>>[
+      segments: <ButtonSegment<String>>[
         ButtonSegment<String>(
           value: 'seeds_only',
-          label: Text('P1 Seeds'),
+          tooltip: CorpusTier.coreAnchor.tooltipMessage,
+          label: const Text('Core Anchors (T1)'),
         ),
         ButtonSegment<String>(
           value: 'all_included',
-          label: Text('P1 + P2'),
+          tooltip:
+              '${CorpusTier.coreAnchor.fullLabel} + ${CorpusTier.peripheralBridging.fullLabel}',
+          label: const Text('T1 + T2 Bridging'),
         ),
       ],
       selected: <String>{_scope},
@@ -818,9 +823,6 @@ class _ChatEmptyState extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final skimColors = SkimColors.of(context);
-    final scopeLabel = scope == 'seeds_only'
-        ? 'Scope: P1 seed papers'
-        : 'Scope: P1 seed + P2 included papers';
 
     return Center(
       child: SingleChildScrollView(
@@ -860,21 +862,21 @@ class _ChatEmptyState extends StatelessWidget {
                 textAlign: TextAlign.center,
               ),
               const SizedBox(height: 8),
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-                decoration: BoxDecoration(
-                  color: skimColors.elevatedBg.withValues(alpha: 0.7),
-                  borderRadius: BorderRadius.circular(999),
-                  border: Border.all(color: skimColors.border),
-                ),
-                child: Text(
-                  scopeLabel,
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    fontFamily: SkimTheme.monoFontFamily,
-                    color: skimColors.subtleText,
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                alignment: WrapAlignment.center,
+                children: <Widget>[
+                  const CorpusTierBadge(
+                    tier: CorpusTier.coreAnchor,
+                    compact: true,
                   ),
-                ),
+                  if (scope != 'seeds_only')
+                    const CorpusTierBadge(
+                      tier: CorpusTier.peripheralBridging,
+                      compact: true,
+                    ),
+                ],
               ),
               if (!isLoadingPapers && includedPaperCount == 0) ...<Widget>[
                 const SizedBox(height: 14),
@@ -900,7 +902,7 @@ class _ChatEmptyState extends StatelessWidget {
                       const SizedBox(width: 10),
                       Expanded(
                         child: Text(
-                          'No included papers in this area yet. Triage candidates or add seeds for grounded citations.',
+                          'No included papers in this area yet. Triage candidates or add Core Anchors for grounded citations.',
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: scheme.onSurface,
                           ),
@@ -1179,8 +1181,10 @@ class CitedPapersWrap extends StatelessWidget {
     final item = paperById[workId];
     final rawTitle = item?.work?.title.trim() ?? '';
     if (rawTitle.isNotEmpty) {
-      final tag = (item != null && item.isPriority1) ? ' [P1 Seed]' : '';
-      return '$rawTitle$tag';
+      final tier = item?.corpusTier;
+      final suffix =
+          tier != null ? '\n[${tier.fullLabel}] ${tier.epistemicRole}' : '';
+      return '$rawTitle$suffix';
     }
     return 'Open paper $workId';
   }

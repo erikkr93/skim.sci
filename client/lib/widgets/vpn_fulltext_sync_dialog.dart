@@ -867,10 +867,10 @@ class _VpnFulltextSyncDialogState extends ConsumerState<VpnFulltextSyncDialog> {
                                         Row(
                                           children: <Widget>[
                                             if (row.item.isPriority1) ...<Widget>[
-                                              StatusPill(
-                                                label: 'P1',
-                                                color: skimColors.defer,
+                                              const CorpusTierBadge(
+                                                tier: CorpusTier.coreAnchor,
                                                 compact: true,
+                                                useShortLabel: true,
                                               ),
                                               const SizedBox(width: 6),
                                             ],
