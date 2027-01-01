@@ -17,17 +17,143 @@ import 'paper_detail_screen.dart';
 
 enum _IncludedViewMode { cards, table }
 
-enum _PriorityFilter { all, seeds, priority2 }
+enum IncludedPriorityFilter { all, seeds, priority2 }
 
-enum _StatusDepthFilter { all, needsAnalysis, fulltextReady }
+enum StatusDepthFilter { all, missingFulltext, needsAnalysis, fulltextReady }
 
-enum _IncludedSortMode {
+enum IncludedSortMode {
   priorityRecent('Tier & recent'),
+  missingFulltext('Missing full text'),
   novelty('Novelty'),
   publishedDate('Published date');
 
-  const _IncludedSortMode(this.label);
+  const IncludedSortMode(this.label);
   final String label;
+}
+
+bool _paperNeedsAnalysis(IncludedPaperItem item) {
+  final s = item.analysisStatus;
+  return s == AnalysisStatus.queued ||
+      s == AnalysisStatus.processing ||
+      s == AnalysisStatus.failed;
+}
+
+bool _paperIsFulltextReadyUpgrade(IncludedPaperItem item) {
+  return item.hasStoredFulltext &&
+      item.analysisDepth == AnalysisDepth.abstractOnly;
+}
+
+bool _paperMatchesQuery(IncludedPaperItem item, String needle) {
+  final work = item.work;
+  if (work != null) {
+    if (work.title.toLowerCase().contains(needle)) return true;
+    if (work.formattedAuthors.toLowerCase().contains(needle)) return true;
+    if ((work.venue?.toLowerCase() ?? '').contains(needle)) return true;
+    if ((work.doi?.toLowerCase() ?? '').contains(needle)) return true;
+    if ((work.arxivId?.toLowerCase() ?? '').contains(needle)) return true;
+  }
+  final analysis = item.analysis;
+  if (analysis != null) {
+    if ((analysis.mainFindingsSummary?.toLowerCase() ?? '').contains(needle)) {
+      return true;
+    }
+    for (final tag in analysis.methodsTags) {
+      if (tag.toLowerCase().contains(needle)) return true;
+    }
+    for (final ds in analysis.datasetsTags) {
+      if (ds.toLowerCase().contains(needle)) return true;
+    }
+  }
+  return false;
+}
+
+/// Pure filter and sort helper for Included Papers (shared by Cards, Table, and tests).
+List<IncludedPaperItem> filterAndSortIncludedPapers({
+  required List<IncludedPaperItem> items,
+  IncludedPriorityFilter priorityFilter = IncludedPriorityFilter.all,
+  StatusDepthFilter statusDepthFilter = StatusDepthFilter.all,
+  IncludedSortMode sortMode = IncludedSortMode.priorityRecent,
+  String searchQuery = '',
+}) {
+  final byPriority = switch (priorityFilter) {
+    IncludedPriorityFilter.all => items,
+    IncludedPriorityFilter.seeds =>
+      items.where((IncludedPaperItem i) => i.isPriority1).toList(),
+    IncludedPriorityFilter.priority2 =>
+      items.where((IncludedPaperItem i) => !i.isPriority1).toList(),
+  };
+  final byStatus = switch (statusDepthFilter) {
+    StatusDepthFilter.all => byPriority,
+    StatusDepthFilter.missingFulltext =>
+      byPriority.where((IncludedPaperItem i) => !i.hasStoredFulltext).toList(),
+    StatusDepthFilter.needsAnalysis =>
+      byPriority.where(_paperNeedsAnalysis).toList(),
+    StatusDepthFilter.fulltextReady =>
+      byPriority.where(_paperIsFulltextReadyUpgrade).toList(),
+  };
+  final needle = searchQuery.trim().toLowerCase();
+  final filtered = needle.isEmpty
+      ? List<IncludedPaperItem>.from(byStatus)
+      : byStatus
+          .where((IncludedPaperItem item) => _paperMatchesQuery(item, needle))
+          .toList();
+
+  int compareDatesDesc(IncludedPaperItem a, IncludedPaperItem b) {
+    final da = a.work?.publishedAt;
+    final db = b.work?.publishedAt;
+    if (da != null && db != null) return db.compareTo(da);
+    if (da != null) return -1;
+    if (db != null) return 1;
+    return 0;
+  }
+
+  int compareTitles(IncludedPaperItem a, IncludedPaperItem b) {
+    return (a.work?.title ?? '')
+        .toLowerCase()
+        .compareTo((b.work?.title ?? '').toLowerCase());
+  }
+
+  filtered.sort((IncludedPaperItem a, IncludedPaperItem b) {
+    switch (sortMode) {
+      case IncludedSortMode.priorityRecent:
+        if (a.isPriority1 != b.isPriority1) return a.isPriority1 ? -1 : 1;
+        final d = compareDatesDesc(a, b);
+        if (d != 0) return d;
+        return compareTitles(a, b);
+      case IncludedSortMode.missingFulltext:
+        if (a.hasStoredFulltext != b.hasStoredFulltext) {
+          return a.hasStoredFulltext ? 1 : -1;
+        }
+        if (a.isPriority1 != b.isPriority1) return a.isPriority1 ? -1 : 1;
+        if (a.hasStoredFulltext && b.hasStoredFulltext) {
+          final aUpgrade = _paperIsFulltextReadyUpgrade(a);
+          final bUpgrade = _paperIsFulltextReadyUpgrade(b);
+          if (aUpgrade != bUpgrade) return aUpgrade ? -1 : 1;
+        }
+        final d = compareDatesDesc(a, b);
+        if (d != 0) return d;
+        return compareTitles(a, b);
+      case IncludedSortMode.novelty:
+        final na = a.analysis?.noveltyScore;
+        final nb = b.analysis?.noveltyScore;
+        if (na != null && nb != null && na != nb) {
+          return nb.compareTo(na);
+        }
+        if (na != null && nb == null) return -1;
+        if (na == null && nb != null) return 1;
+        if (a.isPriority1 != b.isPriority1) return a.isPriority1 ? -1 : 1;
+        final d = compareDatesDesc(a, b);
+        if (d != 0) return d;
+        return compareTitles(a, b);
+      case IncludedSortMode.publishedDate:
+        final d = compareDatesDesc(a, b);
+        if (d != 0) return d;
+        if (a.isPriority1 != b.isPriority1) return a.isPriority1 ? -1 : 1;
+        return compareTitles(a, b);
+    }
+  });
+
+  return filtered;
 }
 
 enum _FulltextMenuAction { batchPdf, vpnFetch, refresh }
@@ -89,9 +215,9 @@ class IncludedPapersScreen extends ConsumerStatefulWidget {
 class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
   final TextEditingController _searchController = TextEditingController();
   _IncludedViewMode _viewMode = _IncludedViewMode.cards;
-  _PriorityFilter _priorityFilter = _PriorityFilter.all;
-  _StatusDepthFilter _statusDepthFilter = _StatusDepthFilter.all;
-  _IncludedSortMode _sortMode = _IncludedSortMode.priorityRecent;
+  IncludedPriorityFilter _priorityFilter = IncludedPriorityFilter.all;
+  StatusDepthFilter _statusDepthFilter = StatusDepthFilter.all;
+  IncludedSortMode _sortMode = IncludedSortMode.priorityRecent;
   String _searchQuery = '';
   final Set<String> _togglingCandidateIds = <String>{};
 
@@ -110,8 +236,8 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
     _searchController.clear();
     setState(() {
       _searchQuery = '';
-      _priorityFilter = _PriorityFilter.all;
-      _statusDepthFilter = _StatusDepthFilter.all;
+      _priorityFilter = IncludedPriorityFilter.all;
+      _statusDepthFilter = StatusDepthFilter.all;
     });
   }
 
@@ -150,108 +276,14 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
     }
   }
 
-  bool _matchesQuery(IncludedPaperItem item, String needle) {
-    final work = item.work;
-    if (work != null) {
-      if (work.title.toLowerCase().contains(needle)) return true;
-      if (work.formattedAuthors.toLowerCase().contains(needle)) return true;
-      if ((work.venue?.toLowerCase() ?? '').contains(needle)) return true;
-      if ((work.doi?.toLowerCase() ?? '').contains(needle)) return true;
-      if ((work.arxivId?.toLowerCase() ?? '').contains(needle)) return true;
-    }
-    final analysis = item.analysis;
-    if (analysis != null) {
-      if ((analysis.mainFindingsSummary?.toLowerCase() ?? '')
-          .contains(needle)) {
-        return true;
-      }
-      for (final tag in analysis.methodsTags) {
-        if (tag.toLowerCase().contains(needle)) return true;
-      }
-      for (final ds in analysis.datasetsTags) {
-        if (ds.toLowerCase().contains(needle)) return true;
-      }
-    }
-    return false;
-  }
-
-  static bool _needsAnalysis(IncludedPaperItem item) {
-    final s = item.analysisStatus;
-    return s == AnalysisStatus.queued ||
-        s == AnalysisStatus.processing ||
-        s == AnalysisStatus.failed;
-  }
-
-  static bool _isFulltextReadyUpgrade(IncludedPaperItem item) {
-    return item.hasStoredFulltext &&
-        item.analysisDepth == AnalysisDepth.abstractOnly;
-  }
-
   List<IncludedPaperItem> _applyFilterAndSort(List<IncludedPaperItem> items) {
-    final byPriority = switch (_priorityFilter) {
-      _PriorityFilter.all => items,
-      _PriorityFilter.seeds =>
-        items.where((IncludedPaperItem i) => i.isPriority1).toList(),
-      _PriorityFilter.priority2 =>
-        items.where((IncludedPaperItem i) => !i.isPriority1).toList(),
-    };
-    final byStatus = switch (_statusDepthFilter) {
-      _StatusDepthFilter.all => byPriority,
-      _StatusDepthFilter.needsAnalysis =>
-        byPriority.where(_needsAnalysis).toList(),
-      _StatusDepthFilter.fulltextReady =>
-        byPriority.where(_isFulltextReadyUpgrade).toList(),
-    };
-    final needle = _searchQuery.trim().toLowerCase();
-    final filtered = needle.isEmpty
-        ? List<IncludedPaperItem>.from(byStatus)
-        : byStatus
-            .where((IncludedPaperItem item) => _matchesQuery(item, needle))
-            .toList();
-
-    int compareDatesDesc(IncludedPaperItem a, IncludedPaperItem b) {
-      final da = a.work?.publishedAt;
-      final db = b.work?.publishedAt;
-      if (da != null && db != null) return db.compareTo(da);
-      if (da != null) return -1;
-      if (db != null) return 1;
-      return 0;
-    }
-
-    int compareTitles(IncludedPaperItem a, IncludedPaperItem b) {
-      return (a.work?.title ?? '')
-          .toLowerCase()
-          .compareTo((b.work?.title ?? '').toLowerCase());
-    }
-
-    filtered.sort((IncludedPaperItem a, IncludedPaperItem b) {
-      switch (_sortMode) {
-        case _IncludedSortMode.priorityRecent:
-          if (a.isPriority1 != b.isPriority1) return a.isPriority1 ? -1 : 1;
-          final d = compareDatesDesc(a, b);
-          if (d != 0) return d;
-          return compareTitles(a, b);
-        case _IncludedSortMode.novelty:
-          final na = a.analysis?.noveltyScore;
-          final nb = b.analysis?.noveltyScore;
-          if (na != null && nb != null && na != nb) {
-            return nb.compareTo(na);
-          }
-          if (na != null && nb == null) return -1;
-          if (na == null && nb != null) return 1;
-          if (a.isPriority1 != b.isPriority1) return a.isPriority1 ? -1 : 1;
-          final d = compareDatesDesc(a, b);
-          if (d != 0) return d;
-          return compareTitles(a, b);
-        case _IncludedSortMode.publishedDate:
-          final d = compareDatesDesc(a, b);
-          if (d != 0) return d;
-          if (a.isPriority1 != b.isPriority1) return a.isPriority1 ? -1 : 1;
-          return compareTitles(a, b);
-      }
-    });
-
-    return filtered;
+    return filterAndSortIncludedPapers(
+      items: items,
+      priorityFilter: _priorityFilter,
+      statusDepthFilter: _statusDepthFilter,
+      sortMode: _sortMode,
+      searchQuery: _searchQuery,
+    );
   }
 
   @override
@@ -340,12 +372,16 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
                   item.analysisStatus == AnalysisStatus.queued,
             )
             .length;
-        final needsAnalysisCount = items.where(_needsAnalysis).length;
-        final fulltextReadyCount = items.where(_isFulltextReadyUpgrade).length;
+        final missingFulltextCount = items
+            .where((IncludedPaperItem item) => !item.hasStoredFulltext)
+            .length;
+        final needsAnalysisCount = items.where(_paperNeedsAnalysis).length;
+        final fulltextReadyCount =
+            items.where(_paperIsFulltextReadyUpgrade).length;
         final filteredItems = _applyFilterAndSort(items);
         final hasActiveFilter = _searchQuery.trim().isNotEmpty ||
-            _priorityFilter != _PriorityFilter.all ||
-            _statusDepthFilter != _StatusDepthFilter.all;
+            _priorityFilter != IncludedPriorityFilter.all ||
+            _statusDepthFilter != StatusDepthFilter.all;
 
         final toolbar = _IncludedHeaderBar(
           area: area,
@@ -355,6 +391,7 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
           seedCount: seedCount,
           priority2Count: p2Count,
           queuedCount: queuedCount,
+          missingFulltextCount: missingFulltextCount,
           needsAnalysisCount: needsAnalysisCount,
           fulltextReadyCount: fulltextReadyCount,
           seedWorkIds: seedWorkIds,
@@ -372,13 +409,13 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
           onViewModeChanged: (_IncludedViewMode mode) {
             setState(() => _viewMode = mode);
           },
-          onPriorityFilterChanged: (_PriorityFilter filter) {
+          onPriorityFilterChanged: (IncludedPriorityFilter filter) {
             setState(() => _priorityFilter = filter);
           },
-          onStatusDepthFilterChanged: (_StatusDepthFilter filter) {
+          onStatusDepthFilterChanged: (StatusDepthFilter filter) {
             setState(() => _statusDepthFilter = filter);
           },
-          onSortModeChanged: (_IncludedSortMode mode) {
+          onSortModeChanged: (IncludedSortMode mode) {
             setState(() => _sortMode = mode);
           },
         );
@@ -436,14 +473,18 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
                         _searchQuery.trim().isNotEmpty
                             ? 'No papers match "${_searchQuery.trim()}".'
                             : _statusDepthFilter ==
-                                    _StatusDepthFilter.needsAnalysis
-                                ? 'No papers currently need analysis.'
+                                    StatusDepthFilter.missingFulltext
+                                ? 'All papers in this view already have stored full text.'
                                 : _statusDepthFilter ==
-                                        _StatusDepthFilter.fulltextReady
-                                    ? 'No papers have stored full text awaiting an upgrade.'
-                                    : _priorityFilter == _PriorityFilter.seeds
-                                        ? 'No Core Anchor (Tier 1 · Defining) papers yet. Star a paper to promote it.'
-                                        : 'No Peripheral / Partial (Tier 2 · Bridging) papers in this area.',
+                                        StatusDepthFilter.needsAnalysis
+                                    ? 'No papers currently need analysis.'
+                                    : _statusDepthFilter ==
+                                            StatusDepthFilter.fulltextReady
+                                        ? 'No papers have stored full text awaiting an upgrade.'
+                                        : _priorityFilter ==
+                                                IncludedPriorityFilter.seeds
+                                            ? 'No Core Anchor (Tier 1 · Defining) papers yet. Star a paper to promote it.'
+                                            : 'No Peripheral / Partial (Tier 2 · Bridging) papers in this area.',
                         style: theme.textTheme.bodyMedium?.copyWith(
                           color: skimColors.subtleText,
                         ),
@@ -554,6 +595,7 @@ class _IncludedHeaderBar extends ConsumerStatefulWidget {
     required this.seedCount,
     required this.priority2Count,
     required this.queuedCount,
+    required this.missingFulltextCount,
     required this.needsAnalysisCount,
     required this.fulltextReadyCount,
     required this.seedWorkIds,
@@ -579,22 +621,23 @@ class _IncludedHeaderBar extends ConsumerStatefulWidget {
   final int seedCount;
   final int priority2Count;
   final int queuedCount;
+  final int missingFulltextCount;
   final int needsAnalysisCount;
   final int fulltextReadyCount;
   final List<String> seedWorkIds;
   final List<String> allWorkIds;
   final _IncludedViewMode viewMode;
-  final _PriorityFilter priorityFilter;
-  final _StatusDepthFilter statusDepthFilter;
-  final _IncludedSortMode sortMode;
+  final IncludedPriorityFilter priorityFilter;
+  final StatusDepthFilter statusDepthFilter;
+  final IncludedSortMode sortMode;
   final TextEditingController searchController;
   final String searchQuery;
   final ValueChanged<String> onSearchChanged;
   final VoidCallback onClearSearch;
   final ValueChanged<_IncludedViewMode> onViewModeChanged;
-  final ValueChanged<_PriorityFilter> onPriorityFilterChanged;
-  final ValueChanged<_StatusDepthFilter> onStatusDepthFilterChanged;
-  final ValueChanged<_IncludedSortMode> onSortModeChanged;
+  final ValueChanged<IncludedPriorityFilter> onPriorityFilterChanged;
+  final ValueChanged<StatusDepthFilter> onStatusDepthFilterChanged;
+  final ValueChanged<IncludedSortMode> onSortModeChanged;
 
   @override
   ConsumerState<_IncludedHeaderBar> createState() => _IncludedHeaderBarState();
@@ -980,10 +1023,12 @@ class _IncludedHeaderBarState extends ConsumerState<_IncludedHeaderBar> {
                   ChoiceChip(
                     label: Text('All (${widget.totalCount})'),
                     tooltip: 'Show all included papers across Tier 1 and Tier 2',
-                    selected: widget.priorityFilter == _PriorityFilter.all,
+                    selected:
+                        widget.priorityFilter == IncludedPriorityFilter.all,
                     visualDensity: VisualDensity.compact,
-                    onSelected: (_) =>
-                        widget.onPriorityFilterChanged(_PriorityFilter.all),
+                    onSelected: (_) => widget.onPriorityFilterChanged(
+                      IncludedPriorityFilter.all,
+                    ),
                   ),
                   ChoiceChip(
                     avatar: Icon(
@@ -993,10 +1038,12 @@ class _IncludedHeaderBarState extends ConsumerState<_IncludedHeaderBar> {
                     ),
                     label: Text('Core Anchors · T1 (${widget.seedCount})'),
                     tooltip: CorpusTier.coreAnchor.tooltipMessage,
-                    selected: widget.priorityFilter == _PriorityFilter.seeds,
+                    selected:
+                        widget.priorityFilter == IncludedPriorityFilter.seeds,
                     visualDensity: VisualDensity.compact,
-                    onSelected: (_) =>
-                        widget.onPriorityFilterChanged(_PriorityFilter.seeds),
+                    onSelected: (_) => widget.onPriorityFilterChanged(
+                      IncludedPriorityFilter.seeds,
+                    ),
                   ),
                   ChoiceChip(
                     avatar: Icon(
@@ -1008,17 +1055,39 @@ class _IncludedHeaderBarState extends ConsumerState<_IncludedHeaderBar> {
                       'Peripheral / Partial · T2 (${widget.priority2Count})',
                     ),
                     tooltip: CorpusTier.peripheralBridging.tooltipMessage,
-                    selected:
-                        widget.priorityFilter == _PriorityFilter.priority2,
+                    selected: widget.priorityFilter ==
+                        IncludedPriorityFilter.priority2,
                     visualDensity: VisualDensity.compact,
-                    onSelected: (_) => widget
-                        .onPriorityFilterChanged(_PriorityFilter.priority2),
+                    onSelected: (_) => widget.onPriorityFilterChanged(
+                      IncludedPriorityFilter.priority2,
+                    ),
                   ),
                   Container(
                     width: 1,
                     height: 20,
                     margin: const EdgeInsets.symmetric(horizontal: 2),
                     color: skimColors.border,
+                  ),
+                  FilterChip(
+                    avatar: Icon(
+                      Icons.description_outlined,
+                      size: 15,
+                      color: widget.missingFulltextCount > 0
+                          ? skimColors.defer
+                          : skimColors.subtleText,
+                    ),
+                    label: Text(
+                      'Missing full text (${widget.missingFulltextCount})',
+                    ),
+                    selected: widget.statusDepthFilter ==
+                        StatusDepthFilter.missingFulltext,
+                    visualDensity: VisualDensity.compact,
+                    onSelected: (bool selected) =>
+                        widget.onStatusDepthFilterChanged(
+                      selected
+                          ? StatusDepthFilter.missingFulltext
+                          : StatusDepthFilter.all,
+                    ),
                   ),
                   FilterChip(
                     avatar: Icon(
@@ -1030,18 +1099,18 @@ class _IncludedHeaderBarState extends ConsumerState<_IncludedHeaderBar> {
                     ),
                     label: Text('Needs analysis (${widget.needsAnalysisCount})'),
                     selected: widget.statusDepthFilter ==
-                        _StatusDepthFilter.needsAnalysis,
+                        StatusDepthFilter.needsAnalysis,
                     visualDensity: VisualDensity.compact,
                     onSelected: (bool selected) =>
                         widget.onStatusDepthFilterChanged(
                       selected
-                          ? _StatusDepthFilter.needsAnalysis
-                          : _StatusDepthFilter.all,
+                          ? StatusDepthFilter.needsAnalysis
+                          : StatusDepthFilter.all,
                     ),
                   ),
                   if (widget.fulltextReadyCount > 0 ||
                       widget.statusDepthFilter ==
-                          _StatusDepthFilter.fulltextReady)
+                          StatusDepthFilter.fulltextReady)
                     FilterChip(
                       avatar: Icon(
                         Icons.upgrade_rounded,
@@ -1051,25 +1120,25 @@ class _IncludedHeaderBarState extends ConsumerState<_IncludedHeaderBar> {
                       label:
                           Text('Full text ready (${widget.fulltextReadyCount})'),
                       selected: widget.statusDepthFilter ==
-                          _StatusDepthFilter.fulltextReady,
+                          StatusDepthFilter.fulltextReady,
                       visualDensity: VisualDensity.compact,
                       onSelected: (bool selected) =>
                           widget.onStatusDepthFilterChanged(
                         selected
-                            ? _StatusDepthFilter.fulltextReady
-                            : _StatusDepthFilter.all,
+                            ? StatusDepthFilter.fulltextReady
+                            : StatusDepthFilter.all,
                       ),
                     ),
                 ],
               ),
-              PopupMenuButton<_IncludedSortMode>(
+              PopupMenuButton<IncludedSortMode>(
                 tooltip: 'Sort papers',
                 initialValue: widget.sortMode,
                 onSelected: widget.onSortModeChanged,
                 itemBuilder: (BuildContext context) =>
-                    <PopupMenuEntry<_IncludedSortMode>>[
-                  for (final mode in _IncludedSortMode.values)
-                    PopupMenuItem<_IncludedSortMode>(
+                    <PopupMenuEntry<IncludedSortMode>>[
+                  for (final mode in IncludedSortMode.values)
+                    PopupMenuItem<IncludedSortMode>(
                       value: mode,
                       child: Row(
                         children: <Widget>[

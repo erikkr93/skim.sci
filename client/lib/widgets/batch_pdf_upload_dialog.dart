@@ -67,6 +67,7 @@ class _BatchPdfUploadDialogState extends ConsumerState<BatchPdfUploadDialog> {
   late final List<IncludedPaperItem> _sortedPapers;
   late final Set<String> _validWorkIds;
 
+  final Set<int> _undoingRowIds = <int>{};
   int _nextRowId = 1;
   int _matchGeneration = 0;
   bool _picking = false;
@@ -449,6 +450,44 @@ class _BatchPdfUploadDialogState extends ConsumerState<BatchPdfUploadDialog> {
     } finally {
       if (mounted) {
         setState(() => _triggeringAnalysis = false);
+      }
+    }
+  }
+
+  Future<void> _undoUploadedRow(_BatchPdfRow row) async {
+    final targetWorkId = row.selectedWorkId;
+    if (targetWorkId == null ||
+        _uploading ||
+        _undoingRowIds.contains(row.rowId)) {
+      return;
+    }
+    setState(() {
+      _undoingRowIds.add(row.rowId);
+      _statusNote = null;
+    });
+    try {
+      await ref.read(skimRepositoryProvider).removeWorkFulltext(
+            areaId: widget.area.id,
+            workId: targetWorkId,
+            storagePath: row.storagePath,
+          );
+      if (!mounted) return;
+      ref.invalidate(includedPapersProvider(widget.area.id));
+      setState(() {
+        row.uploadState = _BatchUploadState.idle;
+        row.storagePath = null;
+        row.selected = true;
+        row.errorMessage = null;
+        _statusNote = 'Undid upload for "${row.file.name}".';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _statusNote = 'Could not undo "${row.file.name}": $e';
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _undoingRowIds.remove(row.rowId));
       }
     }
   }
@@ -940,13 +979,36 @@ class _BatchPdfUploadDialogState extends ConsumerState<BatchPdfUploadDialog> {
                     child: CircularProgressIndicator(strokeWidth: 2),
                   ),
                 )
-              else if (isUploaded)
+              else if (isUploaded) ...<Widget>[
                 StatusPill(
                   label: 'Uploaded',
                   color: skimColors.include,
                   icon: Icons.cloud_done_outlined,
                   compact: true,
-                )
+                ),
+                const SizedBox(width: 4),
+                TextButton.icon(
+                  onPressed: (_uploading || _undoingRowIds.contains(row.rowId))
+                      ? null
+                      : () => _undoUploadedRow(row),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    foregroundColor: skimColors.exclude,
+                  ),
+                  icon: _undoingRowIds.contains(row.rowId)
+                      ? const SizedBox(
+                          width: 12,
+                          height: 12,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.undo_rounded, size: 15),
+                  label: Text(
+                    _undoingRowIds.contains(row.rowId) ? 'Undoing...' : 'Undo',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                ),
+              ]
               else
                 StatusPill(
                   label: badgeLabel,

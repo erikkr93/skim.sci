@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -9,8 +11,10 @@ import 'package:url_launcher/url_launcher.dart';
 import '../models/skim_models.dart';
 import '../providers/skim_providers.dart';
 import '../theme/skim_theme.dart';
+import '../utils/fulltext_pdf_opener.dart';
 import '../utils/vpn_fulltext_fetcher.dart';
 import '../widgets/analysis_options_dialog.dart';
+import '../widgets/fulltext_viewer_dialog.dart';
 import '../widgets/status_badges.dart';
 
 String _formatAcademicCitation(Work? work) {
@@ -70,7 +74,13 @@ String _formatAcademicCitation(Work? work) {
   return null;
 }
 
-enum _PaperMoreAction { copyCitation, copyIdentifier, returnToTriage }
+enum _PaperMoreAction {
+  viewFulltext,
+  removeFulltext,
+  copyCitation,
+  copyIdentifier,
+  returnToTriage,
+}
 
 /// Full-page route wrapper for mobile viewports and table row drill-downs.
 class PaperDetailScreen extends ConsumerWidget {
@@ -140,6 +150,8 @@ class PaperDetailPane extends ConsumerStatefulWidget {
 
 class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
   bool _uploadingPdf = false;
+  bool _viewingFulltext = false;
+  bool _removingFulltext = false;
   bool _fetchingVpn = false;
   bool _togglingPriority = false;
   bool _returningToTriage = false;
@@ -371,13 +383,20 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
       ref.invalidate(includedPapersProvider(widget.item.areaId));
 
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            'Uploaded "${file.name}" to $path and queued re-analysis.',
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(
+          SnackBar(
+            duration: const Duration(seconds: 6),
+            content: Text(
+              'Uploaded "${file.name}" to $path and queued re-analysis.',
+            ),
+            action: SnackBarAction(
+              label: 'Undo',
+              onPressed: () => _removeFulltext(skipConfirm: true),
+            ),
           ),
-        ),
-      );
+        );
     } on StorageException catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -396,6 +415,158 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
     } finally {
       if (mounted) {
         setState(() => _uploadingPdf = false);
+      }
+    }
+  }
+
+  String _safePdfDownloadName(Work work) {
+    final slug = work.title
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]+'), '_')
+        .replaceAll(RegExp(r'^_+|_+$'), '');
+    final base = slug.isEmpty ? 'paper_${work.id.substring(0, 8)}' : slug;
+    final clipped = base.length > 64 ? base.substring(0, 64) : base;
+    return '$clipped.pdf';
+  }
+
+  Future<void> _viewFulltext() async {
+    final work = widget.item.work;
+    if (_viewingFulltext || work == null || !widget.item.hasStoredFulltext) {
+      return;
+    }
+    final knownMd = (work.fulltextStoragePath
+                ?.trim()
+                .toLowerCase()
+                .endsWith('.md') ??
+            false) ||
+        work.fulltextSource == FulltextSource.epmcXml;
+    // Open the tab synchronously inside the click gesture on Web so popup
+    // blockers never interfere with viewing stored PDFs.
+    final tabHandle =
+        knownMd ? null : preparePdfPreviewTab(title: work.title);
+
+    setState(() => _viewingFulltext = true);
+    try {
+      final repo = ref.read(skimRepositoryProvider);
+      final payload = await repo.downloadWorkFulltext(work);
+      if (payload.isPdf) {
+        final note = await openStoredPdfBytes(
+          bytes: payload.bytes,
+          fileName: _safePdfDownloadName(work),
+          tabHandle: tabHandle,
+          createSignedUrl: () =>
+              repo.createWorkFulltextSignedUrl(payload.storagePath),
+        );
+        if (!mounted) return;
+        if (note.isNotEmpty) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(note)),
+          );
+        }
+      } else {
+        closePdfPreviewTab(tabHandle);
+        if (!mounted) return;
+        final text = utf8.decode(payload.bytes, allowMalformed: true);
+        await FulltextViewerDialog.show(
+          context,
+          title: work.title,
+          source: payload.source,
+          storagePath: payload.storagePath,
+          markdownText: text,
+          onRemove: () => _removeFulltext(skipConfirm: false),
+        );
+      }
+    } on StorageException catch (e) {
+      closePdfPreviewTab(tabHandle);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not load stored full text: ${e.message}')),
+      );
+    } catch (e) {
+      closePdfPreviewTab(tabHandle);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not open stored full text: $e')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _viewingFulltext = false);
+      }
+    }
+  }
+
+  Future<void> _removeFulltext({bool skipConfirm = false}) async {
+    if (_removingFulltext || _uploadingPdf) return;
+    final work = widget.item.work;
+
+    if (!skipConfirm) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (BuildContext dialogContext) {
+          final skimColors = SkimColors.of(dialogContext);
+          return AlertDialog(
+            title: const Text('Remove stored full text?'),
+            content: Text(
+              'This deletes the stored '
+              '${work?.fulltextSource.label ?? 'full text'} file from Storage '
+              'and reverts this paper to Abstract only.\n\n'
+              'If the current summary was generated from that full text, it '
+              'will be queued for clean re-analysis.',
+            ),
+            actions: <Widget>[
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(false),
+                child: const Text('Cancel'),
+              ),
+              FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: skimColors.exclude,
+                  foregroundColor: Colors.white,
+                ),
+                onPressed: () => Navigator.of(dialogContext).pop(true),
+                icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                label: const Text('Remove'),
+              ),
+            ],
+          );
+        },
+      );
+      if (confirmed != true || !mounted) return;
+    }
+
+    setState(() => _removingFulltext = true);
+    try {
+      await ref.read(skimRepositoryProvider).removeWorkFulltext(
+            areaId: widget.item.areaId,
+            workId: widget.item.workId,
+            storagePath: work?.fulltextStoragePath,
+          );
+      ref.invalidate(includedPapersProvider(widget.item.areaId));
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(
+          const SnackBar(
+            duration: Duration(seconds: 3),
+            content: Text(
+              'Removed stored full text — paper reverted to abstract only.',
+            ),
+          ),
+        );
+    } on StorageException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not remove full text: ${e.message}')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not remove full text: $e')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _removingFulltext = false);
       }
     }
   }
@@ -760,9 +931,68 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                                   size: 17,
                                 ),
                           label: Text(
-                            _uploadingPdf ? 'Uploading...' : 'Attach PDF',
+                            _uploadingPdf
+                                ? 'Uploading...'
+                                : (item.hasStoredFulltext
+                                    ? 'Replace PDF'
+                                    : 'Attach PDF'),
                           ),
                         ),
+                        if (item.hasStoredFulltext && work != null) ...<Widget>[
+                          OutlinedButton.icon(
+                            onPressed: _viewingFulltext ? null : _viewFulltext,
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                            ),
+                            icon: _viewingFulltext
+                                ? const SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Icon(
+                                    Icons.visibility_outlined,
+                                    size: 17,
+                                  ),
+                            label: Text(
+                              _viewingFulltext
+                                  ? 'Opening...'
+                                  : 'View full text',
+                            ),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: (_removingFulltext || _uploadingPdf)
+                                ? null
+                                : () => _removeFulltext(),
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              foregroundColor: skimColors.exclude,
+                              side: BorderSide(
+                                color:
+                                    skimColors.exclude.withValues(alpha: 0.45),
+                              ),
+                            ),
+                            icon: _removingFulltext
+                                ? const SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Icon(
+                                    Icons.delete_outline_rounded,
+                                    size: 17,
+                                  ),
+                            label: Text(
+                              _removingFulltext
+                                  ? 'Removing...'
+                                  : 'Remove full text',
+                            ),
+                          ),
+                        ],
                         if (isNativeVpnFetchSupported && work != null)
                           OutlinedButton.icon(
                             onPressed: _fetchingVpn ? null : _fetchViaVpn,
@@ -829,6 +1059,10 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                           tooltip: 'More actions',
                           onSelected: (_PaperMoreAction action) {
                             switch (action) {
+                              case _PaperMoreAction.viewFulltext:
+                                _viewFulltext();
+                              case _PaperMoreAction.removeFulltext:
+                                _removeFulltext();
                               case _PaperMoreAction.copyCitation:
                                 _copyText(
                                   _formatAcademicCitation(work),
@@ -847,6 +1081,47 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                           },
                           itemBuilder: (BuildContext context) =>
                               <PopupMenuEntry<_PaperMoreAction>>[
+                            if (item.hasStoredFulltext &&
+                                work != null) ...<PopupMenuEntry<
+                                _PaperMoreAction>>[
+                              PopupMenuItem<_PaperMoreAction>(
+                                value: _PaperMoreAction.viewFulltext,
+                                enabled: !_viewingFulltext,
+                                child: ListTile(
+                                  dense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                  leading: const Icon(
+                                    Icons.visibility_outlined,
+                                    size: 18,
+                                  ),
+                                  title: Text(
+                                    _viewingFulltext
+                                        ? 'Opening...'
+                                        : 'View full text',
+                                  ),
+                                ),
+                              ),
+                              PopupMenuItem<_PaperMoreAction>(
+                                value: _PaperMoreAction.removeFulltext,
+                                enabled: !_removingFulltext && !_uploadingPdf,
+                                child: ListTile(
+                                  dense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                  leading: Icon(
+                                    Icons.delete_outline_rounded,
+                                    size: 18,
+                                    color: skimColors.exclude,
+                                  ),
+                                  title: Text(
+                                    _removingFulltext
+                                        ? 'Removing...'
+                                        : 'Remove full text',
+                                    style: TextStyle(color: skimColors.exclude),
+                                  ),
+                                ),
+                              ),
+                              const PopupMenuDivider(),
+                            ],
                             const PopupMenuItem<_PaperMoreAction>(
                               value: _PaperMoreAction.copyCitation,
                               child: ListTile(

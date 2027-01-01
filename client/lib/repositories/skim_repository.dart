@@ -679,6 +679,97 @@ class SkimRepository {
     );
   }
 
+  /// Downloads stored full-text bytes (`paper.pdf` or `fulltext.md`) for [work]
+  /// from the private `paper-fulltext` bucket.
+  Future<
+      ({
+        Uint8List bytes,
+        String storagePath,
+        bool isPdf,
+        FulltextSource source,
+      })> downloadWorkFulltext(Work work) async {
+    final candidatePaths = <String>[];
+    final seen = <String>{};
+    void addPath(String? raw) {
+      final cleaned = raw?.trim() ?? '';
+      if (cleaned.isNotEmpty && seen.add(cleaned)) {
+        candidatePaths.add(cleaned);
+      }
+    }
+
+    addPath(work.fulltextStoragePath);
+    addPath('works/${work.id}/paper.pdf');
+    addPath('works/${work.id}/fulltext.md');
+
+    Object? firstError;
+    for (final path in candidatePaths) {
+      try {
+        final bytes = await _client.storage
+            .from(SupabaseConfig.fulltextBucket)
+            .download(path);
+        if (bytes.isEmpty) continue;
+        final isPdf = path.toLowerCase().endsWith('.pdf') ||
+            (bytes.length >= 4 &&
+                bytes[0] == 0x25 && // %
+                bytes[1] == 0x50 && // P
+                bytes[2] == 0x44 && // D
+                bytes[3] == 0x46); // F
+        return (
+          bytes: bytes,
+          storagePath: path,
+          isPdf: isPdf,
+          source: work.fulltextSource,
+        );
+      } catch (e) {
+        firstError ??= e;
+      }
+    }
+
+    if (firstError != null) {
+      throw firstError;
+    }
+    throw StateError('No stored full-text file found for this paper.');
+  }
+
+  /// Creates a short-lived signed URL for viewing a stored full-text file.
+  Future<String> createWorkFulltextSignedUrl(
+    String storagePath, {
+    int expiresInSeconds = 3600,
+  }) {
+    return _client.storage
+        .from(SupabaseConfig.fulltextBucket)
+        .createSignedUrl(storagePath, expiresInSeconds);
+  }
+
+  /// Removes stored full-text files for [workId] and resets DB metadata via
+  /// `public.clear_work_fulltext`.
+  Future<void> removeWorkFulltext({
+    required String areaId,
+    required String workId,
+    String? storagePath,
+  }) async {
+    final paths = <String>{
+      'works/$workId/paper.pdf',
+      'works/$workId/fulltext.md',
+      if (storagePath != null && storagePath.trim().isNotEmpty)
+        storagePath.trim(),
+    }.toList();
+
+    try {
+      await _client.storage.from(SupabaseConfig.fulltextBucket).remove(paths);
+    } catch (_) {
+      // Missing storage objects should never block metadata cleanup.
+    }
+
+    await _client.rpc<Object?>(
+      'clear_work_fulltext',
+      params: <String, dynamic>{
+        'p_area_id': areaId,
+        'p_work_id': workId,
+      },
+    );
+  }
+
   // --- Living Scientific Questions & Frontier DAG ---
 
   Future<List<Map<String, dynamic>>> _fetchQuestionRowsWithFallback(
