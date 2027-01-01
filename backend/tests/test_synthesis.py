@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -11,7 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from app.cli import _build_parser, main
-from app.db import SkimRepository
+from app.db import SkimRepository, _compute_momentum_score, _extract_v2_fields
 from app.gemini_client import GeminiClient, _salvage_truncated_list_output
 from app.models import (
     AreaRefinementOutput,
@@ -27,6 +28,7 @@ from app.models import (
     FullTextResult,
     PaperQuestionAnswerOutput,
     QuestionMutation,
+    snap_half_step,
 )
 from app.pipelines.synthesis import (
     _filter_synthesis_answers,
@@ -2202,3 +2204,120 @@ def test_frontier_prompt_parity_with_flutter_defaults() -> None:
             else:
                 i += 1
         assert "".join(parts) == DEFAULT_PROMPTS[key], f"Prompt drift detected for {key}"
+
+
+def test_snap_half_step_and_model_validators() -> None:
+    assert snap_half_step(None) is None
+    assert snap_half_step("") is None
+    assert snap_half_step("   ") is None
+    assert snap_half_step(4) == 4.0
+    assert snap_half_step(4.5) == 4.5
+    assert snap_half_step("3.5") == 3.5
+    assert snap_half_step(4.3) == 4.5
+    assert snap_half_step(4.24) == 4.0
+    assert snap_half_step(4.25) == 4.5
+    assert snap_half_step(0.2) == 1.0
+    assert snap_half_step(5.9) == 5.0
+
+    with pytest.raises(ValueError, match="Boolean"):
+        snap_half_step(True)
+    with pytest.raises(ValueError, match="finite"):
+        snap_half_step(float("nan"))
+    with pytest.raises(ValueError, match="finite"):
+        snap_half_step(float("inf"))
+
+    mut = QuestionMutation(
+        action="create",
+        question_text="Half-step Q?",
+        impact_score=4.3,
+        feasibility_score=3.74,
+    )
+    assert mut.impact_score == 4.5
+    assert mut.feasibility_score == 3.5
+
+    child = ChildQuestionSpec(
+        question_text="Child Q?",
+        impact_score="2.5",  # type: ignore[arg-type]
+        feasibility_score=4.8,
+    )
+    assert child.impact_score == 2.5
+    assert child.feasibility_score == 5.0
+
+
+def test_compute_pareto_hull_summary_half_step_dominance_and_quadrants() -> None:
+    qs = [
+        {
+            "id": "q-bridge",
+            "question_text": "Bridge",
+            "impact_score": 4.5,
+            "feasibility_score": 3.5,
+        },
+        {
+            "id": "q-dominated",
+            "question_text": "Dominated",
+            "impact_score": 4.0,
+            "feasibility_score": 3.5,
+        },
+        {
+            "id": "q-right",
+            "question_text": "Right",
+            "impact_score": 3.0,
+            "feasibility_score": 4.0,
+        },
+        {
+            "id": "q-left",
+            "question_text": "Left",
+            "impact_score": 5.0,
+            "feasibility_score": 2.0,
+        },
+        {
+            "id": "q-mid-low",
+            "question_text": "MidLow",
+            "impact_score": 3.0,
+            "feasibility_score": 2.5,
+        },
+        {
+            "id": "q-bool",
+            "question_text": "InvalidBool",
+            "impact_score": True,
+            "feasibility_score": 4.0,
+        },
+    ]
+    hull = compute_pareto_hull_summary(qs)
+    nd_by_id = {x["id"]: x for x in hull["non_dominated_frontier"]}
+    assert set(nd_by_id.keys()) == {"q-left", "q-bridge", "q-right"}
+    assert "q-dominated" not in nd_by_id
+    assert nd_by_id["q-bridge"]["impact_score"] == 4.5
+    assert nd_by_id["q-bridge"]["feasibility_score"] == 3.5
+    assert hull["unscored_count"] == 1
+    assert hull["quadrant_counts"]["mid_bridge_zone"] == 3  # 3.5, 3.5, 2.5 all imp >= 3.0
+    assert hull["quadrant_counts"]["moonshots_high_impact_low_feas"] == 1
+    assert hull["quadrant_counts"]["strategic_pareto_4_5"] == 0
+
+
+def test_extract_v2_fields_and_momentum_score_half_step() -> None:
+    mut = QuestionMutation(
+        action="refine",
+        question_id="q-1",
+        impact_score=4.5,
+        feasibility_score=3.5,
+    )
+    fields = _extract_v2_fields(mut)
+    assert fields["impact_score"] == 4.5
+    assert fields["feasibility_score"] == 3.5
+
+    score_half = _compute_momentum_score(
+        {"impact_score": 4.5, "feasibility_score": 3.5},
+        evidence_rows=[],
+        work_pub_dates={},
+        today=date(2027, 1, 1),
+    )
+    assert score_half == pytest.approx(0.35 * (4.5 / 5.0) + 0.25 * (3.5 / 5.0), abs=1e-6)
+
+    score_none = _compute_momentum_score(
+        {"impact_score": None, "feasibility_score": None},
+        evidence_rows=[],
+        work_pub_dates={},
+        today=date(2027, 1, 1),
+    )
+    assert score_none == 0.0

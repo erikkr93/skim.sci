@@ -275,9 +275,9 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
   void _seedBridgeChat(ScientificQuestion a, ScientificQuestion b) {
     _seedChat(
       'Synthesize a de-risked T1 × T2 Pareto Bridge combining:\n'
-      '1) "${a.questionText}" (I${a.impactScore ?? '-'}/F${a.feasibilityScore ?? '-'})\n'
-      '2) "${b.questionText}" (I${b.impactScore ?? '-'}/F${b.feasibilityScore ?? '-'})\n'
-      'Please provide: t1_chassis, t2_intrusion, dropped_leap, the bridged question text, a falsifiable first_wedge, and Impact/Feasibility scores (1–5).',
+      '1) "${a.questionText}" (I${formatParetoScore(a.impactScore)}/F${formatParetoScore(a.feasibilityScore)})\n'
+      '2) "${b.questionText}" (I${formatParetoScore(b.impactScore)}/F${formatParetoScore(b.feasibilityScore)})\n'
+      'Please provide: t1_chassis, t2_intrusion, dropped_leap, the bridged question text, a falsifiable first_wedge, and Impact/Feasibility scores (1–5, 0.5 steps).',
     );
   }
 
@@ -301,8 +301,8 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
     required String t2Intrusion,
     required String droppedLeap,
     required String firstWedge,
-    required int impactScore,
-    required int feasibilityScore,
+    required double impactScore,
+    required double feasibilityScore,
     String? unlockSummary,
     String? rationale,
   }) async {
@@ -336,6 +336,41 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
       setState(() => _focusedQuestionId = created.id);
       _showSnack('Created T1 × T2 Pareto bridge question.');
     }
+  }
+
+  Future<void> _updateQuestionScores(
+    ScientificQuestion question,
+    double impactScore,
+    double feasibilityScore,
+  ) async {
+    try {
+      await ref.read(skimRepositoryProvider).updateQuestionScores(
+            questionId: question.id,
+            areaId: widget.area.id,
+            impactScore: impactScore,
+            feasibilityScore: feasibilityScore,
+          );
+      ref.invalidate(questionsProvider(widget.area.id));
+      _showSnack(
+        'Updated scores to Impact ${formatParetoScore(impactScore)}/5, '
+        'Feasibility ${formatParetoScore(feasibilityScore)}/5.',
+      );
+    } catch (e) {
+      _showSnack('Could not update scores: $e');
+    }
+  }
+
+  Future<void> _adjustScores(ScientificQuestion question) async {
+    final result = await showAdjustParetoScoresDialog(
+      context,
+      question: question,
+    );
+    if (result == null || !mounted) return;
+    await _updateQuestionScores(
+      question,
+      result.impactScore,
+      result.feasibilityScore,
+    );
   }
 
   Future<void> _togglePin(ScientificQuestion question) async {
@@ -759,8 +794,8 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
     final wedgeController = TextEditingController();
     var archetype = QuestionArchetype.foundationalGap;
     var tierProfile = QuestionTierProfile.t1Core;
-    var impactScore = 4;
-    var feasibilityScore = 3;
+    var impactScore = 4.0;
+    var feasibilityScore = 3.0;
 
     final confirmed = await showDialog<bool>(
       context: context,
@@ -874,16 +909,18 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: <Widget>[
                               Text(
-                                'Impact: $impactScore / 5',
+                                'Impact: ${formatParetoScore(impactScore)} / 5',
                                 style: theme.textTheme.labelMedium,
                               ),
                               Slider(
-                                min: 1,
-                                max: 5,
-                                divisions: 4,
-                                value: impactScore.toDouble(),
+                                min: 1.0,
+                                max: 5.0,
+                                divisions: 8,
+                                value: impactScore,
+                                label: formatParetoScore(impactScore),
                                 onChanged: (double v) => setLocalState(
-                                  () => impactScore = v.round(),
+                                  () => impactScore =
+                                      snapParetoHalfStep(v) ?? 3.0,
                                 ),
                               ),
                             ],
@@ -894,16 +931,18 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: <Widget>[
                               Text(
-                                'Feasibility: $feasibilityScore / 5',
+                                'Feasibility: ${formatParetoScore(feasibilityScore)} / 5',
                                 style: theme.textTheme.labelMedium,
                               ),
                               Slider(
-                                min: 1,
-                                max: 5,
-                                divisions: 4,
-                                value: feasibilityScore.toDouble(),
+                                min: 1.0,
+                                max: 5.0,
+                                divisions: 8,
+                                value: feasibilityScore,
+                                label: formatParetoScore(feasibilityScore),
                                 onChanged: (double v) => setLocalState(
-                                  () => feasibilityScore = v.round(),
+                                  () => feasibilityScore =
+                                      snapParetoHalfStep(v) ?? 3.0,
                                 ),
                               ),
                             ],
@@ -1277,6 +1316,7 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
                   onAskInChat: _askInChat,
                   onSeedBridgeChat: _seedBridgeChat,
                   onSaveBridge: _saveBridgeQuestion,
+                  onUpdateScores: _updateQuestionScores,
                 );
               }
 
@@ -1482,6 +1522,7 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
                             onTapPaper: _openPaper,
                             onTogglePin: () => _togglePin(question),
                             onEditNote: () => _editNote(question),
+                            onAdjustScores: () => _adjustScores(question),
                             onSplit: () => _splitQuestion(question, paperById),
                             onMerge: () =>
                                 _mergeQuestion(question, loadedQuestions),
@@ -1791,6 +1832,7 @@ class _QuestionCard extends StatelessWidget {
     required this.onTapPaper,
     required this.onTogglePin,
     required this.onEditNote,
+    required this.onAdjustScores,
     required this.onSplit,
     required this.onMerge,
     required this.onDismiss,
@@ -1806,6 +1848,7 @@ class _QuestionCard extends StatelessWidget {
   final ValueChanged<String> onTapPaper;
   final VoidCallback onTogglePin;
   final VoidCallback onEditNote;
+  final VoidCallback onAdjustScores;
   final VoidCallback onSplit;
   final VoidCallback onMerge;
   final VoidCallback onDismiss;
@@ -1938,14 +1981,15 @@ class _QuestionCard extends StatelessWidget {
                     ),
                   if (question.impactScore != null)
                     StatusPill(
-                      label: 'Impact ${question.impactScore}/5',
+                      label: 'Impact ${formatParetoScore(question.impactScore)}/5',
                       color: scheme.secondary,
                       compact: true,
                       tabularFigures: true,
                     ),
                   if (question.feasibilityScore != null)
                     StatusPill(
-                      label: 'Feasibility ${question.feasibilityScore}/5',
+                      label:
+                          'Feasibility ${formatParetoScore(question.feasibilityScore)}/5',
                       color: skimColors.include,
                       compact: true,
                       tabularFigures: true,
@@ -2064,6 +2108,11 @@ class _QuestionCard extends StatelessWidget {
                     onPressed: onEditNote,
                   ),
                   if (question.isActiveFrontier) ...<Widget>[
+                    _ActionChipButton(
+                      icon: Icons.tune_rounded,
+                      label: 'Adjust Scores (±0.5)',
+                      onPressed: onAdjustScores,
+                    ),
                     _ActionChipButton(
                       icon: Icons.call_split_rounded,
                       label: 'Split',

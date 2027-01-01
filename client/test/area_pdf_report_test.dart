@@ -1,4 +1,6 @@
 import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -923,5 +925,199 @@ void main() {
         expect(ascii.decode(bytes.sublist(0, 5)), '%PDF-');
       }
     });
+
+    test(
+        'computeParetoCollisionOffsets jitters only colliding coordinates within r <= 0.07',
+        () {
+      final now = DateTime.utc(2027, 1, 1);
+      final qSoloA = ScientificQuestion(
+        id: 'solo_a',
+        areaId: 'area_1',
+        questionText: 'Solo 3.5 / 4.5',
+        impactScore: 4.5,
+        feasibilityScore: 3.5,
+        createdAt: now,
+        updatedAt: now,
+      );
+      final qSoloB = ScientificQuestion(
+        id: 'solo_b',
+        areaId: 'area_1',
+        questionText: 'Solo 4.0 / 4.5',
+        impactScore: 4.5,
+        feasibilityScore: 4.0,
+        createdAt: now,
+        updatedAt: now,
+      );
+      final qCol1 = ScientificQuestion(
+        id: 'col_1',
+        areaId: 'area_1',
+        questionText: 'Colliding 1',
+        impactScore: 3.5,
+        feasibilityScore: 2.5,
+        createdAt: now,
+        updatedAt: now,
+      );
+      final qCol2 = ScientificQuestion(
+        id: 'col_2',
+        areaId: 'area_1',
+        questionText: 'Colliding 2',
+        impactScore: 3.5,
+        feasibilityScore: 2.5,
+        createdAt: now,
+        updatedAt: now,
+      );
+      final qCol3 = ScientificQuestion(
+        id: 'col_3',
+        areaId: 'area_1',
+        questionText: 'Colliding 3',
+        impactScore: 3.5,
+        feasibilityScore: 2.5,
+        createdAt: now,
+        updatedAt: now,
+      );
+
+      final offsets = computeParetoCollisionOffsets(
+        <ScientificQuestion>[qSoloA, qSoloB, qCol1, qCol2, qCol3],
+      );
+      final reversed = computeParetoCollisionOffsets(
+        <ScientificQuestion>[qCol3, qSoloB, qCol2, qCol1, qSoloA],
+      );
+
+      expect(offsets['solo_a'], (dx: 0.0, dy: 0.0));
+      expect(offsets['solo_b'], (dx: 0.0, dy: 0.0));
+
+      final angles = <double>{};
+      for (final id in const <String>['col_1', 'col_2', 'col_3']) {
+        final o = offsets[id]!;
+        final radius = math.sqrt(o.dx * o.dx + o.dy * o.dy);
+        expect(radius, greaterThan(0.0));
+        expect(radius, lessThanOrEqualTo(0.07));
+        angles.add(double.parse(math.atan2(o.dy, o.dx).toStringAsFixed(6)));
+        expect(o.dx, closeTo(reversed[id]!.dx, 1e-12));
+        expect(o.dy, closeTo(reversed[id]!.dy, 1e-12));
+      }
+      expect(angles, hasLength(3));
+    });
+
+    test(
+        'renders half-step Pareto scores, colliding nodes, and dashed minor gridlines cleanly',
+        () async {
+      final now = DateTime.utc(2027, 1, 1, 20, 0);
+      final area = ScientificArea(
+        id: 'area_half',
+        userId: 'user_1',
+        name: 'Half-Step Pareto Verification',
+        description: 'Verifies 0.5-step Pareto plot and score formatting.',
+        createdAt: now,
+        updatedAt: now,
+      );
+      final questions = <ScientificQuestion>[
+        ScientificQuestion(
+          id: 'qh_1',
+          areaId: area.id,
+          questionText: 'Half-step solo node',
+          impactScore: 4.5,
+          feasibilityScore: 3.5,
+          momentumScore: 0.85,
+          status: QuestionStatus.active,
+          createdAt: now,
+          updatedAt: now,
+        ),
+        ScientificQuestion(
+          id: 'qh_2',
+          areaId: area.id,
+          questionText: 'Integer score formatted without trailing .0',
+          impactScore: 4.0,
+          feasibilityScore: 4.0,
+          momentumScore: 0.75,
+          status: QuestionStatus.active,
+          createdAt: now,
+          updatedAt: now,
+        ),
+        ScientificQuestion(
+          id: 'qh_3',
+          areaId: area.id,
+          questionText: 'Colliding node A',
+          impactScore: 3.5,
+          feasibilityScore: 2.5,
+          momentumScore: 0.6,
+          status: QuestionStatus.active,
+          createdAt: now,
+          updatedAt: now,
+        ),
+        ScientificQuestion(
+          id: 'qh_4',
+          areaId: area.id,
+          questionText: 'Colliding node B',
+          impactScore: 3.5,
+          feasibilityScore: 2.5,
+          momentumScore: 0.55,
+          status: QuestionStatus.active,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      ];
+
+      final bytes = await buildAreaPdfReport(
+        area: area,
+        options: const PdfDossierOptions(
+          pageFormat: PdfDossierPageFormat.a4,
+          includeAreaDecomposition: false,
+          includeParetoAndFrontier: true,
+          includeGenealogyAndBoundaries: false,
+          includeExtractionMatrix: false,
+        ),
+        frontierQuestions: questions,
+        generatedAt: now,
+      );
+
+      expect(bytes.length, greaterThan(1000));
+      expect(ascii.decode(bytes.sublist(0, 5)), '%PDF-');
+
+      final extracted = _extractPdfTextStreams(bytes);
+      final extractedText = _extractPdfWords(extracted);
+      expect(extractedText, contains('Impact: 4.5/5'));
+      expect(extractedText, contains('Feasibility: 3.5/5'));
+      expect(extractedText, contains('Impact: 4/5'));
+      expect(extractedText, contains('Feasibility: 4/5'));
+      expect(extractedText, contains('Impact: 3.5/5'));
+      expect(extractedText, contains('Feasibility: 2.5/5'));
+      expect(extractedText, isNot(contains('Impact: 4.0/5')));
+      expect(extractedText, isNot(contains('Feasibility: 4.0/5')));
+      expect(extracted, contains('[2 3] 0 d'));
+      expect(extracted, contains('[] 0 d'));
+    });
   });
+}
+
+String _extractPdfWords(String contentStream) {
+  final matches = RegExp(r'\[\((.*?)\)\]TJ').allMatches(contentStream);
+  return matches.map((Match m) => m.group(1) ?? '').join(' ');
+}
+
+String _extractPdfTextStreams(List<int> pdfBytes) {
+  final raw = latin1.decode(pdfBytes, allowInvalid: true);
+  final buffer = StringBuffer();
+  final streamMarker = RegExp(r'stream\r?\n');
+  var searchFrom = 0;
+  while (true) {
+    final startMatch = streamMarker.firstMatch(raw.substring(searchFrom));
+    if (startMatch == null) break;
+    final dataStart = searchFrom + startMatch.end;
+    final endIndex = raw.indexOf('endstream', dataStart);
+    if (endIndex < 0) break;
+    var dataEnd = endIndex;
+    while (dataEnd > dataStart &&
+        (pdfBytes[dataEnd - 1] == 0x0A || pdfBytes[dataEnd - 1] == 0x0D)) {
+      dataEnd--;
+    }
+    final slice = pdfBytes.sublist(dataStart, dataEnd);
+    try {
+      buffer.writeln(latin1.decode(zlib.decode(slice), allowInvalid: true));
+    } catch (_) {
+      buffer.writeln(latin1.decode(slice, allowInvalid: true));
+    }
+    searchFrom = endIndex + 'endstream'.length;
+  }
+  return buffer.toString();
 }

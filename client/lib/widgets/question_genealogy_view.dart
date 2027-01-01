@@ -237,7 +237,7 @@ class _QuestionGenealogyViewState extends State<QuestionGenealogyView> {
                       if (question.hasParetoCoordinates)
                         StatusPill(
                           label:
-                              'I${question.impactScore}/F${question.feasibilityScore}',
+                              'I${formatParetoScore(question.impactScore)}/F${formatParetoScore(question.feasibilityScore)}',
                           color: Theme.of(ctx).colorScheme.primary,
                           compact: true,
                           tabularFigures: true,
@@ -626,7 +626,7 @@ class _DagNodeCard extends StatelessWidget {
                   if (question.hasParetoCoordinates) ...<Widget>[
                     const SizedBox(width: 4),
                     Text(
-                      'I${question.impactScore}/F${question.feasibilityScore}',
+                      'I${formatParetoScore(question.impactScore)}/F${formatParetoScore(question.feasibilityScore)}',
                       style: theme.textTheme.labelSmall?.copyWith(
                         fontFamily: SkimTheme.monoFontFamily,
                         fontSize: 10,

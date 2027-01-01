@@ -17,6 +17,7 @@ from app.models import (
     PaperQuestionAnswerOutput,
     PaperRelationOutput,
     QuestionMutation,
+    snap_half_step,
 )
 from app.sources.dedup import canonicalize_work, compute_title_fingerprint, work_identity_keys
 
@@ -179,7 +180,12 @@ def _extract_v2_fields(obj: QuestionMutation | ChildQuestionSpec) -> dict[str, A
     ):
         val = getattr(obj, key, None)
         if val is not None:
-            fields[key] = val.strip() if isinstance(val, str) else val
+            if key in ("impact_score", "feasibility_score"):
+                snapped = snap_half_step(val)
+                if snapped is not None:
+                    fields[key] = snapped
+            else:
+                fields[key] = val.strip() if isinstance(val, str) else val
     recipe = getattr(obj, "bridge_recipe", None)
     if recipe is not None:
         fields["bridge_recipe"] = recipe.model_dump()

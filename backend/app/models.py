@@ -1,7 +1,23 @@
+import math
 from datetime import date
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+
+def snap_half_step(value: Any) -> float | None:
+    """Clamp a Pareto score to [1.0, 5.0] and snap half-up to 0.5 increments."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("Boolean is not a valid Pareto score.")  # noqa: TRY004
+    if isinstance(value, str) and not value.strip():
+        return None
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError("Pareto score must be finite.")
+    clamped = max(1.0, min(5.0, num))
+    return math.floor(clamped * 2.0 + 0.5) / 2.0
 
 
 class Author(BaseModel):
@@ -115,13 +131,18 @@ class ChildQuestionSpec(BaseModel):
     rationale: str | None = None
     archetype: QuestionArchetype | None = None
     tier_profile: QuestionTierProfile | None = None
-    impact_score: int | None = Field(default=None, ge=1, le=5)
+    impact_score: float | None = Field(default=None, ge=1.0, le=5.0)
     impact_rationale: str | None = None
-    feasibility_score: int | None = Field(default=None, ge=1, le=5)
+    feasibility_score: float | None = Field(default=None, ge=1.0, le=5.0)
     feasibility_rationale: str | None = None
     unlock_summary: str | None = None
     first_wedge: str | None = None
     evidence_links: list[EvidenceLinkOutput] = Field(default_factory=list)
+
+    @field_validator("impact_score", "feasibility_score", mode="before")
+    @classmethod
+    def _snap_pareto_scores(cls, value: Any) -> float | None:
+        return snap_half_step(value)
 
 
 class QuestionMutation(BaseModel):
@@ -147,15 +168,20 @@ class QuestionMutation(BaseModel):
     survivor_question_id: str | None = None
     archetype: QuestionArchetype | None = None
     tier_profile: QuestionTierProfile | None = None
-    impact_score: int | None = Field(default=None, ge=1, le=5)
+    impact_score: float | None = Field(default=None, ge=1.0, le=5.0)
     impact_rationale: str | None = None
-    feasibility_score: int | None = Field(default=None, ge=1, le=5)
+    feasibility_score: float | None = Field(default=None, ge=1.0, le=5.0)
     feasibility_rationale: str | None = None
     unlock_summary: str | None = None
     first_wedge: str | None = None
     bridge_recipe: BridgeRecipeOutput | None = None
     evidence_links: list[EvidenceLinkOutput] = Field(default_factory=list)
     children: list[ChildQuestionSpec] = Field(default_factory=list)
+
+    @field_validator("impact_score", "feasibility_score", mode="before")
+    @classmethod
+    def _snap_pareto_scores(cls, value: Any) -> float | None:
+        return snap_half_step(value)
 
 
 class PaperQuestionAnswerOutput(BaseModel):

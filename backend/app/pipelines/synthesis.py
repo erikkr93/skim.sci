@@ -10,7 +10,7 @@ from typing import Any
 from app.config import Settings
 from app.db import SkimRepository, parse_vector
 from app.gemini_client import GeminiClient
-from app.models import AreaSynthesisAnswerOutput
+from app.models import AreaSynthesisAnswerOutput, snap_half_step
 
 logger = logging.getLogger(__name__)
 
@@ -229,13 +229,23 @@ def compute_pareto_hull_summary(questions: list[dict[str, Any]]) -> dict[str, An
     for q in questions:
         imp = q.get("impact_score")
         fea = q.get("feasibility_score")
-        if isinstance(imp, int | float) and isinstance(fea, int | float):
+        if (
+            not isinstance(imp, bool)
+            and not isinstance(fea, bool)
+            and isinstance(imp, int | float)
+            and isinstance(fea, int | float)
+        ):
+            snapped_imp = snap_half_step(imp)
+            snapped_fea = snap_half_step(fea)
+            if snapped_imp is None or snapped_fea is None:
+                unscored_count += 1
+                continue
             scored.append(
                 {
                     "id": str(q.get("id") or ""),
                     "question_text": str(q.get("question_text") or ""),
-                    "impact_score": int(imp),
-                    "feasibility_score": int(fea),
+                    "impact_score": snapped_imp,
+                    "feasibility_score": snapped_fea,
                     "tier_profile": q.get("tier_profile"),
                     "archetype": q.get("archetype"),
                 }
@@ -259,16 +269,16 @@ def compute_pareto_hull_summary(questions: list[dict[str, Any]]) -> dict[str, An
 
     quadrants = {
         "strategic_pareto_4_5": sum(
-            1 for q in scored if q["impact_score"] >= 4 and q["feasibility_score"] >= 4
+            1 for q in scored if q["impact_score"] >= 4.0 and q["feasibility_score"] >= 4.0
         ),
         "moonshots_high_impact_low_feas": sum(
-            1 for q in scored if q["impact_score"] >= 4 and q["feasibility_score"] <= 2
+            1 for q in scored if q["impact_score"] >= 4.0 and q["feasibility_score"] <= 2.0
         ),
         "quick_wins_low_impact_high_feas": sum(
-            1 for q in scored if q["impact_score"] <= 2 and q["feasibility_score"] >= 4
+            1 for q in scored if q["impact_score"] <= 2.0 and q["feasibility_score"] >= 4.0
         ),
         "mid_bridge_zone": sum(
-            1 for q in scored if q["impact_score"] >= 3 and q["feasibility_score"] == 3
+            1 for q in scored if q["impact_score"] >= 3.0 and 2.5 <= q["feasibility_score"] <= 3.5
         ),
     }
     sparse_regions = [name for name, count in quadrants.items() if count == 0]

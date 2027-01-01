@@ -92,9 +92,9 @@ interface FrontierEvolutionQuestionRow {
   updated_at: string | null;
   archetype?: string | null;
   tier_profile?: string | null;
-  impact_score?: number | null;
+  impact_score?: number | string | null;
   impact_rationale?: string | null;
-  feasibility_score?: number | null;
+  feasibility_score?: number | string | null;
   feasibility_rationale?: string | null;
   unlock_summary?: string | null;
   first_wedge?: string | null;
@@ -149,6 +149,22 @@ function isSchemaMismatchError(
   return /column .* does not exist|relation .* does not exist|schema cache/i.test(
     msg,
   );
+}
+
+function formatHalfStepScore(raw: unknown): string | null {
+  if (raw === null || raw === undefined || typeof raw === "boolean") {
+    return null;
+  }
+  if (typeof raw === "string" && raw.trim().length === 0) {
+    return null;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n)) {
+    return null;
+  }
+  const clamped = Math.min(5.0, Math.max(1.0, n));
+  const snapped = Math.round(clamped * 2.0) / 2.0;
+  return Number.isInteger(snapped) ? String(snapped) : snapped.toFixed(1);
 }
 
 function formatBridgeRecipe(raw: unknown): string | null {
@@ -1141,11 +1157,13 @@ Deno.serve(async (req: Request): Promise<Response> => {
       if (fq.is_pinned) tags.push("PINNED");
       if (fq.archetype) tags.push(`archetype: ${fq.archetype}`);
       if (fq.tier_profile) tags.push(`tier: ${fq.tier_profile}`);
-      if (typeof fq.impact_score === "number") {
-        tags.push(`impact: ${fq.impact_score}/5`);
+      const impFmt = formatHalfStepScore(fq.impact_score);
+      if (impFmt !== null) {
+        tags.push(`impact: ${impFmt}/5`);
       }
-      if (typeof fq.feasibility_score === "number") {
-        tags.push(`feasibility: ${fq.feasibility_score}/5`);
+      const feasFmt = formatHalfStepScore(fq.feasibility_score);
+      if (feasFmt !== null) {
+        tags.push(`feasibility: ${feasFmt}/5`);
       }
       const lines: string[] = [`[${tags.join(" | ")}] ${fq.question_text}`];
 

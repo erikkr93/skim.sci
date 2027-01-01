@@ -211,20 +211,53 @@ const PdfColor _kQuadQuickWin = PdfColor.fromInt(0xFFF0F9FF);
 const PdfColor _kQuadMoonshot = PdfColor.fromInt(0xFFFFFBEB);
 const PdfColor _kQuadLow = PdfColor.fromInt(0xFFF8FAFC);
 
-/// Deterministic micro-jitter in `[-0.12, +0.12]` matching the Pareto plot UI
-/// so overlapping integer `(feasibility, impact)` nodes remain legible.
-({double dx, double dy}) _deterministicJitter(String id) {
-  var h1 = 0x811c9dc5;
-  var h2 = 0x9e3779b9;
-  for (final code in id.codeUnits) {
-    h1 ^= code;
-    h1 = (h1 * 0x01000193) & 0x7FFFFFFF;
-    h2 ^= code * 31;
-    h2 = (h2 * 0x45D9F3B) & 0x7FFFFFFF;
+/// Deterministic collision-only micro-jitter offsets for Pareto plot nodes.
+///
+/// Sole occupants of a snapped `(feasibilityScore, impactScore)` coordinate
+/// receive `(dx: 0.0, dy: 0.0)`. When 2+ questions share the exact same
+/// snapped coordinate, each receives a deterministic offset on a circle with
+/// radius `<= 0.07` and distinct evenly spaced angles so colliding nodes
+/// separate cleanly without encroaching on adjacent half-step coordinates.
+Map<String, ({double dx, double dy})> computeParetoCollisionOffsets(
+  List<ScientificQuestion> plottedQuestions,
+) {
+  final groups = <(double, double), List<ScientificQuestion>>{};
+  for (final q in plottedQuestions) {
+    final f = snapParetoHalfStep(q.feasibilityScore);
+    final i = snapParetoHalfStep(q.impactScore);
+    if (f == null || i == null) continue;
+    groups.putIfAbsent((f, i), () => <ScientificQuestion>[]).add(q);
   }
-  final dx = ((h1 % 1000) / 999.0 * 2.0 - 1.0) * 0.12;
-  final dy = ((h2 % 1000) / 999.0 * 2.0 - 1.0) * 0.12;
-  return (dx: dx, dy: dy);
+
+  const jitterRadius = 0.068;
+  final offsets = <String, ({double dx, double dy})>{};
+  for (final entry in groups.entries) {
+    final group = entry.value;
+    if (group.length == 1) {
+      offsets[group.first.id] = (dx: 0.0, dy: 0.0);
+      continue;
+    }
+    final sorted = List<ScientificQuestion>.from(group)
+      ..sort(
+        (ScientificQuestion a, ScientificQuestion b) => a.id.compareTo(b.id),
+      );
+    final (f, i) = entry.key;
+    var hash = 0x811c9dc5;
+    for (final code in '${f}_$i'.codeUnits) {
+      hash ^= code;
+      hash = (hash * 0x01000193) & 0x7FFFFFFF;
+    }
+    final baseAngle = ((hash % 360) / 360.0) * 2.0 * math.pi;
+    final count = sorted.length;
+    for (var idx = 0; idx < count; idx++) {
+      final angle = baseAngle + (2.0 * math.pi * idx) / count;
+      offsets[sorted[idx].id] = (
+        dx: jitterRadius * math.cos(angle),
+        dy: jitterRadius * math.sin(angle),
+      );
+    }
+  }
+  return offsets;
 }
 
 List<AreaSynthesisQuestion> _orderSynthesisQuestions(
@@ -1210,11 +1243,14 @@ pw.Widget _buildVectorParetoPlot({
   final hullQuestions = ScientificQuestion.extractSortedParetoHull(
     allActiveQuestions,
   );
+  final offsetsById = computeParetoCollisionOffsets(plottedQuestions);
   final jitteredById = <String, ({double x, double y, String label})>{};
   for (final q in plottedQuestions) {
-    final j = _deterministicJitter(q.id);
-    final px = xFor(q.feasibilityScore!.toDouble() + j.dx);
-    final py = yFor(q.impactScore!.toDouble() + j.dy);
+    final j = offsetsById[q.id] ?? (dx: 0.0, dy: 0.0);
+    final feas = snapParetoHalfStep(q.feasibilityScore) ?? q.feasibilityScore!;
+    final imp = snapParetoHalfStep(q.impactScore) ?? q.impactScore!;
+    final px = xFor(feas + j.dx);
+    final py = yFor(imp + j.dy);
     jitteredById[q.id] = (x: px, y: py, label: questionLabelById[q.id] ?? 'Q');
   }
 
@@ -1310,6 +1346,24 @@ pw.Widget _buildVectorParetoPlot({
                       ..lineTo(x1, gy)
                       ..strokePath();
                   }
+
+                  // Subtle dashed minor half-step grid lines (1.5, 2.5, 3.5, 4.5)
+                  canvas
+                    ..setStrokeColor(_kLightBorder)
+                    ..setLineWidth(0.35)
+                    ..setLineDashPattern(<num>[2, 3]);
+                  for (final v in const <double>[1.5, 2.5, 3.5, 4.5]) {
+                    final gx = xFor(v);
+                    final gy = yFor(v);
+                    canvas
+                      ..moveTo(gx, y0)
+                      ..lineTo(gx, y1)
+                      ..strokePath()
+                      ..moveTo(x0, gy)
+                      ..lineTo(x1, gy)
+                      ..strokePath();
+                  }
+                  canvas.setLineDashPattern(<num>[]);
 
                   // Outer border / axes
                   canvas
@@ -1609,11 +1663,11 @@ List<pw.Widget> _buildFrontierQuestionWidgets({
               if (question.tierProfile != null)
                 _buildPdfTag(question.tierProfile!.label, _kSlate),
               _buildPdfTag(
-                'Impact: ${question.impactScore ?? '-'}/5',
+                'Impact: ${formatParetoScore(question.impactScore)}/5',
                 _kInk,
               ),
               _buildPdfTag(
-                'Feasibility: ${question.feasibilityScore ?? '-'}/5',
+                'Feasibility: ${formatParetoScore(question.feasibilityScore)}/5',
                 _kInk,
               ),
               _buildPdfTag(

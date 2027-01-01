@@ -434,12 +434,25 @@ int _parseInt(Object? raw, [int fallback = 0]) {
   return fallback;
 }
 
-int? _parseNullableInt(Object? raw) {
-  if (raw == null) return null;
-  if (raw is int) return raw;
-  if (raw is num) return raw.toInt();
-  if (raw is String) return int.tryParse(raw.trim());
-  return null;
+/// Clamps [value] to `[1.0, 5.0]` and snaps to the nearest 0.5 step.
+/// Returns `null` when [value] is `null` or non-finite.
+double? snapParetoHalfStep(num? value) {
+  if (value == null) return null;
+  final asDouble = value.toDouble();
+  if (!asDouble.isFinite) return null;
+  final clamped = asDouble.clamp(1.0, 5.0).toDouble();
+  return (clamped * 2.0).round() / 2.0;
+}
+
+/// Formats a Pareto score snapped to 0.5 steps without trailing `.0`
+/// (e.g. `4.0 -> '4'`, `4.5 -> '4.5'`), or [fallback] when unset/invalid.
+String formatParetoScore(num? score, {String fallback = '-'}) {
+  final snapped = snapParetoHalfStep(score);
+  if (snapped == null) return fallback;
+  if (snapped == snapped.roundToDouble()) {
+    return snapped.toInt().toString();
+  }
+  return snapped.toStringAsFixed(1);
 }
 
 List<String> _parseStringList(Object? raw) {
@@ -1524,9 +1537,9 @@ class ScientificQuestion {
   final DateTime updatedAt;
   final QuestionArchetype? archetype;
   final QuestionTierProfile? tierProfile;
-  final int? impactScore;
+  final double? impactScore;
   final String? impactRationale;
-  final int? feasibilityScore;
+  final double? feasibilityScore;
   final String? feasibilityRationale;
   final String? unlockSummary;
   final String? firstWedge;
@@ -1644,9 +1657,10 @@ class ScientificQuestion {
       tierProfile: QuestionTierProfile.tryFromString(
         _parseNullableString(json['tier_profile']),
       ),
-      impactScore: _parseNullableInt(json['impact_score']),
+      impactScore: snapParetoHalfStep(_parseDouble(json['impact_score'])),
       impactRationale: _parseNullableString(json['impact_rationale']),
-      feasibilityScore: _parseNullableInt(json['feasibility_score']),
+      feasibilityScore:
+          snapParetoHalfStep(_parseDouble(json['feasibility_score'])),
       feasibilityRationale: _parseNullableString(json['feasibility_rationale']),
       unlockSummary: _parseNullableString(json['unlock_summary']),
       firstWedge: _parseNullableString(json['first_wedge']),
@@ -1700,9 +1714,9 @@ class ScientificQuestion {
     DateTime? updatedAt,
     QuestionArchetype? archetype,
     QuestionTierProfile? tierProfile,
-    int? impactScore,
+    double? impactScore,
     String? impactRationale,
-    int? feasibilityScore,
+    double? feasibilityScore,
     String? feasibilityRationale,
     String? unlockSummary,
     String? firstWedge,

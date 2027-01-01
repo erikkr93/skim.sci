@@ -89,8 +89,8 @@ ScientificQuestion _makeQuestion({
   required String id,
   required String text,
   QuestionStatus status = QuestionStatus.open,
-  int? impact,
-  int? feasibility,
+  double? impact,
+  double? feasibility,
   double momentum = 0.72,
   QuestionTierProfile? tierProfile = QuestionTierProfile.t1Core,
   QuestionArchetype? archetype = QuestionArchetype.foundationalGap,
@@ -137,23 +137,99 @@ Widget _wrapTheme(Widget child, {required bool dark}) {
 }
 
 void main() {
-  group('Pareto hull & deterministic jitter', () {
-    test('paretoMicroJitter is deterministic, bounded, and separates distinct IDs', () {
-      final a1 = paretoMicroJitter('q-alpha');
-      final a2 = paretoMicroJitter('q-alpha');
-      expect(a1, equals(a2));
-      expect(a1.dx.abs(), lessThanOrEqualTo(kParetoMaxJitter));
-      expect(a1.dy.abs(), lessThanOrEqualTo(kParetoMaxJitter));
+  group('Pareto hull & collision-only jitter', () {
+    test('computeParetoCollisionJitter returns Offset.zero for unique snapped coordinates and <= 0.07 for collisions', () {
+      final uniqueA = _makeQuestion(
+        id: 'u-a',
+        text: 'Unique 3.5/4',
+        impact: 4.0,
+        feasibility: 3.5,
+      );
+      final uniqueB = _makeQuestion(
+        id: 'u-b',
+        text: 'Unique 4/4',
+        impact: 4.0,
+        feasibility: 4.0,
+      );
+      final resolvedSame = _makeQuestion(
+        id: 'r-1',
+        text: 'Resolved at same coord',
+        status: QuestionStatus.resolved,
+        impact: 4.0,
+        feasibility: 4.0,
+      );
+      final unscored = _makeQuestion(
+        id: 'unscored',
+        text: 'Unscored',
+        impact: null,
+        feasibility: null,
+      );
 
-      final ids = <String>['q1', 'q2', 'q3', 'q4', 'q5', 'q-alpha', 'q-beta'];
-      final seen = <Offset>{};
-      for (final id in ids) {
-        final j = paretoMicroJitter(id);
-        expect(j.dx.abs(), lessThanOrEqualTo(kParetoMaxJitter));
-        expect(j.dy.abs(), lessThanOrEqualTo(kParetoMaxJitter));
-        seen.add(j);
+      final noCollision = computeParetoCollisionJitter(<ScientificQuestion>[
+        uniqueA,
+        uniqueB,
+        resolvedSame,
+        unscored,
+      ]);
+      expect(noCollision['u-a'], equals(Offset.zero));
+      expect(noCollision['u-b'], equals(Offset.zero));
+      expect(noCollision.containsKey('r-1'), isFalse);
+      expect(noCollision.containsKey('unscored'), isFalse);
+
+      // Pair collision (including unsnapped value snapping to same half-step).
+      final c1 = _makeQuestion(
+        id: 'c-1',
+        text: 'Collider 1',
+        impact: 4.5,
+        feasibility: 3.5,
+      );
+      final c2 = _makeQuestion(
+        id: 'c-2',
+        text: 'Collider 2',
+        impact: 4.4,
+        feasibility: 3.6,
+      );
+      final c3 = _makeQuestion(
+        id: 'c-3',
+        text: 'Collider 3',
+        impact: 4.5,
+        feasibility: 3.5,
+      );
+      final pair = computeParetoCollisionJitter(<ScientificQuestion>[
+        uniqueA,
+        c1,
+        c2,
+      ]);
+      final pairRepeat = computeParetoCollisionJitter(<ScientificQuestion>[
+        c2,
+        uniqueA,
+        c1,
+      ]);
+      expect(pair, equals(pairRepeat));
+      expect(pair['u-a'], equals(Offset.zero));
+      expect(pair['c-1']!.distance, greaterThan(0));
+      expect(
+        pair['c-1']!.distance,
+        lessThanOrEqualTo(kParetoMaxCollisionJitter),
+      );
+      expect(pair['c-2']!.distance, greaterThan(0));
+      expect(
+        pair['c-2']!.distance,
+        lessThanOrEqualTo(kParetoMaxCollisionJitter),
+      );
+      expect(pair['c-1'], isNot(equals(pair['c-2'])));
+
+      final triple = computeParetoCollisionJitter(<ScientificQuestion>[
+        c1,
+        c2,
+        c3,
+      ]);
+      final offsets = <Offset>{triple['c-1']!, triple['c-2']!, triple['c-3']!};
+      expect(offsets.length, 3);
+      for (final off in offsets) {
+        expect(off.distance, greaterThan(0));
+        expect(off.distance, lessThanOrEqualTo(kParetoMaxCollisionJitter));
       }
-      expect(seen.length, ids.length);
     });
 
     test('extractSortedParetoHull selects non-dominated active questions sorted by feasibility', () {
@@ -364,8 +440,8 @@ void main() {
         String? savedIntrusion;
         String? savedDropped;
         String? savedWedge;
-        int? savedImpact;
-        int? savedFeasibility;
+        double? savedImpact;
+        double? savedFeasibility;
 
         await tester.pumpWidget(
           _wrapTheme(
@@ -381,8 +457,8 @@ void main() {
                 required String t2Intrusion,
                 required String droppedLeap,
                 required String firstWedge,
-                required int impactScore,
-                required int feasibilityScore,
+                required double impactScore,
+                required double feasibilityScore,
                 String? unlockSummary,
                 String? rationale,
               }) async {
@@ -411,6 +487,23 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('Synthesize Bridge Wedge'), findsWidgets);
+        // Default midpoint + 0.5 for (5, 2) and (3, 5) => I=4.5, F=4.
+        expect(find.text('Impact: 4.5 / 5'), findsOneWidget);
+        expect(find.text('Feasibility: 4 / 5'), findsOneWidget);
+
+        final impactSliderFinder =
+            find.byKey(const ValueKey<String>('bridge_impact_slider'));
+        final feasSliderFinder =
+            find.byKey(const ValueKey<String>('bridge_feasibility_slider'));
+        expect(tester.widget<Slider>(impactSliderFinder).divisions, 8);
+        expect(tester.widget<Slider>(feasSliderFinder).divisions, 8);
+
+        // Select half-step values directly via Slider.onChanged (3.5 / 4.5).
+        tester.widget<Slider>(impactSliderFinder).onChanged?.call(3.5);
+        tester.widget<Slider>(feasSliderFinder).onChanged?.call(4.5);
+        await tester.pumpAndSettle();
+        expect(find.text('Impact: 3.5 / 5'), findsOneWidget);
+        expect(find.text('Feasibility: 4.5 / 5'), findsOneWidget);
 
         await tester.enterText(
           find.byKey(const ValueKey<String>('bridge_question_input')),
@@ -433,8 +526,108 @@ void main() {
         expect(savedIntrusion, qB.questionText);
         expect(savedDropped, 'Drop cryogenic material redesign');
         expect(savedWedge, 'Run 1-day simulation against baseline XY8');
-        expect(savedImpact, 5);
-        expect(savedFeasibility, 5);
+        expect(savedImpact, 3.5);
+        expect(savedFeasibility, 4.5);
+      });
+
+      testWidgets('formats 4.5 vs 4 badges, initializes (4,3)+(2,5) bridge to (3.5,4.5), and supports Adjust Scores (±0.5)', (
+        WidgetTester tester,
+      ) async {
+        tester.view.physicalSize = const Size(1280, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final q1 = _makeQuestion(
+          id: 'q-1',
+          text: 'Half-step scored question',
+          impact: 4.5,
+          feasibility: 4.0,
+        );
+        final q2 = _makeQuestion(
+          id: 'q-2',
+          text: 'Bridge parent A',
+          impact: 4.0,
+          feasibility: 3.0,
+        );
+        final q3 = _makeQuestion(
+          id: 'q-3',
+          text: 'Bridge parent B',
+          impact: 2.0,
+          feasibility: 5.0,
+        );
+
+        ScientificQuestion? updatedQuestion;
+        double? updatedImpact;
+        double? updatedFeasibility;
+
+        await tester.pumpWidget(
+          _wrapTheme(
+            AreaParetoFrontierChart(
+              questions: <ScientificQuestion>[q1, q2, q3],
+              gaugeMax: 1.0,
+              onUpdateScores: (
+                ScientificQuestion q,
+                double impact,
+                double feasibility,
+              ) async {
+                updatedQuestion = q;
+                updatedImpact = impact;
+                updatedFeasibility = feasibility;
+              },
+            ),
+            dark: dark,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Hull chip displays formatted 4.5 vs 4 (no trailing .0).
+        expect(find.textContaining('I4.5/F4'), findsOneWidget);
+
+        // Standalone tap (onSelectQuestion == null) opens inspection sheet.
+        await tester.tap(find.byKey(const ValueKey<String>('pareto_node_q-1')));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Impact 4.5/5'), findsOneWidget);
+        expect(find.text('Feasibility 4/5'), findsOneWidget);
+        final adjustBtn =
+            find.byKey(const ValueKey<String>('pareto_adjust_scores_button'));
+        expect(adjustBtn, findsOneWidget);
+
+        await tester.tap(adjustBtn);
+        await tester.pumpAndSettle();
+
+        final adjustImpact =
+            find.byKey(const ValueKey<String>('adjust_impact_slider'));
+        final adjustFeas =
+            find.byKey(const ValueKey<String>('adjust_feasibility_slider'));
+        expect(tester.widget<Slider>(adjustImpact).divisions, 8);
+        expect(tester.widget<Slider>(adjustFeas).divisions, 8);
+
+        tester.widget<Slider>(adjustImpact).onChanged?.call(3.5);
+        tester.widget<Slider>(adjustFeas).onChanged?.call(4.5);
+        await tester.pumpAndSettle();
+        expect(find.text('Impact: 3.5 / 5'), findsOneWidget);
+        expect(find.text('Feasibility: 4.5 / 5'), findsOneWidget);
+
+        await tester
+            .tap(find.byKey(const ValueKey<String>('adjust_scores_save_button')));
+        await tester.pumpAndSettle();
+
+        expect(updatedQuestion?.id, 'q-1');
+        expect(updatedImpact, 3.5);
+        expect(updatedFeasibility, 4.5);
+
+        // Check default bridge init for (I=4, F=3) and (I=2, F=5) => (I=3.5, F=4.5).
+        await tester.tap(find.text('Bridge 2 Questions'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey<String>('pareto_node_q-2')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey<String>('pareto_node_q-3')));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Impact: 3.5 / 5'), findsOneWidget);
+        expect(find.text('Feasibility: 4.5 / 5'), findsOneWidget);
       });
     });
 
@@ -526,6 +719,8 @@ void main() {
           id: 'c1',
           text: 'Active child question',
           status: QuestionStatus.active,
+          impact: 4.5,
+          feasibility: 4.0,
           parentEdges: <QuestionLineageEdge>[
             QuestionLineageEdge(
               id: 'edge-1',
@@ -555,7 +750,15 @@ void main() {
 
         expect(find.text('Parent retired by split'), findsOneWidget);
         expect(find.text('Active child question'), findsOneWidget);
+        expect(find.text('I4.5/F4'), findsOneWidget);
         expect(find.text('Disconnected dismissed question'), findsNothing);
+
+        // Detail sheet also formats 4.5 vs 4 cleanly.
+        await tester.tap(find.text('Active child question'));
+        await tester.pumpAndSettle();
+        expect(find.text('I4.5/F4'), findsNWidgets(2));
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
 
         await tester.tap(find.textContaining('Show full archive'));
         await tester.pumpAndSettle();
@@ -615,8 +818,8 @@ void main() {
         final q1 = _makeQuestion(
           id: 'q1',
           text: 'Hybrid NV control bridge question',
-          impact: 4,
-          feasibility: 4,
+          impact: 4.5,
+          feasibility: 4.0,
           momentum: 0.73,
           isPinned: true,
           tierProfile: QuestionTierProfile.t1T2Bridge,
@@ -672,7 +875,32 @@ void main() {
         expect(find.text('1 / 20 Active · 1 Pinned'), findsOneWidget);
         expect(find.text('Horizon: Project'), findsOneWidget);
         expect(find.text('0.73'), findsOneWidget);
+        expect(find.text('Impact 4.5/5'), findsOneWidget);
+        expect(find.text('Feasibility 4/5'), findsOneWidget);
+        expect(find.text('Adjust Scores (±0.5)'), findsOneWidget);
         expect(find.text('T1 Chassis: Room-temp NV array'), findsOneWidget);
+
+        // Open Adjust Scores (±0.5) dialog and verify divisions: 8 sliders.
+        await tester.tap(find.text('Adjust Scores (±0.5)'));
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<Slider>(
+                find.byKey(const ValueKey<String>('adjust_impact_slider')),
+              )
+              .divisions,
+          8,
+        );
+        expect(
+          tester
+              .widget<Slider>(
+                find.byKey(const ValueKey<String>('adjust_feasibility_slider')),
+              )
+              .divisions,
+          8,
+        );
+        await tester.tap(find.text('Cancel'));
+        await tester.pumpAndSettle();
 
         // Expand card to verify retrograde published_at ordering.
         await tester.tap(find.text('Hybrid NV control bridge question'));

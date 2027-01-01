@@ -731,6 +731,7 @@ void main() {
       expect(byKey['synthesize_frontier_system'], contains('fewer than 2 included papers'));
       expect(byKey['synthesize_frontier_system'], contains('frontier_constraints'));
       expect(byKey['synthesize_frontier_system'], contains('cos >= 0.80'));
+      expect(byKey['synthesize_frontier_system'], contains('from 1.0 to 5.0 in 0.5 steps'));
       expect(byKey['synthesize_frontier_system'], contains("archetype='pareto_bridge'"));
       expect(byKey['synthesize_frontier_system'], contains("tier_profile='t1_t2_bridge'"));
       expect(byKey['synthesize_frontier_task'], contains('duplicate_pairs'));
@@ -1057,8 +1058,8 @@ void main() {
       ScientificQuestion makeQ({
         required String id,
         QuestionStatus status = QuestionStatus.active,
-        int? impact,
-        int? feasibility,
+        double? impact,
+        double? feasibility,
         double momentum = 0.5,
       }) {
         return ScientificQuestion(
@@ -1109,6 +1110,83 @@ void main() {
       expect(
         sortedHull.map((ScientificQuestion q) => q.id).toList(),
         <String>['moonshot', 'bridge_b', 'bridge_a', 'quick_win'],
+      );
+    });
+
+    test('snaps and formats half-step (0.5) Pareto scores and computes half-step hull', () {
+      expect(snapParetoHalfStep(null), isNull);
+      expect(snapParetoHalfStep(double.nan), isNull);
+      expect(snapParetoHalfStep(double.infinity), isNull);
+      expect(snapParetoHalfStep(0.2), 1.0);
+      expect(snapParetoHalfStep(5.9), 5.0);
+      expect(snapParetoHalfStep(4), 4.0);
+      expect(snapParetoHalfStep(4.5), 4.5);
+      expect(snapParetoHalfStep(4.3), 4.5);
+      expect(snapParetoHalfStep(4.24), 4.0);
+      expect(snapParetoHalfStep(4.25), 4.5);
+
+      expect(formatParetoScore(null), '-');
+      expect(formatParetoScore(null, fallback: 'n/a'), 'n/a');
+      expect(formatParetoScore(4.0), '4');
+      expect(formatParetoScore(4.5), '4.5');
+      expect(formatParetoScore(4.3), '4.5');
+      expect(formatParetoScore(3.0), '3');
+
+      ScientificQuestion fromScores(
+        String id,
+        Object? impact,
+        Object? feasibility, {
+        double momentum = 0.5,
+      }) {
+        return ScientificQuestion.fromJson(<String, dynamic>{
+          'id': id,
+          'area_id': 'area-1',
+          'question_text': 'Question $id',
+          'status': 'active',
+          'impact_score': impact,
+          'feasibility_score': feasibility,
+          'momentum_score': momentum,
+          'created_at': '2026-12-19T08:00:00Z',
+          'updated_at': '2026-12-19T09:00:00Z',
+        });
+      }
+
+      final qInt = fromScores('int_q', 4, 3);
+      final qHalf = fromScores('half_q', 4.5, '3.5');
+      final qSnapped = fromScores('snap_q', 4.3, 3.24);
+      final qSub = fromScores('sub_q', 4.0, 3.5);
+      final qMoon = fromScores('moon_q', 5.0, 2.0);
+      final qQuick = fromScores('quick_q', 3.0, 4.0);
+
+      expect(qInt.impactScore, 4.0);
+      expect(qInt.feasibilityScore, 3.0);
+      expect(qHalf.impactScore, 4.5);
+      expect(qHalf.feasibilityScore, 3.5);
+      expect(qSnapped.impactScore, 4.5);
+      expect(qSnapped.feasibilityScore, 3.0);
+      expect(qHalf.toJson()['impact_score'], 4.5);
+      expect(qHalf.toJson()['feasibility_score'], 3.5);
+
+      final flagged = ScientificQuestion.computeParetoHullFlags(
+        <ScientificQuestion>[qMoon, qHalf, qSub, qQuick, qInt],
+      );
+      final byId = <String, ScientificQuestion>{
+        for (final q in flagged) q.id: q,
+      };
+      // (3.5, 4.5) is non-dominated between (2.0, 5.0) and (4.0, 3.0)
+      // and strictly dominates (3.5, 4.0) and (3.0, 4.0)
+      expect(byId['moon_q']!.isParetoNonDominated, isTrue);
+      expect(byId['half_q']!.isParetoNonDominated, isTrue);
+      expect(byId['quick_q']!.isParetoNonDominated, isTrue);
+      expect(byId['sub_q']!.isParetoNonDominated, isFalse);
+      expect(byId['int_q']!.isParetoNonDominated, isFalse);
+
+      final sorted = ScientificQuestion.extractSortedParetoHull(
+        <ScientificQuestion>[qMoon, qHalf, qSub, qQuick, qInt],
+      );
+      expect(
+        sorted.map((ScientificQuestion q) => q.id).toList(),
+        <String>['moon_q', 'half_q', 'quick_q'],
       );
     });
   });

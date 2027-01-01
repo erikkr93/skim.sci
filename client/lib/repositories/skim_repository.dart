@@ -1017,6 +1017,32 @@ class SkimRepository {
     );
   }
 
+  Future<void> updateQuestionScores({
+    required String questionId,
+    required String areaId,
+    double? impactScore,
+    double? feasibilityScore,
+  }) async {
+    final snappedImpact = snapParetoHalfStep(impactScore);
+    final snappedFeas = snapParetoHalfStep(feasibilityScore);
+    await _client
+        .from('scientific_questions')
+        .update(<String, dynamic>{
+          'impact_score': snappedImpact,
+          'feasibility_score': snappedFeas,
+          'updated_at': DateTime.now().toUtc().toIso8601String(),
+        })
+        .eq('id', questionId);
+    await _recordQuestionEvent(
+      questionId: questionId,
+      areaId: areaId,
+      eventType: QuestionEventType.refined,
+      summary:
+          'Adjusted scores to Impact ${formatParetoScore(snappedImpact)}/5, '
+          'Feasibility ${formatParetoScore(snappedFeas)}/5.',
+    );
+  }
+
   Future<void> manualMergeQuestions({
     required String areaId,
     required String survivorId,
@@ -1263,8 +1289,8 @@ class SkimRepository {
     String? rationale,
     QuestionArchetype? archetype,
     QuestionTierProfile? tierProfile,
-    int? impactScore,
-    int? feasibilityScore,
+    double? impactScore,
+    double? feasibilityScore,
     String? unlockSummary,
     String? firstWedge,
     BridgeRecipe? bridgeRecipe,
@@ -1277,6 +1303,8 @@ class SkimRepository {
     final trimmedRationale = rationale?.trim();
     final trimmedUnlock = unlockSummary?.trim();
     final trimmedWedge = firstWedge?.trim();
+    final snappedImpact = snapParetoHalfStep(impactScore);
+    final snappedFeas = snapParetoHalfStep(feasibilityScore);
 
     final row = await _client
         .from('scientific_questions')
@@ -1288,9 +1316,8 @@ class SkimRepository {
           'status': QuestionStatus.open.value,
           if (archetype != null) 'archetype': archetype.value,
           if (tierProfile != null) 'tier_profile': tierProfile.value,
-          if (impactScore != null) 'impact_score': impactScore.clamp(1, 5),
-          if (feasibilityScore != null)
-            'feasibility_score': feasibilityScore.clamp(1, 5),
+          if (snappedImpact != null) 'impact_score': snappedImpact,
+          if (snappedFeas != null) 'feasibility_score': snappedFeas,
           if (trimmedUnlock != null && trimmedUnlock.isNotEmpty)
             'unlock_summary': trimmedUnlock,
           if (trimmedWedge != null && trimmedWedge.isNotEmpty)

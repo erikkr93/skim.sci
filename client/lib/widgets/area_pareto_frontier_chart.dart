@@ -6,27 +6,55 @@ import '../models/skim_models.dart';
 import '../theme/skim_theme.dart';
 import 'status_badges.dart';
 
-/// Maximum per-axis micro-jitter applied to Pareto integer coordinates.
-const double kParetoMaxJitter = 0.12;
+/// Maximum Euclidean radius for collision-only micro-jitter on Pareto
+/// coordinates (keeps adjacent 0.5 half-steps cleanly separated).
+const double kParetoMaxCollisionJitter = 0.07;
 
-/// Deterministic micro-jitter in `[-0.12, +0.12]` derived from
-/// [questionId]'s code units so identical integer scores never occlude.
+/// Computes collision-only micro-jitter offsets in data coordinates.
 ///
-/// Uses multipliers that stay safely within IEEE-754 exact integer range
-/// so results are identical across Dart VM and Web (JavaScript).
-Offset paretoMicroJitter(String questionId) {
-  var h1 = 0x1505;
-  var h2 = 0x7f4a7c15 & 0x3fffffff;
-  for (final unit in questionId.codeUnits) {
-    h1 = ((h1 * 33) + unit) & 0x3fffffff;
-    h2 = ((h2 * 131) + unit + 17) & 0x3fffffff;
+/// If an active plotted question is the sole occupant of its snapped
+/// `(feasibilityScore, impactScore)` coordinate, its offset is [Offset.zero].
+/// Only when 2+ active plotted questions share the exact same snapped `(F, I)`
+/// pair are deterministic offsets assigned at distinct angles with Euclidean
+/// radius `0 < r <= kParetoMaxCollisionJitter` (0.07).
+Map<String, Offset> computeParetoCollisionJitter(
+  List<ScientificQuestion> plottedQuestions,
+) {
+  final groups = <(double, double), List<ScientificQuestion>>{};
+  for (final q in plottedQuestions) {
+    if (!q.isActiveFrontier || !q.hasParetoCoordinates) continue;
+    final f = snapParetoHalfStep(q.feasibilityScore);
+    final i = snapParetoHalfStep(q.impactScore);
+    if (f == null || i == null) continue;
+    groups.putIfAbsent((f, i), () => <ScientificQuestion>[]).add(q);
   }
-  // Extra avalanche pass for short IDs (e.g. "q1", "q2").
-  h1 = (((h1 ^ (h1 >> 13)) * 65599) + questionId.length * 97) & 0x3fffffff;
-  h2 = (((h2 ^ (h2 >> 11)) * 65537) + questionId.length * 193) & 0x3fffffff;
-  final nx = ((h1 % 10001) / 5000.0) - 1.0;
-  final ny = ((h2 % 10001) / 5000.0) - 1.0;
-  return Offset(nx * kParetoMaxJitter, ny * kParetoMaxJitter);
+
+  final offsets = <String, Offset>{};
+  for (final entry in groups.entries) {
+    final members = entry.value;
+    if (members.length <= 1) {
+      for (final q in members) {
+        offsets[q.id] = Offset.zero;
+      }
+      continue;
+    }
+
+    final sorted = List<ScientificQuestion>.from(members)
+      ..sort(
+        (ScientificQuestion a, ScientificQuestion b) => a.id.compareTo(b.id),
+      );
+    final count = sorted.length;
+    // Stay strictly within IEEE-754 bounds of kParetoMaxCollisionJitter (0.07).
+    final radius = count == 2 ? 0.055 : 0.068;
+    for (var idx = 0; idx < count; idx++) {
+      final angle = (2 * math.pi * idx) / count + (math.pi / 4);
+      offsets[sorted[idx].id] = Offset(
+        math.cos(angle) * radius,
+        math.sin(angle) * radius,
+      );
+    }
+  }
+  return offsets;
 }
 
 /// Callback invoked when the user manually saves a synthesized Pareto bridge.
@@ -38,11 +66,113 @@ typedef SaveBridgeCallback = Future<void> Function({
   required String t2Intrusion,
   required String droppedLeap,
   required String firstWedge,
-  required int impactScore,
-  required int feasibilityScore,
+  required double impactScore,
+  required double feasibilityScore,
   String? unlockSummary,
   String? rationale,
 });
+
+/// Callback invoked when the user manually adjusts a question's Pareto scores.
+typedef UpdateQuestionScoresCallback = Future<void> Function(
+  ScientificQuestion question,
+  double impactScore,
+  double feasibilityScore,
+);
+
+/// Opens a compact dialog with 0.5 half-step sliders to adjust a question's
+/// Impact and Feasibility scores.
+Future<({double impactScore, double feasibilityScore})?>
+    showAdjustParetoScoresDialog(
+  BuildContext context, {
+  required ScientificQuestion question,
+}) async {
+  var impactScore = snapParetoHalfStep(question.impactScore) ?? 3.0;
+  var feasibilityScore = snapParetoHalfStep(question.feasibilityScore) ?? 3.0;
+
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (BuildContext ctx) => StatefulBuilder(
+      builder: (BuildContext ctx, StateSetter setLocalState) {
+        final theme = Theme.of(ctx);
+        final skimColors = SkimColors.of(ctx);
+        return AlertDialog(
+          title: const Text('Adjust Scores (±0.5)'),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 460),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Text(
+                  question.questionText,
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: skimColors.subtleText,
+                    height: 1.35,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  'Impact: ${formatParetoScore(impactScore)} / 5',
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    fontFamily: SkimTheme.monoFontFamily,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                Slider(
+                  key: const ValueKey<String>('adjust_impact_slider'),
+                  min: 1.0,
+                  max: 5.0,
+                  divisions: 8,
+                  value: impactScore,
+                  label: formatParetoScore(impactScore),
+                  onChanged: (double v) => setLocalState(
+                    () => impactScore = snapParetoHalfStep(v) ?? 3.0,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'Feasibility: ${formatParetoScore(feasibilityScore)} / 5',
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    fontFamily: SkimTheme.monoFontFamily,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                Slider(
+                  key: const ValueKey<String>('adjust_feasibility_slider'),
+                  min: 1.0,
+                  max: 5.0,
+                  divisions: 8,
+                  value: feasibilityScore,
+                  label: formatParetoScore(feasibilityScore),
+                  onChanged: (double v) => setLocalState(
+                    () => feasibilityScore = snapParetoHalfStep(v) ?? 3.0,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton.icon(
+              key: const ValueKey<String>('adjust_scores_save_button'),
+              onPressed: () => Navigator.of(ctx).pop(true),
+              icon: const Icon(Icons.save_outlined, size: 16),
+              label: const Text('Save scores'),
+            ),
+          ],
+        );
+      },
+    ),
+  );
+
+  if (confirmed != true) return null;
+  return (impactScore: impactScore, feasibilityScore: feasibilityScore);
+}
 
 /// Interactive Feasibility (x, 1–5) × Impact (y, 1–5) Pareto Frontier Map.
 class AreaParetoFrontierChart extends StatefulWidget {
@@ -55,6 +185,7 @@ class AreaParetoFrontierChart extends StatefulWidget {
     this.onAskInChat,
     this.onSeedBridgeChat,
     this.onSaveBridge,
+    this.onUpdateScores,
     this.isSynthBusy = false,
     this.initialBridgeMode = false,
   });
@@ -67,6 +198,7 @@ class AreaParetoFrontierChart extends StatefulWidget {
   final void Function(ScientificQuestion a, ScientificQuestion b)?
       onSeedBridgeChat;
   final SaveBridgeCallback? onSaveBridge;
+  final UpdateQuestionScoresCallback? onUpdateScores;
   final bool isSynthBusy;
   final bool initialBridgeMode;
 
@@ -115,11 +247,14 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
     );
   }
 
-  Offset _nodeDataPoint(ScientificQuestion question) {
-    final jitter = paretoMicroJitter(question.id);
+  Offset _nodeDataPoint(
+    ScientificQuestion question,
+    Map<String, Offset> jitterById,
+  ) {
+    final jitter = jitterById[question.id] ?? Offset.zero;
     return Offset(
-      (question.feasibilityScore ?? 3).toDouble() + jitter.dx,
-      (question.impactScore ?? 3).toDouble() + jitter.dy,
+      (snapParetoHalfStep(question.feasibilityScore) ?? 3.0) + jitter.dx,
+      (snapParetoHalfStep(question.impactScore) ?? 3.0) + jitter.dy,
     );
   }
 
@@ -172,10 +307,28 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
       return;
     }
 
-    if (isCompact) {
+    if (isCompact || widget.onSelectQuestion == null) {
       _openInspectionSheet(question);
     } else {
       widget.onSelectQuestion?.call(question);
+    }
+  }
+
+  Future<void> _openAdjustScores(ScientificQuestion question) async {
+    final callback = widget.onUpdateScores;
+    if (callback == null) return;
+    final result = await showAdjustParetoScoresDialog(
+      context,
+      question: question,
+    );
+    if (result == null || !mounted) return;
+    try {
+      await callback(question, result.impactScore, result.feasibilityScore);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text('Could not update scores: $e')));
     }
   }
 
@@ -192,6 +345,12 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
               question: question,
               gaugeMax: widget.gaugeMax,
               showActions: true,
+              onAdjustScores: widget.onUpdateScores == null
+                  ? null
+                  : () {
+                      Navigator.of(ctx).pop();
+                      _openAdjustScores(question);
+                    },
               onAskInChat: widget.onAskInChat == null
                   ? null
                   : () {
@@ -362,11 +521,12 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
               final canvasSize = Size(chartWidth, chartHeight);
               final plotRect = _plotRectFor(canvasSize);
 
+              final jitterById = computeParetoCollisionJitter(scoredQuestions);
               final nodeOffsets = <String, Offset>{
                 for (final q in scoredQuestions)
                   q.id: _toCanvasOffset(
-                    _nodeDataPoint(q).dx,
-                    _nodeDataPoint(q).dy,
+                    _nodeDataPoint(q, jitterById).dx,
+                    _nodeDataPoint(q, jitterById).dy,
                     plotRect,
                   ),
               };
@@ -553,7 +713,7 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
                     color: q.isPinned ? goldRing : scheme.primary,
                   ),
                   label: Text(
-                    '${indexLabelById[q.id] ?? 'Q'} · I${q.impactScore}/F${q.feasibilityScore}',
+                    '${indexLabelById[q.id] ?? 'Q'} · I${formatParetoScore(q.impactScore)}/F${formatParetoScore(q.feasibilityScore)}',
                     style: const TextStyle(
                       fontFamily: SkimTheme.monoFontFamily,
                       fontSize: 11,
@@ -813,6 +973,7 @@ class _InspectionCardContent extends StatelessWidget {
     required this.question,
     required this.gaugeMax,
     required this.showActions,
+    this.onAdjustScores,
     this.onAskInChat,
     this.onInspectInList,
   });
@@ -820,6 +981,7 @@ class _InspectionCardContent extends StatelessWidget {
   final ScientificQuestion question;
   final double gaugeMax;
   final bool showActions;
+  final VoidCallback? onAdjustScores;
   final VoidCallback? onAskInChat;
   final VoidCallback? onInspectInList;
 
@@ -886,7 +1048,7 @@ class _InspectionCardContent extends StatelessWidget {
           runSpacing: 4,
           children: <Widget>[
             Text(
-              'Impact ${question.impactScore ?? '-'}/5',
+              'Impact ${formatParetoScore(question.impactScore)}/5',
               style: theme.textTheme.labelSmall?.copyWith(
                 fontFamily: SkimTheme.monoFontFamily,
                 fontWeight: FontWeight.w700,
@@ -894,7 +1056,7 @@ class _InspectionCardContent extends StatelessWidget {
               ),
             ),
             Text(
-              'Feasibility ${question.feasibilityScore ?? '-'}/5',
+              'Feasibility ${formatParetoScore(question.feasibilityScore)}/5',
               style: theme.textTheme.labelSmall?.copyWith(
                 fontFamily: SkimTheme.monoFontFamily,
                 fontWeight: FontWeight.w700,
@@ -937,12 +1099,21 @@ class _InspectionCardContent extends StatelessWidget {
           ),
         ],
         if (showActions &&
-            (onAskInChat != null || onInspectInList != null)) ...<Widget>[
+            (onAdjustScores != null ||
+                onAskInChat != null ||
+                onInspectInList != null)) ...<Widget>[
           const SizedBox(height: 14),
           Wrap(
             spacing: 8,
             runSpacing: 8,
             children: <Widget>[
+              if (onAdjustScores != null)
+                FilledButton.tonalIcon(
+                  key: const ValueKey<String>('pareto_adjust_scores_button'),
+                  onPressed: onAdjustScores,
+                  icon: const Icon(Icons.tune_rounded, size: 16),
+                  label: const Text('Adjust Scores (±0.5)'),
+                ),
               if (onInspectInList != null)
                 FilledButton.tonalIcon(
                   onPressed: onInspectInList,
@@ -989,8 +1160,8 @@ class _BridgeSynthesizerSheetState extends State<_BridgeSynthesizerSheet> {
   late final TextEditingController _droppedLeapController;
   late final TextEditingController _firstWedgeController;
   late final TextEditingController _unlockController;
-  late int _impactScore;
-  late int _feasibilityScore;
+  late double _impactScore;
+  late double _feasibilityScore;
   bool _isSaving = false;
   String? _errorText;
 
@@ -1013,9 +1184,12 @@ class _BridgeSynthesizerSheetState extends State<_BridgeSynthesizerSheet> {
     _droppedLeapController = TextEditingController();
     _firstWedgeController = TextEditingController();
     _unlockController = TextEditingController();
-    _impactScore = math.max(a.impactScore ?? 3, b.impactScore ?? 3).clamp(1, 5);
-    _feasibilityScore =
-        math.max(a.feasibilityScore ?? 3, b.feasibilityScore ?? 3).clamp(1, 5);
+    final defaultImpact =
+        ((a.impactScore ?? 3.0) + (b.impactScore ?? 3.0)) / 2.0 + 0.5;
+    final defaultFeasibility =
+        ((a.feasibilityScore ?? 3.0) + (b.feasibilityScore ?? 3.0)) / 2.0 + 0.5;
+    _impactScore = snapParetoHalfStep(defaultImpact) ?? 3.5;
+    _feasibilityScore = snapParetoHalfStep(defaultFeasibility) ?? 3.5;
   }
 
   @override
@@ -1132,14 +1306,14 @@ class _BridgeSynthesizerSheetState extends State<_BridgeSynthesizerSheet> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: <Widget>[
                       Text(
-                        '1. ${widget.parentA.questionText} (I${widget.parentA.impactScore ?? '-'}/F${widget.parentA.feasibilityScore ?? '-'})',
+                        '1. ${widget.parentA.questionText} (I${formatParetoScore(widget.parentA.impactScore)}/F${formatParetoScore(widget.parentA.feasibilityScore)})',
                         style: theme.textTheme.bodySmall,
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        '2. ${widget.parentB.questionText} (I${widget.parentB.impactScore ?? '-'}/F${widget.parentB.feasibilityScore ?? '-'})',
+                        '2. ${widget.parentB.questionText} (I${formatParetoScore(widget.parentB.impactScore)}/F${formatParetoScore(widget.parentB.feasibilityScore)})',
                         style: theme.textTheme.bodySmall,
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
@@ -1217,16 +1391,19 @@ class _BridgeSynthesizerSheetState extends State<_BridgeSynthesizerSheet> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: <Widget>[
                           Text(
-                            'Impact: $_impactScore / 5',
+                            'Impact: ${formatParetoScore(_impactScore)} / 5',
                             style: theme.textTheme.labelMedium,
                           ),
                           Slider(
-                            min: 1,
-                            max: 5,
-                            divisions: 4,
-                            value: _impactScore.toDouble(),
-                            onChanged: (double v) =>
-                                setState(() => _impactScore = v.round()),
+                            key: const ValueKey<String>('bridge_impact_slider'),
+                            min: 1.0,
+                            max: 5.0,
+                            divisions: 8,
+                            value: _impactScore,
+                            label: formatParetoScore(_impactScore),
+                            onChanged: (double v) => setState(
+                              () => _impactScore = snapParetoHalfStep(v) ?? 3.0,
+                            ),
                           ),
                         ],
                       ),
@@ -1237,16 +1414,22 @@ class _BridgeSynthesizerSheetState extends State<_BridgeSynthesizerSheet> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: <Widget>[
                           Text(
-                            'Feasibility: $_feasibilityScore / 5',
+                            'Feasibility: ${formatParetoScore(_feasibilityScore)} / 5',
                             style: theme.textTheme.labelMedium,
                           ),
                           Slider(
-                            min: 1,
-                            max: 5,
-                            divisions: 4,
-                            value: _feasibilityScore.toDouble(),
-                            onChanged: (double v) =>
-                                setState(() => _feasibilityScore = v.round()),
+                            key: const ValueKey<String>(
+                              'bridge_feasibility_slider',
+                            ),
+                            min: 1.0,
+                            max: 5.0,
+                            divisions: 8,
+                            value: _feasibilityScore,
+                            label: formatParetoScore(_feasibilityScore),
+                            onChanged: (double v) => setState(
+                              () => _feasibilityScore =
+                                  snapParetoHalfStep(v) ?? 3.0,
+                            ),
                           ),
                         ],
                       ),
@@ -1482,6 +1665,31 @@ class _ParetoPlotPainter extends CustomPainter {
       fontSize: 9.5,
       bold: true,
     );
+
+    // Subtle dashed half-step minor grid lines (1.5, 2.5, 3.5, 4.5).
+    final minorGridPaint = Paint()
+      ..color = skimColors.border.withValues(alpha: isDark ? 0.34 : 0.42)
+      ..strokeWidth = 0.8;
+    for (final halfTick in const <double>[1.5, 2.5, 3.5, 4.5]) {
+      final pX = _toCanvas(halfTick, domainMin);
+      _drawDashedLine(
+        canvas,
+        Offset(pX.dx, plotRect.top),
+        Offset(pX.dx, plotRect.bottom),
+        minorGridPaint,
+        dash: 4,
+        gap: 4,
+      );
+      final pY = _toCanvas(domainMin, halfTick);
+      _drawDashedLine(
+        canvas,
+        Offset(plotRect.left, pY.dy),
+        Offset(plotRect.right, pY.dy),
+        minorGridPaint,
+        dash: 4,
+        gap: 4,
+      );
+    }
 
     // Integer grid lines and ticks.
     final gridPaint = Paint()
