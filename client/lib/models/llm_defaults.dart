@@ -386,7 +386,13 @@ const List<LlmPromptTemplateMeta> kLlmPromptTemplates = <LlmPromptTemplateMeta>[
         '(1-5), archetype, tier_profile, unlock_summary, and first_wedge.\n'
         '- Populate evidence_links with exact provided work_id values, refreshing '
         'finding_note with current hindsight while respecting immutable works.published_at '
-        'chronology. Never fabricate IDs, findings, or citations.',
+        'chronology. Never fabricate IDs, findings, or citations.\n'
+        'Output Budget Discipline:\n'
+        '- Emit at most 12 high-leverage question_mutations per run.\n'
+        '- Keep rationale, impact_rationale, feasibility_rationale, unlock_summary, '
+        'first_wedge, bridge_recipe fields, and each evidence_links[].finding_note concise '
+        '(1-2 sentences each, <=45 words per field), attaching the 2-5 most decisive '
+        'evidence_links per question.',
   ),
   LlmPromptTemplateMeta(
     key: 'synthesize_frontier_task',
@@ -397,11 +403,12 @@ const List<LlmPromptTemplateMeta> kLlmPromptTemplates = <LlmPromptTemplateMeta>[
     defaultText:
         'Review the Stage 1 decomposition, full tiered corpus, paper_relations, active '
         'frontier questions, duplicate_pairs, Pareto hull summary, question_horizon, and '
-        'negative boundary memory together. Emit a cohesive, non-redundant set of '
-        'question_mutations that converges the active portfolio toward 5-12 high-leverage, '
-        'Pareto-diverse questions (max 20), resolves duplicate pairs with merge, splits '
-        'over-broad questions cleanly, bridges sparse Pareto gaps via T1×T2 bridge_recipe '
-        'wedges, and refreshes evidence_links finding_note entries with current hindsight.',
+        'negative boundary memory together. Emit a cohesive, non-redundant set of at most '
+        '12 question_mutations that converges the active portfolio toward 5-12 '
+        'high-leverage, Pareto-diverse questions (max 20), resolves duplicate pairs with '
+        'merge, splits over-broad questions cleanly, bridges sparse Pareto gaps via T1×T2 '
+        'bridge_recipe wedges, and refreshes the 2-5 most decisive evidence_links '
+        'finding_note entries per question concisely (1-2 sentences, <=45 words per field).',
   ),
   LlmPromptTemplateMeta(
     key: 'area_chat_system',

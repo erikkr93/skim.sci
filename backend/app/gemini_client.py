@@ -5,19 +5,21 @@ from typing import Any, TypeVar
 
 from google import genai
 from google.genai import types
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from app.config import Settings
 from app.models import (
     AreaQueryPlan,
     AreaRefinementOutput,
+    AreaSynthesisAnswerOutput,
     AreaSynthesisBatchOutput,
     BackfillAnswersOutput,
     DeepAnalysisOutput,
     FrontierSynthesisOutput,
     FullTextResult,
     NormalizedWork,
+    QuestionMutation,
     TriageCardOutput,
 )
 from app.prompts import resolve_prompt
@@ -29,6 +31,12 @@ logger = logging.getLogger(__name__)
 _MAX_TEXT_CHARS = 250_000
 _EMBED_BATCH_SIZE = 100
 _VALID_THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high", "xhigh"})
+_SYNTHESIS_MAX_OUTPUT_TOKENS = 65_536
+_CONCISE_RETRY_SUFFIX = (
+    "\n\nCRITICAL OUTPUT CONSTRAINT: Keep every rationale, summary, and finding_note concise "
+    "(1-2 sentences, <=40 words each) and cap mutations to <=12 so the complete JSON terminates "
+    "cleanly."
+)
 
 
 def _l2_normalize(vec: list[float]) -> list[float]:
@@ -129,6 +137,66 @@ def _normalize_thinking_level(thinking_level: str | None) -> str | None:
     return cleaned
 
 
+def _step_down_thinking_level(level: str | None) -> str | None:
+    return {
+        "xhigh": "high",
+        "high": "medium",
+        "medium": "low",
+    }.get(level or "")
+
+
+def _salvage_truncated_list_output(raw_text: str, schema: type[T]) -> T | None:
+    """Recover complete leading list items from a MAX_TOKENS-truncated JSON payload."""
+    if not raw_text:
+        return None
+    if schema is FrontierSynthesisOutput:
+        list_key = "question_mutations"
+        item_model: type[BaseModel] = QuestionMutation
+    elif schema is AreaSynthesisBatchOutput:
+        list_key = "answers"
+        item_model = AreaSynthesisAnswerOutput
+    else:
+        return None
+
+    key_idx = raw_text.find(f'"{list_key}"')
+    if key_idx < 0:
+        return None
+    colon_idx = raw_text.find(":", key_idx + len(list_key) + 2)
+    if colon_idx < 0:
+        return None
+    bracket_idx = raw_text.find("[", colon_idx + 1)
+    if bracket_idx < 0:
+        return None
+
+    decoder = json.JSONDecoder()
+    pos = bracket_idx + 1
+    length = len(raw_text)
+    recovered: list[Any] = []
+
+    while pos < length:
+        while pos < length and raw_text[pos] in " \t\r\n,":
+            pos += 1
+        if pos >= length or raw_text[pos] == "]":
+            break
+        try:
+            obj, end_pos = decoder.raw_decode(raw_text, pos)
+        except json.JSONDecodeError:
+            break
+        pos = end_pos
+        if isinstance(obj, dict):
+            try:
+                recovered.append(item_model.model_validate(obj))
+            except ValidationError:
+                continue
+
+    if not recovered:
+        return None
+    try:
+        return schema.model_validate({list_key: recovered})
+    except ValidationError:
+        return None
+
+
 class GeminiClient:
     """Wrapper around the google-genai SDK for embeddings and structured outputs."""
 
@@ -181,6 +249,106 @@ class GeminiClient:
                 results.append(_l2_normalize([float(v) for v in emb.values]))
         return results
 
+    def _call_with_config_fallback(
+        self,
+        *,
+        model: str,
+        contents: list[Any] | str,
+        config_kwargs: dict[str, Any],
+    ) -> Any:
+        working_kwargs = dict(config_kwargs)
+        for _ in range(3):
+            config = types.GenerateContentConfig(**working_kwargs)
+            try:
+                return self._client.models.generate_content(
+                    model=model,
+                    contents=contents,
+                    config=config,
+                )
+            except Exception as exc:
+                err_msg = str(exc).lower()
+                if "thinking_config" in working_kwargs and (
+                    "thinking_config" in err_msg
+                    or "thinking_level" in err_msg
+                    or "thinkingconfig" in err_msg
+                    or "thinkinglevel" in err_msg
+                    or "thinking" in err_msg
+                ):
+                    logger.warning(
+                        "Model %s rejected thinking_config (%s); retrying without thinking_config.",
+                        model,
+                        exc,
+                    )
+                    working_kwargs.pop("thinking_config", None)
+                    continue
+                if "max_output_tokens" in working_kwargs and (
+                    "max_output_tokens" in err_msg
+                    or "maxoutputtokens" in err_msg
+                    or "output_tokens" in err_msg
+                    or "output token" in err_msg
+                ):
+                    logger.warning(
+                        "Model %s rejected max_output_tokens (%s); retrying without cap.",
+                        model,
+                        exc,
+                    )
+                    working_kwargs.pop("max_output_tokens", None)
+                    continue
+                raise
+        return self._client.models.generate_content(
+            model=model,
+            contents=contents,
+            config=types.GenerateContentConfig(**working_kwargs),
+        )
+
+    def _log_response_telemetry(
+        self,
+        *,
+        model: str,
+        response: Any,
+    ) -> tuple[str, bool]:
+        raw_candidates = getattr(response, "candidates", None)
+        candidates_present = isinstance(raw_candidates, list) and len(raw_candidates) > 0
+        finish_reason = (
+            str(getattr(raw_candidates[0], "finish_reason", "") or "")
+            if candidates_present
+            else ""
+        )
+        usage = getattr(response, "usage_metadata", None)
+        thoughts_tokens = getattr(usage, "thoughts_token_count", None)
+        output_tokens = getattr(usage, "candidates_token_count", None)
+        logger.info(
+            "Gemini structured call model=%s finish_reason=%s thoughts_tokens=%s output_tokens=%s",
+            model,
+            finish_reason or "n/a",
+            thoughts_tokens,
+            output_tokens,
+        )
+        return finish_reason, candidates_present
+
+    def _parse_structured_response(self, response: Any, schema: type[T]) -> tuple[T, str]:
+        raw_text = getattr(response, "text", None) or ""
+        parsed = getattr(response, "parsed", None)
+        if isinstance(parsed, schema):
+            return parsed, raw_text
+        if isinstance(parsed, dict):
+            return schema.model_validate(parsed), raw_text
+        return schema.model_validate_json(raw_text), raw_text
+
+    def _is_starved_empty_output(
+        self,
+        parsed: BaseModel,
+        finish_reason: str,
+        candidates_present: bool,
+    ) -> bool:
+        if not candidates_present or "MAX_TOKENS" not in finish_reason.upper():
+            return False
+        if isinstance(parsed, AreaSynthesisBatchOutput):
+            return not parsed.answers
+        if isinstance(parsed, FrontierSynthesisOutput):
+            return not parsed.question_mutations
+        return False
+
     def _generate_structured(
         self,
         *,
@@ -190,6 +358,7 @@ class GeminiClient:
         system_instruction: str,
         temperature: float = 0.2,
         thinking_level: str | None = None,
+        max_output_tokens: int | None = None,
     ) -> T:
         config_kwargs: dict[str, Any] = {
             "response_mime_type": "application/json",
@@ -204,44 +373,86 @@ class GeminiClient:
             config_kwargs["thinking_config"] = types.ThinkingConfig(
                 thinking_level=normalized_level
             )
-        config = types.GenerateContentConfig(**config_kwargs)
-        try:
-            response = self._client.models.generate_content(
+        if max_output_tokens is not None:
+            config_kwargs["max_output_tokens"] = int(max_output_tokens)
+
+        response = self._call_with_config_fallback(
+            model=model,
+            contents=contents,
+            config_kwargs=config_kwargs,
+        )
+        finish_reason = ""
+        candidates_present = False
+        if normalized_level is not None or max_output_tokens is not None:
+            finish_reason, candidates_present = self._log_response_telemetry(
                 model=model,
-                contents=contents,
-                config=config,
+                response=response,
             )
-        except Exception as exc:
-            err_msg = str(exc).lower()
-            if normalized_level is not None and (
-                "thinking_config" in err_msg
-                or "thinking_level" in err_msg
-                or "thinkingconfig" in err_msg
-                or "thinkinglevel" in err_msg
-                or "thinking" in err_msg
-            ):
+
+        raw_text = ""
+        initial_error: ValidationError | None = None
+        should_retry = False
+        try:
+            result, raw_text = self._parse_structured_response(response, schema)
+            if self._is_starved_empty_output(result, finish_reason, candidates_present):
                 logger.warning(
-                    "Model %s rejected thinking_level=%r (%s); retrying without thinking_config.",
+                    "Model %s hit MAX_TOKENS with empty %s output; retrying with stepped-down "
+                    "thinking.",
                     model,
-                    normalized_level,
-                    exc,
+                    schema.__name__,
                 )
-                config_kwargs.pop("thinking_config", None)
-                fallback_config = types.GenerateContentConfig(**config_kwargs)
-                response = self._client.models.generate_content(
-                    model=model,
-                    contents=contents,
-                    config=fallback_config,
-                )
+                should_retry = True
             else:
+                return result
+        except ValidationError as exc:
+            raw_text = getattr(response, "text", None) or ""
+            initial_error = exc
+            should_retry = schema in (FrontierSynthesisOutput, AreaSynthesisBatchOutput)
+            if not should_retry:
                 raise
-        parsed = getattr(response, "parsed", None)
-        if isinstance(parsed, schema):
-            return parsed
-        if isinstance(parsed, dict):
-            return schema.model_validate(parsed)
-        raw_text = getattr(response, "text", None) or ""
-        return schema.model_validate_json(raw_text)
+            logger.warning(
+                "Model %s returned invalid/truncated JSON for %s (%s); retrying once.",
+                model,
+                schema.__name__,
+                exc,
+            )
+
+        retry_kwargs = dict(config_kwargs)
+        next_level = _step_down_thinking_level(normalized_level)
+        if next_level is not None:
+            retry_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=next_level)
+        else:
+            retry_kwargs.pop("thinking_config", None)
+        retry_contents: list[Any] | str = (
+            contents + _CONCISE_RETRY_SUFFIX if isinstance(contents, str) else contents
+        )
+
+        retry_response = self._call_with_config_fallback(
+            model=model,
+            contents=retry_contents,
+            config_kwargs=retry_kwargs,
+        )
+        if normalized_level is not None or max_output_tokens is not None:
+            self._log_response_telemetry(model=model, response=retry_response)
+
+        retry_raw_text = getattr(retry_response, "text", None) or ""
+        try:
+            parsed_retry, _ = self._parse_structured_response(retry_response, schema)
+            return parsed_retry
+        except ValidationError as retry_exc:
+            salvaged = _salvage_truncated_list_output(retry_raw_text, schema)
+            if salvaged is None:
+                salvaged = _salvage_truncated_list_output(raw_text, schema)
+            if salvaged is not None:
+                logger.warning(
+                    "Salvaged partial %s items from truncated JSON for model=%s.",
+                    schema.__name__,
+                    model,
+                )
+                return salvaged
+            if initial_error is not None:
+                raise retry_exc from initial_error
+            raise
 
     def expand_area_query(
         self,
@@ -642,6 +853,7 @@ class GeminiClient:
         synth_summary = [
             {
                 "question_id": q.get("id"),
+                **({"key": q.get("key")} if q.get("key") else {}),
                 "question_text": q.get("question_text"),
             }
             for q in synthesis_questions
@@ -678,9 +890,10 @@ class GeminiClient:
             f"{json.dumps(synth_summary, ensure_ascii=False)}\n\n"
             f"{task}\n\n"
             "Structural requirements: Return valid JSON matching AreaSynthesisBatchOutput. "
-            "Use exact provided question_id values, embed inline [<work_id>] UUID tags "
-            "immediately after factual claims, and include in cited_work_ids ONLY exact "
-            "work_id values from the provided papers."
+            "Copy each exact question_id UUID string (without brackets) into "
+            "answers[].question_id, embed inline [<work_id>] UUID tags immediately after "
+            "factual claims, and include in cited_work_ids ONLY exact work_id values from "
+            "the provided papers."
         )
         effective_model = (
             model
@@ -694,6 +907,7 @@ class GeminiClient:
             system_instruction=system,
             temperature=0.2,
             thinking_level=thinking_level,
+            max_output_tokens=_SYNTHESIS_MAX_OUTPUT_TOKENS,
         )
 
     def synthesize_frontier_questions(
@@ -845,4 +1059,5 @@ class GeminiClient:
             system_instruction=system,
             temperature=0.2,
             thinking_level=thinking_level,
+            max_output_tokens=_SYNTHESIS_MAX_OUTPUT_TOKENS,
         )

@@ -12,7 +12,7 @@ import pytest
 
 from app.cli import _build_parser, main
 from app.db import SkimRepository
-from app.gemini_client import GeminiClient
+from app.gemini_client import GeminiClient, _salvage_truncated_list_output
 from app.models import (
     AreaRefinementOutput,
     AreaSynthesisAnswerOutput,
@@ -29,6 +29,7 @@ from app.models import (
     QuestionMutation,
 )
 from app.pipelines.synthesis import (
+    _filter_synthesis_answers,
     compute_duplicate_question_pairs,
     compute_pareto_hull_summary,
     run_area_synthesis,
@@ -1966,3 +1967,238 @@ def test_cli_thinking_level_and_workflow_dispatch_limit(capsys: Any) -> None:
                 input_names.append(line.strip().rstrip(":"))
     assert len(input_names) == 9
     assert "thinking_level" in input_names
+
+
+def test_synthesis_sets_max_output_tokens_and_falls_back_on_rejection() -> None:
+    fake_sdk = MagicMock()
+    captured: list[dict[str, Any]] = []
+    fail_max_tokens = True
+
+    def _fake_gen(**kwargs: Any) -> Any:
+        nonlocal fail_max_tokens
+        captured.append(kwargs)
+        cfg = kwargs["config"]
+        if fail_max_tokens and cfg.max_output_tokens is not None:
+            fail_max_tokens = False
+            raise ValueError("max_output_tokens is not supported by this endpoint")
+        return SimpleNamespace(parsed=FrontierSynthesisOutput(question_mutations=[]))
+
+    fake_sdk.models.generate_content.side_effect = _fake_gen
+    client = GeminiClient(_make_settings(), client=fake_sdk)
+
+    client.synthesize_frontier_questions(
+        area_name="HGT",
+        area_description="Horizontal gene transfer.",
+        seed_papers=[],
+        priority2_papers=[],
+        active_frontier_questions=[],
+        model="gemini-4-neon",
+        thinking_level="xhigh",
+    )
+    assert len(captured) == 2
+    assert captured[0]["config"].max_output_tokens == 65536
+    assert captured[1]["config"].max_output_tokens is None
+
+    # Stage 1 also passes max_output_tokens=65536 and includes key in synth_summary
+    captured.clear()
+    fake_sdk.models.generate_content.side_effect = lambda **kw: (
+        captured.append(kw) or SimpleNamespace(parsed=AreaSynthesisBatchOutput(answers=[]))
+    )
+    client.synthesize_area(
+        area_name="HGT",
+        area_description="Horizontal gene transfer.",
+        seed_papers=[],
+        priority2_papers=[],
+        synthesis_questions=[
+            {"id": "sq-1", "key": "area_regimes_core", "question_text": "Regimes?"}
+        ],
+        active_frontier_questions=[],
+        model="gemini-4-neon",
+        thinking_level="xhigh",
+    )
+    assert captured[0]["config"].max_output_tokens == 65536
+    assert "area_regimes_core" in captured[0]["contents"]
+    assert "without brackets" in captured[0]["contents"]
+
+
+def test_truncated_json_retries_with_stepped_down_thinking_level() -> None:
+    fake_sdk = MagicMock()
+    captured: list[dict[str, Any]] = []
+
+    def _fake_gen(**kwargs: Any) -> Any:
+        captured.append(kwargs)
+        if len(captured) == 1:
+            return SimpleNamespace(
+                parsed=None,
+                text='{"question_mutations": [{"action": "create", "question_text": "Q?',
+                candidates=[SimpleNamespace(finish_reason="FinishReason.MAX_TOKENS")],
+                usage_metadata=SimpleNamespace(thoughts_token_count=4000, candidates_token_count=8192),
+            )
+        return SimpleNamespace(
+            parsed=None,
+            text=json.dumps(
+                {
+                    "question_mutations": [
+                        {
+                            "action": "create",
+                            "question_text": "How do spatial bottlenecks alter HGT?",
+                            "summary": "Synthesized across two papers.",
+                        }
+                    ]
+                }
+            ),
+            candidates=[SimpleNamespace(finish_reason="FinishReason.STOP")],
+            usage_metadata=SimpleNamespace(thoughts_token_count=1200, candidates_token_count=200),
+        )
+
+    fake_sdk.models.generate_content.side_effect = _fake_gen
+    client = GeminiClient(_make_settings(), client=fake_sdk)
+
+    out = client.synthesize_frontier_questions(
+        area_name="HGT",
+        area_description="Horizontal gene transfer.",
+        seed_papers=[],
+        priority2_papers=[],
+        active_frontier_questions=[],
+        model="gemini-4-neon",
+        thinking_level="xhigh",
+    )
+    assert len(captured) == 2
+    assert "XHIGH" in str(captured[0]["config"].thinking_config.thinking_level)
+    assert "HIGH" in str(captured[1]["config"].thinking_config.thinking_level)
+    assert "CRITICAL OUTPUT CONSTRAINT" in captured[1]["contents"]
+    assert len(out.question_mutations) == 1
+    assert out.question_mutations[0].question_text == "How do spatial bottlenecks alter HGT?"
+
+
+def test_salvage_truncated_list_output_recovers_complete_leading_items() -> None:
+    truncated = (
+        '{"question_mutations": ['
+        '{"action": "create", "question_text": "First complete question?", "summary": "S1"}, '
+        '{"action": "refine", "question_id": "q-1", "question_text": "Second complete?", '
+        '"summary": "S2"}, '
+        '{"action": "create", "question_text": "Truncated inat'
+    )
+    salvaged = _salvage_truncated_list_output(truncated, FrontierSynthesisOutput)
+    assert salvaged is not None
+    assert len(salvaged.question_mutations) == 2
+    assert salvaged.question_mutations[0].question_text == "First complete question?"
+    assert salvaged.question_mutations[1].question_id == "q-1"
+
+    # Also recovers via retry path when both attempts truncate
+    fake_sdk = MagicMock()
+    fake_sdk.models.generate_content.side_effect = [
+        SimpleNamespace(
+            parsed=None,
+            text=truncated,
+            candidates=[SimpleNamespace(finish_reason="FinishReason.MAX_TOKENS")],
+        ),
+        SimpleNamespace(
+            parsed=None,
+            text='{"question_mutations": [{"action": "cre',
+            candidates=[SimpleNamespace(finish_reason="FinishReason.MAX_TOKENS")],
+        ),
+    ]
+    client = GeminiClient(_make_settings(), client=fake_sdk)
+    out = client.synthesize_frontier_questions(
+        area_name="HGT",
+        area_description="Desc",
+        seed_papers=[],
+        priority2_papers=[],
+        active_frontier_questions=[],
+        model="gemini-4-neon",
+        thinking_level="xhigh",
+    )
+    assert len(out.question_mutations) == 2
+
+    # AreaSynthesisBatchOutput salvage
+    truncated_area = (
+        '{"answers": ['
+        '{"question_id": "sq-1", "answer_markdown": "Body 1.", "cited_work_ids": ["w1"]}, '
+        '{"question_id": "sq-2", "answer_markdown": "Cut off'
+    )
+    salvaged_area = _salvage_truncated_list_output(truncated_area, AreaSynthesisBatchOutput)
+    assert salvaged_area is not None
+    assert len(salvaged_area.answers) == 1
+    assert salvaged_area.answers[0].question_id == "sq-1"
+
+
+def test_filter_synthesis_answers_normalizes_question_ids_and_inline_citations() -> None:
+    w1 = "8f3c1a20-1111-4444-8888-000000000001"
+    w2 = "b42e9d11-2222-4444-8888-000000000002"
+    synth_qs = [
+        {
+            "id": "e8d87da3-4073-426a-9686-4d645b3292b1",
+            "key": "area_regimes_core",
+            "question_text": "Core Paradigm & Regimes",
+        },
+        {
+            "id": "c98a8789-71b0-4a1a-aecc-e097e735f5d8",
+            "key": "mechanisms_consensus_arc",
+            "question_text": "Established Mechanisms",
+        },
+    ]
+    valid_qids = {q["id"] for q in synth_qs}
+    filtered = _filter_synthesis_answers(
+        [
+            AreaSynthesisAnswerOutput(
+                question_id="[e8d87da3-4073-426a-9686-4d645b3292b1]",
+                answer_markdown=f"Regime shift observed [{w2.upper()}].",
+                cited_work_ids=[f"[{w1}]", "hallucinated-id"],
+            ),
+            AreaSynthesisAnswerOutput(
+                question_id="mechanisms_consensus_arc",
+                answer_markdown="Mechanisms converge across scales.",
+                cited_work_ids=[w1],
+            ),
+            AreaSynthesisAnswerOutput(
+                question_id="completely-unknown",
+                answer_markdown="Should be dropped.",
+                cited_work_ids=[w1],
+            ),
+        ],
+        valid_question_ids=valid_qids,
+        valid_work_ids={w1, w2},
+        synthesis_questions=synth_qs,
+    )
+    assert len(filtered) == 2
+    by_qid = {a.question_id: a for a in filtered}
+    first = by_qid["e8d87da3-4073-426a-9686-4d645b3292b1"]
+    assert first.cited_work_ids == [w1, w2]
+    assert "c98a8789-71b0-4a1a-aecc-e097e735f5d8" in by_qid
+
+
+def test_frontier_prompt_parity_with_flutter_defaults() -> None:
+    dart_path = Path(__file__).resolve().parents[2] / "client" / "lib" / "models" / "llm_defaults.dart"
+    dart_text = dart_path.read_text(encoding="utf-8")
+    for key in ("synthesize_frontier_system", "synthesize_frontier_task"):
+        marker = f"key: '{key}',"
+        idx = dart_text.find(marker)
+        assert idx >= 0
+        default_idx = dart_text.find("defaultText:", idx)
+        end_idx = dart_text.find("\n  ),", default_idx)
+        block = dart_text[default_idx + len("defaultText:") : end_idx]
+        # Concatenate adjacent Dart string literals inside the defaultText block.
+        parts: list[str] = []
+        i = 0
+        while i < len(block):
+            if block[i] in ("'", '"'):
+                quote = block[i]
+                i += 1
+                buf: list[str] = []
+                while i < len(block) and block[i] != quote:
+                    if block[i] == "\\" and i + 1 < len(block):
+                        nxt = block[i + 1]
+                        if nxt == "n":
+                            buf.append("\n")
+                        else:
+                            buf.append(nxt)
+                        i += 2
+                    else:
+                        buf.append(block[i])
+                        i += 1
+                i += 1
+                parts.append("".join(buf))
+            else:
+                i += 1
+        assert "".join(parts) == DEFAULT_PROMPTS[key], f"Prompt drift detected for {key}"

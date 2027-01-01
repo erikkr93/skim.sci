@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from typing import Any
 
 from app.config import Settings
@@ -16,6 +17,9 @@ logger = logging.getLogger(__name__)
 _VALID_SYNTHESIS_TARGETS = {"all", "insights", "frontier"}
 _ACTIVE_QUESTION_STATUSES = frozenset({"open", "active", "partially_addressed"})
 _HIGH_SIGNAL_RELATIONS = frozenset({"borrows_method", "contradicts"})
+_INLINE_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
 
 
 def _load_user_llm_settings(repo: Any, area: dict[str, Any]) -> dict[str, dict[str, str]]:
@@ -317,21 +321,62 @@ def _filter_synthesis_answers(
     answers: list[AreaSynthesisAnswerOutput],
     valid_question_ids: set[str],
     valid_work_ids: set[str],
+    synthesis_questions: list[dict[str, Any]] | None = None,
 ) -> list[AreaSynthesisAnswerOutput]:
-    """Keep valid synthesis answers and strictly filter cited_work_ids to retrieved works."""
+    """Keep valid synthesis answers, normalize IDs/aliases, and strictly filter citations."""
+    qid_lookup: dict[str, str] = {
+        str(vid).strip().lower(): str(vid) for vid in valid_question_ids if str(vid).strip()
+    }
+    if synthesis_questions:
+        for idx, q in enumerate(synthesis_questions, start=1):
+            canonical = str(q.get("id") or "").strip()
+            if not canonical or canonical not in valid_question_ids:
+                continue
+            qid_lookup.setdefault(canonical.lower(), canonical)
+            key_val = str(q.get("key") or "").strip().lower()
+            if key_val:
+                qid_lookup.setdefault(key_val, canonical)
+            text_val = str(q.get("question_text") or "").strip().lower()
+            if text_val:
+                qid_lookup.setdefault(text_val, canonical)
+            for alias in (f"{idx}", f"§{idx}", f"sq-{idx}", f"section {idx}"):
+                qid_lookup.setdefault(alias, canonical)
+
+    work_id_lookup: dict[str, str] = {
+        str(wid).strip().lower(): str(wid) for wid in valid_work_ids if str(wid).strip()
+    }
+
     deduped: dict[str, AreaSynthesisAnswerOutput] = {}
     for ans in answers:
-        qid = str(ans.question_id).strip()
-        if qid not in valid_question_ids:
+        cleaned_qid = str(ans.question_id).strip().strip("[]<>\"'").strip().lower()
+        resolved_qid = qid_lookup.get(cleaned_qid)
+        if resolved_qid is None:
+            logger.warning(
+                "Dropping synthesis answer with unrecognized question_id=%r (expected one of %s)",
+                ans.question_id,
+                sorted(valid_question_ids),
+            )
             continue
         body = str(ans.answer_markdown).strip()
         if not body:
             continue
-        filtered_citations = list(
-            dict.fromkeys(str(wid) for wid in ans.cited_work_ids if str(wid) in valid_work_ids)
-        )
-        deduped[qid] = AreaSynthesisAnswerOutput(
-            question_id=qid,
+
+        filtered_citations: list[str] = []
+        seen_citations: set[str] = set()
+        for raw_wid in ans.cited_work_ids:
+            cleaned_wid = str(raw_wid).strip().strip("[]<>\"'").strip().lower()
+            canonical_wid = work_id_lookup.get(cleaned_wid)
+            if canonical_wid and canonical_wid not in seen_citations:
+                seen_citations.add(canonical_wid)
+                filtered_citations.append(canonical_wid)
+        for inline_uuid in _INLINE_UUID_RE.findall(body):
+            canonical_wid = work_id_lookup.get(inline_uuid.lower())
+            if canonical_wid and canonical_wid not in seen_citations:
+                seen_citations.add(canonical_wid)
+                filtered_citations.append(canonical_wid)
+
+        deduped[resolved_qid] = AreaSynthesisAnswerOutput(
+            question_id=resolved_qid,
             answer_markdown=body,
             cited_work_ids=filtered_citations,
         )
@@ -516,6 +561,7 @@ def synthesize_area_overview(
             batch.answers,
             valid_question_ids=valid_question_ids,
             valid_work_ids=valid_work_ids,
+            synthesis_questions=synthesis_questions,
         )
         fresh_stage1_answers = [ans.model_dump() for ans in filtered_answers]
         saved = (
@@ -530,6 +576,20 @@ def synthesize_area_overview(
             else []
         )
         answers_saved = len(saved)
+        logger.info(
+            "Stage 1 synthesis for area %s saved %d/%d answers",
+            area_id,
+            answers_saved,
+            len(synthesis_questions),
+        )
+        if synthesis_questions and answers_saved == 0:
+            logger.warning(
+                "Stage 1 synthesis returned %d raw answers for area %s but saved 0 "
+                "(valid_question_ids=%s).",
+                len(batch.answers),
+                area_id,
+                sorted(valid_question_ids),
+            )
 
     question_mutations_applied = 0
     if target in ("all", "frontier"):
