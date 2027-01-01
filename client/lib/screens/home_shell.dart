@@ -137,6 +137,8 @@ class _HomeShellState extends ConsumerState<HomeShell>
       registerTable('paper_relations', 'area_id');
       registerTable('area_synthesis_answers', 'area_id');
       registerTable('scientific_questions', 'area_id');
+      registerTable('question_evidence', 'area_id');
+      registerTable('question_lineage', 'area_id');
       registerTable('question_events', 'area_id');
 
       channel.subscribe();
@@ -197,6 +199,8 @@ class _HomeShellState extends ConsumerState<HomeShell>
       ref.invalidate(synthesisAnswersProvider(areaId));
     }
     if (tables.contains('scientific_questions') ||
+        tables.contains('question_evidence') ||
+        tables.contains('question_lineage') ||
         tables.contains('question_events')) {
       ref.invalidate(questionsProvider(areaId));
     }

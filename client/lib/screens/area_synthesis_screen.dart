@@ -1,12 +1,16 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
+import 'package:printing/printing.dart';
 
+import '../models/llm_defaults.dart';
 import '../models/skim_models.dart';
 import '../providers/skim_providers.dart';
 import '../theme/skim_theme.dart';
+import '../utils/area_pdf_report.dart';
 import '../widgets/area_grounded_chat_pane.dart';
 import '../widgets/area_questions_dialog.dart';
+import '../widgets/pdf_export_options_dialog.dart';
 import '../widgets/status_badges.dart';
 import '../widgets/synthesis_options_dialog.dart';
 
@@ -17,6 +21,124 @@ const List<String> _kStarterPrompts = <String>[
 ];
 
 const Duration _kFreshHighlightWindow = Duration(minutes: 5);
+
+/// Matches `[uuid]` or comma/semicolon-separated `[uuid1, uuid2]` lists.
+final RegExp kInlineCitationBracketRegex = RegExp(
+  r'\[(\s*[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+  r'(?:\s*[,;]\s*[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})*\s*)\]',
+);
+
+/// Token emitted by [parseInlineCitations] when scanning Markdown prose.
+sealed class InlineCitationToken {
+  const InlineCitationToken();
+}
+
+/// Plain text segment between inline citation chips.
+class InlineTextToken extends InlineCitationToken {
+  const InlineTextToken(this.text);
+  final String text;
+}
+
+/// Interactive citation chip derived from an inline `[work_uuid]` token.
+class InlineCitationChipToken extends InlineCitationToken {
+  const InlineCitationChipToken({
+    required this.workId,
+    required this.label,
+    required this.isKnownPaper,
+    this.tier,
+  });
+
+  final String workId;
+  final String label;
+  final bool isKnownPaper;
+  final CorpusTier? tier;
+}
+
+/// Pure tokenizer converting inline `[work_uuid]` and comma/semicolon-separated
+/// `[uuid1, uuid2]` references into structured text and citation chip tokens.
+///
+/// Recognized UUIDs render as `[FirstAuthor et al., Year · T1/T2]`, while
+/// unrecognized UUIDs gracefully fall back to a short `Ref <8chars>` chip.
+List<InlineCitationToken> parseInlineCitations(
+  String text,
+  Map<String, IncludedPaperItem> paperById,
+) {
+  if (text.isEmpty) return const <InlineCitationToken>[];
+
+  final lowerLookup = <String, IncludedPaperItem>{
+    for (final entry in paperById.entries)
+      entry.key.trim().toLowerCase(): entry.value,
+  };
+
+  final tokens = <InlineCitationToken>[];
+  var lastEnd = 0;
+
+  for (final match in kInlineCitationBracketRegex.allMatches(text)) {
+    if (match.start > lastEnd) {
+      tokens.add(InlineTextToken(text.substring(lastEnd, match.start)));
+    }
+    final inner = match.group(1) ?? '';
+    final rawIds = inner
+        .split(RegExp(r'\s*[,;]\s*'))
+        .map((String s) => s.trim())
+        .where((String s) => s.isNotEmpty)
+        .toList();
+    for (var i = 0; i < rawIds.length; i++) {
+      if (i > 0) {
+        tokens.add(const InlineTextToken(' '));
+      }
+      final rawId = rawIds[i];
+      final item = lowerLookup[rawId.toLowerCase()];
+      if (item != null) {
+        final tier = item.corpusTier;
+        final work = item.work;
+        final label = work != null
+            ? work.shortAuthorYearLabel(tier: tier)
+            : 'Paper ${rawId.substring(0, 8)} · ${tier == CorpusTier.coreAnchor ? 'T1' : 'T2'}';
+        tokens.add(
+          InlineCitationChipToken(
+            workId: item.workId,
+            label: label,
+            isKnownPaper: true,
+            tier: tier,
+          ),
+        );
+      } else {
+        final shortId = rawId.length > 8 ? rawId.substring(0, 8) : rawId;
+        tokens.add(
+          InlineCitationChipToken(
+            workId: rawId,
+            label: 'Ref $shortId',
+            isKnownPaper: false,
+          ),
+        );
+      }
+    }
+    lastEnd = match.end;
+  }
+
+  if (lastEnd < text.length) {
+    tokens.add(InlineTextToken(text.substring(lastEnd)));
+  }
+
+  return tokens;
+}
+
+List<AreaSynthesisQuestion> _sortMonographSections(
+  List<AreaSynthesisQuestion> allQuestions,
+) {
+  final active =
+      allQuestions.where((AreaSynthesisQuestion q) => q.isActive).toList();
+  active.sort((AreaSynthesisQuestion a, AreaSynthesisQuestion b) {
+    final aCanon = kCanonicalMonographSections[a.key]?.sectionNumber ?? 999;
+    final bCanon = kCanonicalMonographSections[b.key]?.sectionNumber ?? 999;
+    if (aCanon != bCanon) return aCanon.compareTo(bCanon);
+    final byOrder = a.displayOrder.compareTo(b.displayOrder);
+    if (byOrder != 0) return byOrder;
+    return a.createdAt.compareTo(b.createdAt);
+  });
+  return active;
+}
 
 bool _isRecentlyUpdated(DateTime timestamp) {
   final age = DateTime.now().difference(timestamp.toLocal());
@@ -124,13 +246,14 @@ class _SynthesisOverviewPane extends ConsumerStatefulWidget {
 class _SynthesisOverviewPaneState
     extends ConsumerState<_SynthesisOverviewPane> {
   bool _isSynthesizing = false;
+  bool _isExportingPdf = false;
 
-  Future<void> _runSynthesis() async {
+  Future<void> _runSynthesis({String initialTarget = 'all'}) async {
     if (_isSynthesizing) return;
     final opts = await SynthesisOptionsDialog.show(
       context,
       areaName: widget.area.name,
-      initialTarget: 'all',
+      initialTarget: initialTarget,
     );
     if (opts == null || !mounted) return;
 
@@ -141,6 +264,7 @@ class _SynthesisOverviewPaneState
             areaId: widget.area.id,
             synthesisTarget: opts.target,
             modelOverride: opts.modelOverride,
+            thinkingLevel: opts.thinkingLevel,
           );
       final targetLabel = _synthesisTargetLabel(opts.target);
       ref.read(pipelineActivityProvider.notifier).recordLaunch(
@@ -153,13 +277,17 @@ class _SynthesisOverviewPaneState
           );
       if (!mounted) return;
       final modelOverride = opts.modelOverride?.trim();
+      final thinkingLevel = opts.thinkingLevel?.trim();
       final modelClause = (modelOverride != null && modelOverride.isNotEmpty)
           ? ' with $modelOverride'
           : ' with your default model';
+      final thinkingClause = (thinkingLevel != null && thinkingLevel.isNotEmpty)
+          ? ' ($thinkingLevel)'
+          : '';
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            '$targetLabel synthesis started for "${widget.area.name}"$modelClause — results will appear automatically.',
+            '$targetLabel synthesis started for "${widget.area.name}"$modelClause$thinkingClause — results will appear automatically.',
           ),
         ),
       );
@@ -175,23 +303,158 @@ class _SynthesisOverviewPaneState
     }
   }
 
+  Future<void> _exportPdfDossier() async {
+    if (_isExportingPdf) return;
+
+    final synthesisQuestions = ref
+            .read(synthesisQuestionsProvider(widget.area.id))
+            .valueOrNull ??
+        const <AreaSynthesisQuestion>[];
+    final synthesisAnswers = ref
+            .read(synthesisAnswersProvider(widget.area.id))
+            .valueOrNull ??
+        const <String, AreaSynthesisAnswer>{};
+    final includedPapers = ref
+            .read(includedPapersProvider(widget.area.id))
+            .valueOrNull ??
+        const <IncludedPaperItem>[];
+    final cachedQuestions =
+        ref.read(questionsProvider(widget.area.id)).valueOrNull;
+    final cachedExcluded =
+        ref.read(excludedPapersProvider(widget.area.id)).valueOrNull;
+    final cachedExtractionQs =
+        ref.read(extractionQuestionsProvider(widget.area.id)).valueOrNull;
+
+    final activeSynthCount = synthesisQuestions
+        .where((AreaSynthesisQuestion q) => q.isActive)
+        .length;
+    final activeFrontierCount = cachedQuestions
+        ?.where((ScientificQuestion q) => q.isActiveFrontier)
+        .length;
+
+    final opts = await PdfExportOptionsDialog.show(
+      context,
+      areaName: widget.area.name,
+      synthesisSectionCount: activeSynthCount,
+      activeQuestionCount: activeFrontierCount,
+      excludedBoundaryCount: cachedExcluded?.length,
+      extractionQuestionCount: cachedExtractionQs
+          ?.where((AreaExtractionQuestion q) => q.isActive)
+          .length,
+      paperCount: includedPapers.length,
+    );
+    if (opts == null || !mounted) return;
+
+    setState(() => _isExportingPdf = true);
+    try {
+      Future<T> safeRead<T>(Future<T> future, T fallback) async {
+        try {
+          return await future;
+        } catch (_) {
+          return fallback;
+        }
+      }
+
+      final frontierFuture = opts.includeParetoAndFrontier ||
+              opts.includeGenealogyAndBoundaries
+          ? safeRead(
+              ref.read(questionsProvider(widget.area.id).future),
+              const <ScientificQuestion>[],
+            )
+          : Future<List<ScientificQuestion>>.value(
+              const <ScientificQuestion>[],
+            );
+      final excludedFuture = opts.includeGenealogyAndBoundaries
+          ? safeRead(
+              ref.read(excludedPapersProvider(widget.area.id).future),
+              const <AreaCandidate>[],
+            )
+          : Future<List<AreaCandidate>>.value(const <AreaCandidate>[]);
+      final extractionQsFuture = opts.includeExtractionMatrix
+          ? safeRead(
+              ref.read(extractionQuestionsProvider(widget.area.id).future),
+              const <AreaExtractionQuestion>[],
+            )
+          : Future<List<AreaExtractionQuestion>>.value(
+              const <AreaExtractionQuestion>[],
+            );
+      final extractionAnsFuture = opts.includeExtractionMatrix
+          ? safeRead(
+              ref.read(paperQuestionAnswersProvider(widget.area.id).future),
+              const <PaperQuestionAnswer>[],
+            )
+          : Future<List<PaperQuestionAnswer>>.value(
+              const <PaperQuestionAnswer>[],
+            );
+
+      final results = await Future.wait<Object>(<Future<Object>>[
+        frontierFuture,
+        excludedFuture,
+        extractionQsFuture,
+        extractionAnsFuture,
+      ]);
+      final frontierQuestions = results[0] as List<ScientificQuestion>;
+      final excludedBoundaries = results[1] as List<AreaCandidate>;
+      final extractionQuestions = results[2] as List<AreaExtractionQuestion>;
+      final paperQuestionAnswers = results[3] as List<PaperQuestionAnswer>;
+
+      final pdfBytes = await buildAreaPdfReport(
+        area: widget.area,
+        options: opts,
+        synthesisQuestions: synthesisQuestions,
+        synthesisAnswers: synthesisAnswers,
+        frontierQuestions: frontierQuestions,
+        includedPapers: includedPapers,
+        excludedBoundaries: excludedBoundaries,
+        extractionQuestions: extractionQuestions,
+        paperQuestionAnswers: paperQuestionAnswers,
+      );
+      final filename = buildAreaDossierFilename(widget.area.name);
+
+      if (opts.action == PdfDossierAction.preview) {
+        await Printing.layoutPdf(
+          name: filename,
+          format: opts.pageFormat.pdfPageFormat,
+          onLayout: (_) async => pdfBytes,
+        );
+      } else {
+        await Printing.sharePdf(
+          bytes: pdfBytes,
+          filename: filename,
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not export PDF dossier: $e')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isExportingPdf = false);
+      }
+    }
+  }
+
   Future<void> _copyAllBrief(
     List<AreaSynthesisQuestion> activeQuestions,
     Map<String, AreaSynthesisAnswer> answersMap,
     Map<String, IncludedPaperItem> paperById,
   ) async {
     final buffer = StringBuffer()
-      ..writeln('# ${widget.area.name} — Synthesis Brief')
+      ..writeln('# ${widget.area.name} — Area Decomposition Brief')
       ..writeln()
       ..writeln(
         '_Exported ${DateFormat.yMMMd().add_Hm().format(DateTime.now())}_',
       );
     var count = 0;
-    for (var i = 0; i < activeQuestions.length; i++) {
-      final question = activeQuestions[i];
+    var customIndex = 0;
+    for (final question in activeQuestions) {
       final answer = answersMap[question.id];
       if (answer == null || answer.answerMarkdown.trim().isEmpty) continue;
       count += 1;
+      final canon = kCanonicalMonographSections[question.key];
+      final badge = canon != null ? '§${canon.sectionNumber}' : 'C${++customIndex}';
+      final heading = canon?.shortTitle ?? question.questionText.trim();
       final modelUsed = answer.modelUsed?.trim();
       final metaParts = <String>[
         'Tier 1 Core Anchors: ${answer.seedCount} · Tier 2 Bridging: ${answer.priority2Count}',
@@ -200,7 +463,7 @@ class _SynthesisOverviewPaneState
       ];
       buffer
         ..writeln()
-        ..writeln('## $count. ${question.questionText.trim()}')
+        ..writeln('## $badge $heading')
         ..writeln('_${metaParts.join(' · ')}_')
         ..writeln()
         ..writeln(answer.answerMarkdown.trim());
@@ -229,7 +492,7 @@ class _SynthesisOverviewPaneState
       context,
       text: buffer.toString(),
       confirmationMessage:
-          'Copied $count synthesis ${count == 1 ? 'answer' : 'answers'} as Markdown.',
+          'Copied $count monograph ${count == 1 ? 'section' : 'sections'} as Markdown.',
     );
   }
 
@@ -263,16 +526,18 @@ class _SynthesisOverviewPaneState
             activeJob.synthesisTarget == 'insights');
     final isSynthBusy = _isSynthesizing || isInsightsSynthRunning;
 
+    final includedPapers =
+        papersAsync.valueOrNull ?? const <IncludedPaperItem>[];
     final paperById = <String, IncludedPaperItem>{
-      for (final item in papersAsync.valueOrNull ?? const <IncludedPaperItem>[])
-        item.workId: item,
+      for (final item in includedPapers) item.workId: item,
     };
+    final newlyAnalyzedCount =
+        widget.area.countAnalysesSinceLastSynthesis(includedPapers);
     final answersMap =
         answersAsync.valueOrNull ?? const <String, AreaSynthesisAnswer>{};
-    final activeQuestionsList = (questionsAsync.valueOrNull ??
-            const <AreaSynthesisQuestion>[])
-        .where((AreaSynthesisQuestion q) => q.isActive)
-        .toList();
+    final activeQuestionsList = _sortMonographSections(
+      questionsAsync.valueOrNull ?? const <AreaSynthesisQuestion>[],
+    );
     final hasAnyAnswer = activeQuestionsList.any((AreaSynthesisQuestion q) {
       final a = answersMap[q.id];
       return a != null && a.answerMarkdown.trim().isNotEmpty;
@@ -294,11 +559,14 @@ class _SynthesisOverviewPaneState
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
-                  Text('Synthesis overview', style: theme.textTheme.titleMedium),
+                  Text(
+                    'Area Decomposition',
+                    style: theme.textTheme.titleMedium,
+                  ),
                   Text(
                     isInsightsSynthRunning
-                        ? 'Synthesis running — new answers appear automatically'
-                        : 'On-demand cross-paper synthesis',
+                        ? 'Synthesis running — new sections appear automatically'
+                        : 'On-demand 4-part monograph & custom questions',
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: isInsightsSynthRunning
                           ? scheme.primary
@@ -328,6 +596,19 @@ class _SynthesisOverviewPaneState
                       isInsightsSynthRunning
                           ? 'Synthesizing...'
                           : (_isSynthesizing ? 'Triggering...' : 'Synthesize'),
+                    ),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: _isExportingPdf ? null : _exportPdfDossier,
+                    icon: _isExportingPdf
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.picture_as_pdf_outlined, size: 17),
+                    label: Text(
+                      _isExportingPdf ? 'Exporting...' : 'Export PDF Dossier',
                     ),
                   ),
                   TextButton.icon(
@@ -389,8 +670,18 @@ class _SynthesisOverviewPaneState
               ),
             ),
             data: (List<AreaSynthesisQuestion> allQuestions) {
-              final activeQuestions = allQuestions
-                  .where((AreaSynthesisQuestion q) => q.isActive)
+              final orderedQuestions = _sortMonographSections(allQuestions);
+              final canonicalQuestions = orderedQuestions
+                  .where(
+                    (AreaSynthesisQuestion q) =>
+                        kCanonicalMonographSections.containsKey(q.key),
+                  )
+                  .toList();
+              final customQuestions = orderedQuestions
+                  .where(
+                    (AreaSynthesisQuestion q) =>
+                        !kCanonicalMonographSections.containsKey(q.key),
+                  )
                   .toList();
 
               return RefreshIndicator(
@@ -402,6 +693,14 @@ class _SynthesisOverviewPaneState
                 child: ListView(
                   padding: const EdgeInsets.all(16),
                   children: <Widget>[
+                    if (newlyAnalyzedCount > 0) ...<Widget>[
+                      _ReadinessWatermarkBanner(
+                        newlyAnalyzedCount: newlyAnalyzedCount,
+                        isRunning: isSynthBusy,
+                        onTapUpdate: () => _runSynthesis(initialTarget: 'all'),
+                      ),
+                      const SizedBox(height: 12),
+                    ],
                     if (answersAsync.hasError) ...<Widget>[
                       InlineErrorBanner(
                         message:
@@ -409,7 +708,7 @@ class _SynthesisOverviewPaneState
                       ),
                       const SizedBox(height: 12),
                     ],
-                    if (activeQuestions.isEmpty)
+                    if (orderedQuestions.isEmpty)
                       Card(
                         child: Padding(
                           padding: const EdgeInsets.all(28),
@@ -448,18 +747,56 @@ class _SynthesisOverviewPaneState
                           ),
                         ),
                       )
-                    else
-                      for (var i = 0; i < activeQuestions.length; i++) ...<Widget>[
-                        _SynthesisQuestionCard(
-                          index: i + 1,
-                          question: activeQuestions[i],
-                          answer: answersMap[activeQuestions[i].id],
-                          paperById: paperById,
-                          isSynthesizing: isInsightsSynthRunning,
-                          onTapPaper: _openPaper,
+                    else ...<Widget>[
+                      if (canonicalQuestions.isNotEmpty) ...<Widget>[
+                        _SectionGroupHeader(
+                          label: 'CANONICAL AREA DECOMPOSITION',
+                          countLabel: '${canonicalQuestions.length} sections',
                         ),
-                        const SizedBox(height: 12),
+                        const SizedBox(height: 8),
+                        for (final q in canonicalQuestions) ...<Widget>[
+                          _SynthesisQuestionCard(
+                            badgeLabel:
+                                '§${kCanonicalMonographSections[q.key]!.sectionNumber}',
+                            displayTitle:
+                                kCanonicalMonographSections[q.key]!.shortTitle,
+                            isCanonical: true,
+                            question: q,
+                            answer: answersMap[q.id],
+                            paperById: paperById,
+                            isSynthesizing: isInsightsSynthRunning,
+                            onTapPaper: _openPaper,
+                          ),
+                          const SizedBox(height: 12),
+                        ],
                       ],
+                      if (customQuestions.isNotEmpty) ...<Widget>[
+                        if (canonicalQuestions.isNotEmpty) ...<Widget>[
+                          const SizedBox(height: 4),
+                          _SectionGroupHeader(
+                            label: 'CUSTOM SYNTHESIS QUESTIONS',
+                            countLabel:
+                                '${customQuestions.length} ${customQuestions.length == 1 ? 'query' : 'queries'}',
+                          ),
+                          const SizedBox(height: 8),
+                        ],
+                        for (var i = 0; i < customQuestions.length; i++) ...<Widget>[
+                          _SynthesisQuestionCard(
+                            badgeLabel: canonicalQuestions.isNotEmpty
+                                ? 'C${i + 1}'
+                                : '${i + 1}',
+                            displayTitle: customQuestions[i].questionText,
+                            isCanonical: false,
+                            question: customQuestions[i],
+                            answer: answersMap[customQuestions[i].id],
+                            paperById: paperById,
+                            isSynthesizing: isInsightsSynthRunning,
+                            onTapPaper: _openPaper,
+                          ),
+                          const SizedBox(height: 12),
+                        ],
+                      ],
+                    ],
                   ],
                 ),
               );
@@ -471,9 +808,119 @@ class _SynthesisOverviewPaneState
   }
 }
 
+class _ReadinessWatermarkBanner extends StatelessWidget {
+  const _ReadinessWatermarkBanner({
+    required this.newlyAnalyzedCount,
+    required this.isRunning,
+    required this.onTapUpdate,
+  });
+
+  final int newlyAnalyzedCount;
+  final bool isRunning;
+  final VoidCallback onTapUpdate;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final skimColors = SkimColors.of(context);
+    final noun = newlyAnalyzedCount == 1 ? 'paper' : 'papers';
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: skimColors.defer.withValues(alpha: 0.11),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: skimColors.defer.withValues(alpha: 0.42),
+        ),
+      ),
+      child: Wrap(
+        spacing: 10,
+        runSpacing: 8,
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: <Widget>[
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(
+                Icons.update_rounded,
+                size: 18,
+                color: skimColors.defer,
+              ),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  '+$newlyAnalyzedCount newly analyzed $noun since last synthesis · Run xhigh Update',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurface,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          FilledButton.tonalIcon(
+            onPressed: isRunning ? null : onTapUpdate,
+            style: FilledButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            ),
+            icon: const Icon(Icons.auto_awesome_outlined, size: 15),
+            label: const Text('Run xhigh Update'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SectionGroupHeader extends StatelessWidget {
+  const _SectionGroupHeader({
+    required this.label,
+    required this.countLabel,
+  });
+
+  final String label;
+  final String countLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    final skimColors = SkimColors.of(context);
+    return Row(
+      children: <Widget>[
+        Text(
+          label,
+          style: TextStyle(
+            fontFamily: SkimTheme.monoFontFamily,
+            fontSize: 10.5,
+            letterSpacing: 0.9,
+            fontWeight: FontWeight.w700,
+            color: skimColors.subtleText,
+          ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(child: Divider(height: 1, color: skimColors.border)),
+        const SizedBox(width: 8),
+        Text(
+          countLabel,
+          style: TextStyle(
+            fontFamily: SkimTheme.monoFontFamily,
+            fontSize: 10.5,
+            color: skimColors.subtleText,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 class _SynthesisQuestionCard extends StatelessWidget {
   const _SynthesisQuestionCard({
-    required this.index,
+    required this.badgeLabel,
+    required this.displayTitle,
+    required this.isCanonical,
     required this.question,
     required this.answer,
     required this.paperById,
@@ -481,7 +928,9 @@ class _SynthesisQuestionCard extends StatelessWidget {
     required this.onTapPaper,
   });
 
-  final int index;
+  final String badgeLabel;
+  final String displayTitle;
+  final bool isCanonical;
   final AreaSynthesisQuestion question;
   final AreaSynthesisAnswer? answer;
   final Map<String, IncludedPaperItem> paperById;
@@ -496,6 +945,9 @@ class _SynthesisQuestionCard extends StatelessWidget {
     final currentAnswer = answer;
     final isFresh =
         currentAnswer != null && _isRecentlyUpdated(currentAnswer.generatedAt);
+    final showFullPrompt =
+        isCanonical && question.questionText.trim() != displayTitle.trim();
+    final badgeAccent = isCanonical ? scheme.primary : skimColors.frontier;
 
     return Card(
       clipBehavior: Clip.antiAlias,
@@ -517,21 +969,22 @@ class _SynthesisQuestionCard extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
                 Container(
-                  width: 26,
+                  constraints: const BoxConstraints(minWidth: 32),
                   height: 26,
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
                   alignment: Alignment.center,
                   decoration: BoxDecoration(
-                    color: scheme.primary.withValues(alpha: 0.14),
+                    color: badgeAccent.withValues(alpha: 0.14),
                     borderRadius: BorderRadius.circular(8),
                     border: Border.all(
-                      color: scheme.primary.withValues(alpha: 0.35),
+                      color: badgeAccent.withValues(alpha: 0.36),
                     ),
                   ),
                   child: Text(
-                    '$index',
+                    badgeLabel,
                     style: theme.textTheme.labelMedium?.copyWith(
                       fontFamily: SkimTheme.monoFontFamily,
-                      color: scheme.primary,
+                      color: badgeAccent,
                       fontWeight: FontWeight.w700,
                       fontFeatures: const <FontFeature>[
                         FontFeature.tabularFigures(),
@@ -542,10 +995,25 @@ class _SynthesisQuestionCard extends StatelessWidget {
                 const SizedBox(width: 10),
                 Expanded(
                   child: Padding(
-                    padding: const EdgeInsets.only(top: 2),
-                    child: Text(
-                      question.questionText,
-                      style: theme.textTheme.titleMedium,
+                    padding: const EdgeInsets.only(top: 1),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          displayTitle,
+                          style: theme.textTheme.titleMedium,
+                        ),
+                        if (showFullPrompt) ...<Widget>[
+                          const SizedBox(height: 2),
+                          Text(
+                            question.questionText.trim(),
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: skimColors.subtleText,
+                              fontStyle: FontStyle.italic,
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                   ),
                 ),
@@ -714,7 +1182,11 @@ class _SynthesisAnswerBody extends StatelessWidget {
               ),
             ),
             child: SelectionArea(
-              child: SimpleMarkdownText(text: answer.answerMarkdown),
+              child: _InlineCitationMarkdown(
+                text: answer.answerMarkdown,
+                paperById: paperById,
+                onTapPaper: onTapPaper,
+              ),
             ),
           ),
         ),
@@ -737,6 +1209,257 @@ class _SynthesisAnswerBody extends StatelessWidget {
           ),
         ],
       ],
+    );
+  }
+}
+
+/// Markdown renderer that parses inline `[work_uuid]` and `[uuid1, uuid2]`
+/// citations into interactive `[FirstAuthor et al., Year · T1/T2]` chips.
+class _InlineCitationMarkdown extends StatelessWidget {
+  const _InlineCitationMarkdown({
+    required this.text,
+    required this.paperById,
+    required this.onTapPaper,
+  });
+
+  final String text;
+  final Map<String, IncludedPaperItem> paperById;
+  final ValueChanged<String> onTapPaper;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final skimColors = SkimColors.of(context);
+    final baseStyle = (theme.textTheme.bodyMedium ?? const TextStyle())
+        .copyWith(height: 1.56, color: scheme.onSurface);
+    final boldStyle = baseStyle.copyWith(fontWeight: FontWeight.w700);
+    final codeStyle = baseStyle.copyWith(
+      fontFamily: SkimTheme.monoFontFamily,
+      fontSize: (baseStyle.fontSize ?? 14) - 1,
+      backgroundColor: skimColors.elevatedBg,
+      color: scheme.primary,
+    );
+
+    final lines = text.split('\n');
+    final children = <Widget>[];
+
+    for (final rawLine in lines) {
+      final line = rawLine.trimRight();
+      final trimmed = line.trim();
+      if (trimmed.isEmpty) {
+        children.add(const SizedBox(height: 6));
+        continue;
+      }
+
+      if (trimmed.startsWith('### ') || trimmed.startsWith('## ')) {
+        final offset = trimmed.startsWith('### ') ? 4 : 3;
+        children.add(
+          Padding(
+            padding: const EdgeInsets.only(top: 7, bottom: 2),
+            child: Text(
+              trimmed.substring(offset),
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+        );
+        continue;
+      }
+      if (trimmed.startsWith('# ')) {
+        children.add(
+          Padding(
+            padding: const EdgeInsets.only(top: 8, bottom: 4),
+            child: Text(
+              trimmed.substring(2),
+              style: theme.textTheme.titleMedium,
+            ),
+          ),
+        );
+        continue;
+      }
+
+      if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
+        children.add(
+          Padding(
+            padding: const EdgeInsets.only(left: 4, bottom: 4),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  '•  ',
+                  style: boldStyle.copyWith(color: skimColors.frontier),
+                ),
+                Expanded(
+                  child: Text.rich(
+                    _buildRichLine(
+                      trimmed.substring(2),
+                      baseStyle,
+                      boldStyle,
+                      codeStyle,
+                      skimColors,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+        continue;
+      }
+
+      children.add(
+        Padding(
+          padding: const EdgeInsets.only(bottom: 4),
+          child: Text.rich(
+            _buildRichLine(
+              trimmed,
+              baseStyle,
+              boldStyle,
+              codeStyle,
+              skimColors,
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: children,
+    );
+  }
+
+  TextSpan _buildRichLine(
+    String input,
+    TextStyle baseStyle,
+    TextStyle boldStyle,
+    TextStyle codeStyle,
+    SkimColors skimColors,
+  ) {
+    final tokens = parseInlineCitations(input, paperById);
+    final spans = <InlineSpan>[];
+
+    for (final token in tokens) {
+      switch (token) {
+        case InlineTextToken(:final text):
+          spans.addAll(
+            _parseFormattingSpans(text, baseStyle, boldStyle, codeStyle),
+          );
+        case InlineCitationChipToken():
+          spans.add(
+            WidgetSpan(
+              alignment: PlaceholderAlignment.middle,
+              child: _InlineCitationChip(
+                token: token,
+                skimColors: skimColors,
+                onTap: token.isKnownPaper
+                    ? () => onTapPaper(token.workId)
+                    : null,
+              ),
+            ),
+          );
+      }
+    }
+
+    return TextSpan(style: baseStyle, children: spans);
+  }
+
+  List<InlineSpan> _parseFormattingSpans(
+    String input,
+    TextStyle baseStyle,
+    TextStyle boldStyle,
+    TextStyle codeStyle,
+  ) {
+    final pattern = RegExp(r'\*\*(.+?)\*\*|`([^`]+)`');
+    final spans = <InlineSpan>[];
+    var lastEnd = 0;
+    for (final match in pattern.allMatches(input)) {
+      if (match.start > lastEnd) {
+        spans.add(
+          TextSpan(
+            text: input.substring(lastEnd, match.start),
+            style: baseStyle,
+          ),
+        );
+      }
+      final boldText = match.group(1);
+      final codeText = match.group(2);
+      if (boldText != null) {
+        spans.add(TextSpan(text: boldText, style: boldStyle));
+      } else if (codeText != null) {
+        spans.add(TextSpan(text: codeText, style: codeStyle));
+      }
+      lastEnd = match.end;
+    }
+    if (lastEnd < input.length) {
+      spans.add(TextSpan(text: input.substring(lastEnd), style: baseStyle));
+    }
+    return spans;
+  }
+}
+
+class _InlineCitationChip extends StatelessWidget {
+  const _InlineCitationChip({
+    required this.token,
+    required this.skimColors,
+    this.onTap,
+  });
+
+  final InlineCitationChipToken token;
+  final SkimColors skimColors;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = switch (token.tier) {
+      CorpusTier.coreAnchor => skimColors.defer,
+      CorpusTier.peripheralBridging => skimColors.info,
+      CorpusTier.negativeBoundary => skimColors.exclude,
+      null => skimColors.neutral,
+    };
+
+    final chip = Container(
+      margin: const EdgeInsets.symmetric(horizontal: 1.5, vertical: 0.5),
+      padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1.5),
+      decoration: BoxDecoration(
+        color: accent.withValues(alpha: token.isKnownPaper ? 0.14 : 0.08),
+        borderRadius: BorderRadius.circular(5),
+        border: Border.all(
+          color: accent.withValues(alpha: token.isKnownPaper ? 0.42 : 0.22),
+          width: 0.8,
+        ),
+      ),
+      child: Text(
+        token.label,
+        style: TextStyle(
+          fontFamily: SkimTheme.monoFontFamily,
+          fontSize: 10.5,
+          fontWeight: token.isKnownPaper ? FontWeight.w700 : FontWeight.w500,
+          color: token.isKnownPaper ? accent : skimColors.subtleText,
+          height: 1.15,
+        ),
+      ),
+    );
+
+    if (onTap == null) {
+      return Tooltip(
+        message: 'Unresolved reference (${token.workId})',
+        child: chip,
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 0.5),
+      child: Tooltip(
+        message: 'Open paper: ${token.label}',
+        child: InkWell(
+          borderRadius: BorderRadius.circular(5),
+          onTap: onTap,
+          child: chip,
+        ),
+      ),
     );
   }
 }

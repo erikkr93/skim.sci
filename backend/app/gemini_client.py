@@ -1,4 +1,5 @@
 import json
+import logging
 import math
 from typing import Any, TypeVar
 
@@ -23,8 +24,11 @@ from app.prompts import resolve_prompt
 
 T = TypeVar("T", bound=BaseModel)
 
+logger = logging.getLogger(__name__)
+
 _MAX_TEXT_CHARS = 250_000
 _EMBED_BATCH_SIZE = 100
+_VALID_THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high", "xhigh"})
 
 
 def _l2_normalize(vec: list[float]) -> list[float]:
@@ -51,12 +55,38 @@ def _format_synthesis_paper(item: dict[str, Any], tier_label: str) -> dict[str, 
         for a in answers
         if a.get("answer_text")
     ]
-    return {
+    raw_structured = analysis.get("findings_structured")
+    findings_structured: dict[str, Any] | None = None
+    if isinstance(raw_structured, dict):
+        findings_structured = {
+            key: raw_structured.get(key)
+            for key in (
+                "core_claim",
+                "methodology",
+                "key_results",
+                "limitations",
+                "evidence_strength",
+            )
+            if raw_structured.get(key) not in (None, "", [])
+        } or None
+
+    methods_tags = [str(t) for t in (analysis.get("methods_tags") or []) if t]
+    datasets_tags = [str(t) for t in (analysis.get("datasets_tags") or []) if t]
+    is_t2 = "TIER 2" in tier_label.upper()
+
+    payload: dict[str, Any] = {
         "tier": tier_label,
+        "tier_role": (
+            "bridging_methods_datasets_counterexamples"
+            if is_t2
+            else "canonical_foundation_and_baselines"
+        ),
         "work_id": item.get("work_id") or work.get("id"),
         "title": work.get("title"),
         "published_at": str(work.get("published_at") or ""),
+        "decided_at": str(item.get("decided_at") or ""),
         "venue": work.get("venue"),
+        "novelty_score": analysis.get("novelty_score"),
         "summary": (
             analysis.get("main_findings_summary")
             or item.get("tldr")
@@ -64,11 +94,39 @@ def _format_synthesis_paper(item: dict[str, Any], tier_label: str) -> dict[str, 
             or ""
         ),
         "frontier_movement": analysis.get("frontier_movement_summary") or "",
-        "methods_tags": analysis.get("methods_tags") or [],
-        "datasets_tags": analysis.get("datasets_tags") or [],
-        "novelty_score": analysis.get("novelty_score"),
+        "findings_structured": findings_structured,
+        "methods_tags": methods_tags,
+        "datasets_tags": datasets_tags,
         "extraction_answers": formatted_answers,
     }
+    if is_t2:
+        if methods_tags:
+            payload["transferable_methods"] = (
+                f"[Transferable Methods: {', '.join(methods_tags)}]"
+            )
+        if datasets_tags:
+            payload["transferable_datasets_assays"] = (
+                f"[Transferable Datasets/Assays: {', '.join(datasets_tags)}]"
+            )
+    else:
+        payload["foundation_note"] = (
+            "Canonical T1 foundation: defining invariants, core problem regimes, primary baselines."
+        )
+    return payload
+
+
+def _normalize_thinking_level(thinking_level: str | None) -> str | None:
+    if not isinstance(thinking_level, str):
+        return None
+    cleaned = thinking_level.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned not in _VALID_THINKING_LEVELS:
+        raise ValueError(
+            f"Invalid thinking_level {thinking_level!r}; "
+            f"expected one of {sorted(_VALID_THINKING_LEVELS)}"
+        )
+    return cleaned
 
 
 class GeminiClient:
@@ -131,6 +189,7 @@ class GeminiClient:
         schema: type[T],
         system_instruction: str,
         temperature: float = 0.2,
+        thinking_level: str | None = None,
     ) -> T:
         config_kwargs: dict[str, Any] = {
             "response_mime_type": "application/json",
@@ -140,12 +199,42 @@ class GeminiClient:
         # Gemini 4-era models ignore legacy sampling temperature; omit it cleanly.
         if not model.lower().startswith(("gemini-4", "gemini-helium")):
             config_kwargs["temperature"] = temperature
+        normalized_level = _normalize_thinking_level(thinking_level)
+        if normalized_level is not None:
+            config_kwargs["thinking_config"] = types.ThinkingConfig(
+                thinking_level=normalized_level
+            )
         config = types.GenerateContentConfig(**config_kwargs)
-        response = self._client.models.generate_content(
-            model=model,
-            contents=contents,
-            config=config,
-        )
+        try:
+            response = self._client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=config,
+            )
+        except Exception as exc:
+            err_msg = str(exc).lower()
+            if normalized_level is not None and (
+                "thinking_config" in err_msg
+                or "thinking_level" in err_msg
+                or "thinkingconfig" in err_msg
+                or "thinkinglevel" in err_msg
+                or "thinking" in err_msg
+            ):
+                logger.warning(
+                    "Model %s rejected thinking_level=%r (%s); retrying without thinking_config.",
+                    model,
+                    normalized_level,
+                    exc,
+                )
+                config_kwargs.pop("thinking_config", None)
+                fallback_config = types.GenerateContentConfig(**config_kwargs)
+                response = self._client.models.generate_content(
+                    model=model,
+                    contents=contents,
+                    config=fallback_config,
+                )
+            else:
+                raise
         parsed = getattr(response, "parsed", None)
         if isinstance(parsed, schema):
             return parsed
@@ -527,8 +616,10 @@ class GeminiClient:
         *,
         model: str | None = None,
         prompts: dict[str, str] | None = None,
+        thinking_level: str | None = None,
+        paper_relations: list[dict[str, Any]] | None = None,
     ) -> AreaSynthesisBatchOutput:
-        """Synthesize area-wide answers prioritizing Priority 1 Seed papers over Priority 2."""
+        """Synthesize area-wide decomposition prioritizing T1 anchors over T2 bridging papers."""
         system = resolve_prompt(prompts, "synthesize_area_system")
         task = resolve_prompt(prompts, "synthesize_area_task")
 
@@ -556,6 +647,21 @@ class GeminiClient:
             for q in synthesis_questions
             if q.get("id")
         ]
+        relations_block = ""
+        if paper_relations:
+            formatted_rels = [
+                {
+                    "source_work_id": r.get("source_work_id"),
+                    "target_work_id": r.get("target_work_id"),
+                    "relation_type": r.get("relation_type"),
+                    "explanation": r.get("explanation"),
+                }
+                for r in paper_relations
+            ]
+            relations_block = (
+                f"Inter-paper relations ({len(formatted_rels)} edges):\n"
+                f"{json.dumps(formatted_rels, ensure_ascii=False)}\n\n"
+            )
 
         prompt = (
             f"Scientific area: {area_name}\n"
@@ -565,13 +671,15 @@ class GeminiClient:
             f"[TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] Papers "
             f"(BRIDGING CONTEXT — {len(p2_block)} papers):\n"
             f"{json.dumps(p2_block, ensure_ascii=False)}\n\n"
+            f"{relations_block}"
             f"Living frontier scientific questions in this area:\n"
             f"{json.dumps(frontier_summary, ensure_ascii=False)}\n\n"
             f"Synthesis questions to answer:\n"
             f"{json.dumps(synth_summary, ensure_ascii=False)}\n\n"
             f"{task}\n\n"
             "Structural requirements: Return valid JSON matching AreaSynthesisBatchOutput. "
-            "Use exact provided question_id values and include in cited_work_ids ONLY exact "
+            "Use exact provided question_id values, embed inline [<work_id>] UUID tags "
+            "immediately after factual claims, and include in cited_work_ids ONLY exact "
             "work_id values from the provided papers."
         )
         effective_model = (
@@ -585,6 +693,7 @@ class GeminiClient:
             schema=AreaSynthesisBatchOutput,
             system_instruction=system,
             temperature=0.2,
+            thinking_level=thinking_level,
         )
 
     def synthesize_frontier_questions(
@@ -597,8 +706,18 @@ class GeminiClient:
         *,
         model: str | None = None,
         prompts: dict[str, str] | None = None,
+        thinking_level: str | None = None,
+        paper_relations: list[dict[str, Any]] | None = None,
+        area_decomposition_markdown: str | None = None,
+        question_horizon: str | None = None,
+        frontier_constraints: list[str] | None = None,
+        pinned_examples: list[dict[str, Any]] | None = None,
+        dismissed_boundaries: list[dict[str, Any]] | None = None,
+        excluded_boundary_papers: list[dict[str, Any]] | None = None,
+        duplicate_pairs: list[dict[str, Any]] | None = None,
+        pareto_hull_summary: dict[str, Any] | None = None,
     ) -> FrontierSynthesisOutput:
-        """Synthesize atomic living frontier question mutations from the area corpus."""
+        """Synthesize living frontier DAG mutations and Pareto bridges from the area corpus."""
         system = resolve_prompt(prompts, "synthesize_frontier_system")
         task = resolve_prompt(prompts, "synthesize_frontier_task")
 
@@ -611,32 +730,108 @@ class GeminiClient:
         ]
         frontier_summary = [
             {
-                "id": q.get("id"),
-                "question_text": q.get("question_text"),
-                "status": q.get("status"),
-                "momentum_score": q.get("momentum_score"),
-                "rationale": q.get("rationale"),
+                k: v
+                for k, v in {
+                    "id": q.get("id"),
+                    "question_text": q.get("question_text"),
+                    "status": q.get("status"),
+                    "momentum_score": q.get("momentum_score"),
+                    "rationale": q.get("rationale"),
+                    "archetype": q.get("archetype"),
+                    "tier_profile": q.get("tier_profile"),
+                    "impact_score": q.get("impact_score"),
+                    "feasibility_score": q.get("feasibility_score"),
+                    "is_pinned": q.get("is_pinned"),
+                    "first_wedge": q.get("first_wedge"),
+                    "unlock_summary": q.get("unlock_summary"),
+                    "researcher_note": q.get("researcher_note"),
+                    "bridge_recipe": q.get("bridge_recipe"),
+                }.items()
+                if v is not None
             }
             for q in active_frontier_questions
         ]
 
-        prompt = (
-            f"Scientific area: {area_name}\n"
-            f"Area description: {area_description}\n\n"
+        sections: list[str] = [
+            f"Scientific area: {area_name}\nArea description: {area_description}",
+        ]
+        if question_horizon:
+            sections.append(f"Question horizon calibration: {question_horizon}")
+        if frontier_constraints:
+            sections.append(
+                f"Researcher frontier_constraints:\n"
+                f"{json.dumps(frontier_constraints, ensure_ascii=False)}"
+            )
+        if area_decomposition_markdown and area_decomposition_markdown.strip():
+            sections.append(
+                f"Stage 1 Area Decomposition Monograph:\n{area_decomposition_markdown.strip()}"
+            )
+        sections.append(
             f"[TIER 1 · DEFINING — CORE ANCHOR] Papers (PRIMARY SOURCE — {len(p1_block)} papers):\n"
-            f"{json.dumps(p1_block, ensure_ascii=False)}\n\n"
+            f"{json.dumps(p1_block, ensure_ascii=False)}"
+        )
+        sections.append(
             f"[TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] Papers "
             f"(BRIDGING CONTEXT — {len(p2_block)} papers):\n"
-            f"{json.dumps(p2_block, ensure_ascii=False)}\n\n"
+            f"{json.dumps(p2_block, ensure_ascii=False)}"
+        )
+        if paper_relations:
+            formatted_rels = [
+                {
+                    "source_work_id": r.get("source_work_id"),
+                    "target_work_id": r.get("target_work_id"),
+                    "relation_type": r.get("relation_type"),
+                    "explanation": r.get("explanation"),
+                }
+                for r in paper_relations
+            ]
+            sections.append(
+                f"Inter-paper relations ({len(formatted_rels)} edges):\n"
+                f"{json.dumps(formatted_rels, ensure_ascii=False)}"
+            )
+        sections.append(
             f"Existing active frontier scientific questions:\n"
-            f"{json.dumps(frontier_summary, ensure_ascii=False)}\n\n"
+            f"{json.dumps(frontier_summary, ensure_ascii=False)}"
+        )
+        if pareto_hull_summary:
+            sections.append(
+                f"Current Pareto frontier hull summary:\n"
+                f"{json.dumps(pareto_hull_summary, ensure_ascii=False)}"
+            )
+        if duplicate_pairs:
+            sections.append(
+                f"High-cosine duplicate merge candidates (cos >= 0.80):\n"
+                f"{json.dumps(duplicate_pairs, ensure_ascii=False)}"
+            )
+        if pinned_examples:
+            sections.append(
+                f"Researcher-pinned exemplar questions (match style/rigor; do NOT archive or "
+                f"merge two pinned questions):\n"
+                f"{json.dumps(pinned_examples, ensure_ascii=False)}"
+            )
+        if dismissed_boundaries:
+            sections.append(
+                f"Dismissed questions & boundary_reason (avoid regenerating similar scope):\n"
+                f"{json.dumps(dismissed_boundaries, ensure_ascii=False)}"
+            )
+        if excluded_boundary_papers:
+            sections.append(
+                f"[NEGATIVE BOUNDARY — EXCLUDED WORK] manually excluded papers:\n"
+                f"{json.dumps(excluded_boundary_papers, ensure_ascii=False)}"
+            )
+        sections.append(
             f"{task}\n\n"
             "Structural requirements: Return valid JSON matching FrontierSynthesisOutput with "
             "question_mutations. For updates (refine, add_evidence, partially_address, resolve, "
-            "branch), use the EXACT existing id value as question_id. Set supporting_work_id ONLY "
-            "to an exact work_id from the provided papers (or null if synthesized across multiple "
-            "papers). Never fabricate IDs, claims, or citations."
+            "branch, split, archive), use the EXACT existing id value as question_id. For merge, "
+            "provide source_question_ids (>=2). For bridge, provide 2 active parent_question_ids "
+            "and a non-empty bridge_recipe {t1_chassis, t2_intrusion, dropped_leap}. For split, "
+            "provide children (>=2). Set supporting_work_id and evidence_links[].work_id ONLY to "
+            "exact work_id values from the provided papers. Never fabricate IDs, claims, or "
+            "citations."
         )
+
+        prompt = "\n\n".join(sections)
         effective_model = (
             model
             or getattr(self.settings, "gemini_frontier_model", None)
@@ -649,4 +844,5 @@ class GeminiClient:
             schema=FrontierSynthesisOutput,
             system_instruction=system,
             temperature=0.2,
+            thinking_level=thinking_level,
         )

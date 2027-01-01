@@ -27,10 +27,12 @@ class SynthesisRunOptions {
   const SynthesisRunOptions({
     required this.target,
     this.modelOverride,
+    this.thinkingLevel,
   });
 
   final String target;
   final String? modelOverride;
+  final String? thinkingLevel;
 }
 
 class SynthesisOptionsDialog extends ConsumerStatefulWidget {
@@ -69,6 +71,8 @@ class _SynthesisOptionsDialogState
   String? _selectedModel;
   bool _modelTouched = false;
   String _syncedCustomDefault = '';
+  String? _selectedThinkingLevel;
+  bool _thinkingLevelTouched = false;
 
   @override
   void initState() {
@@ -87,9 +91,27 @@ class _SynthesisOptionsDialogState
     super.dispose();
   }
 
+  String _slotKeyForTarget() => _target == 'frontier' ? 'frontier' : 'synthesis';
+
   String _defaultModelForTarget(UserLlmSettings settings) {
-    final slotKey = _target == 'frontier' ? 'frontier' : 'synthesis';
-    return settings.modelForSlot(slotKey, fallback: kDefaultFastModel);
+    return settings.modelForSlot(
+      _slotKeyForTarget(),
+      fallback: kDefaultSynthesisModel,
+    );
+  }
+
+  String _defaultThinkingLevelForTarget(UserLlmSettings settings) {
+    return settings.thinkingLevelForSlot(
+      _slotKeyForTarget(),
+      fallback: kDefaultSynthesisThinkingLevel,
+    );
+  }
+
+  String _descriptionForThinkingLevel(String id) {
+    for (final option in kThinkingLevelOptions) {
+      if (option.id == id) return option.description;
+    }
+    return '';
   }
 
   String? _customValidationError(String activeSelection) {
@@ -104,7 +126,7 @@ class _SynthesisOptionsDialogState
     return null;
   }
 
-  void _submit(String activeSelection) {
+  void _submit(String activeSelection, String activeThinkingLevel) {
     final validationError = _customValidationError(activeSelection);
     if (validationError != null) return;
 
@@ -116,6 +138,8 @@ class _SynthesisOptionsDialogState
       SynthesisRunOptions(
         target: _target,
         modelOverride: rawModel.isEmpty ? null : rawModel,
+        thinkingLevel:
+            activeThinkingLevel.isEmpty ? null : activeThinkingLevel,
       ),
     );
   }
@@ -140,6 +164,11 @@ class _SynthesisOptionsDialogState
         _modelTouched ? (_selectedModel ?? defaultSelection) : defaultSelection;
     final isCustom = activeSelection == _kCustomModelSentinel;
     final customError = _customValidationError(activeSelection);
+
+    final defaultThinkingLevel = _defaultThinkingLevelForTarget(settings);
+    final activeThinkingLevel = _thinkingLevelTouched
+        ? (_selectedThinkingLevel ?? defaultThinkingLevel)
+        : defaultThinkingLevel;
 
     final effectiveModelId =
         isCustom ? _customModelController.text.trim() : activeSelection;
@@ -324,6 +353,34 @@ class _SynthesisOptionsDialogState
                   ],
                 ),
               ],
+              const SizedBox(height: 18),
+              Text('Reasoning effort', style: theme.textTheme.titleSmall),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: <Widget>[
+                  for (final level in kThinkingLevelOptions)
+                    ChoiceChip(
+                      label: Text(level.label),
+                      selected: activeThinkingLevel == level.id,
+                      onSelected: (bool selected) {
+                        if (!selected) return;
+                        setState(() {
+                          _thinkingLevelTouched = true;
+                          _selectedThinkingLevel = level.id;
+                        });
+                      },
+                    ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                _descriptionForThinkingLevel(activeThinkingLevel),
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: skimColors.subtleText,
+                ),
+              ),
               const SizedBox(height: 12),
               Container(
                 padding: const EdgeInsets.all(12),
@@ -368,7 +425,9 @@ class _SynthesisOptionsDialogState
           child: const Text('Cancel'),
         ),
         FilledButton.icon(
-          onPressed: customError != null ? null : () => _submit(activeSelection),
+          onPressed: customError != null
+              ? null
+              : () => _submit(activeSelection, activeThinkingLevel),
           icon: const Icon(Icons.play_arrow_rounded, size: 18),
           label: const Text('Run synthesis'),
         ),

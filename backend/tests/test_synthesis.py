@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -17,14 +18,23 @@ from app.models import (
     AreaSynthesisAnswerOutput,
     AreaSynthesisBatchOutput,
     BackfillAnswersOutput,
+    BridgeRecipeOutput,
+    ChildQuestionSpec,
     DeepAnalysisOutput,
+    EvidenceLinkOutput,
     FindingsStructured,
     FrontierSynthesisOutput,
     FullTextResult,
     PaperQuestionAnswerOutput,
     QuestionMutation,
 )
-from app.pipelines.synthesis import run_area_synthesis, synthesize_area_overview
+from app.pipelines.synthesis import (
+    compute_duplicate_question_pairs,
+    compute_pareto_hull_summary,
+    run_area_synthesis,
+    select_diverse_t2_papers,
+    synthesize_area_overview,
+)
 from app.prompts import DEFAULT_PROMPTS, resolve_prompt
 
 
@@ -896,6 +906,11 @@ def test_repository_llm_settings_and_supporting_work_id() -> None:
             self._payload = payload
             return self
 
+        def upsert(self, payload: Any, on_conflict: str = "") -> _Query:
+            self._op = f"upsert:{on_conflict}"
+            self._payload = payload
+            return self
+
         def update(self, payload: Any) -> _Query:
             self._op = "update"
             self._payload = payload
@@ -917,6 +932,11 @@ def test_repository_llm_settings_and_supporting_work_id() -> None:
                                 "area_chat_system": "  Concise mode. ",
                                 "frontier_chat_system": "",
                             },
+                            "thinking_levels": {
+                                "synthesis": "  XHIGH  ",
+                                "frontier": "high",
+                                "empty": "   ",
+                            },
                         }
                     ]
                 )
@@ -932,7 +952,11 @@ def test_repository_llm_settings_and_supporting_work_id() -> None:
     fake_sb.table.side_effect = _Query
     repo = SkimRepository(_make_settings(), client=fake_sb)
 
-    assert repo.get_user_llm_settings("   ") == {"models": {}, "prompts": {}}
+    assert repo.get_user_llm_settings("   ") == {
+        "models": {},
+        "prompts": {},
+        "thinking_levels": {},
+    }
     loaded_1 = repo.get_user_llm_settings("user-1")
     loaded_2 = repo.get_user_llm_settings("user-1")
     assert select_calls == 1  # cached
@@ -940,13 +964,18 @@ def test_repository_llm_settings_and_supporting_work_id() -> None:
     assert loaded_1 == {
         "models": {"synthesis": "gemini-3.1-pro-preview"},
         "prompts": {"area_chat_system": "Concise mode."},
+        "thinking_levels": {"synthesis": "xhigh", "frontier": "high"},
     }
 
     # Missing table / exception falls back safely
     err_sb = MagicMock()
     err_sb.table.side_effect = RuntimeError("table missing")
     err_repo = SkimRepository(_make_settings(), client=err_sb)
-    assert err_repo.get_user_llm_settings("user-x") == {"models": {}, "prompts": {}}
+    assert err_repo.get_user_llm_settings("user-x") == {
+        "models": {},
+        "prompts": {},
+        "thinking_levels": {},
+    }
 
     # apply_question_mutations validates supporting_work_id against valid_work_ids
     repo.apply_question_mutations(
@@ -1151,3 +1180,789 @@ def test_gemini_client_suggest_area_refinement_formats_feedback_and_guidance() -
     assert "[exclude_reason: clinical_only]" in prompt
     assert "pending_suggestions" not in prompt
     assert "last_suggestion_fingerprint" not in prompt
+
+
+class _InMemoryDagClient:
+    """Minimal in-memory Supabase table simulator supporting DAG validator unit tests."""
+
+    def __init__(self) -> None:
+        self.tables: dict[str, list[dict[str, Any]]] = {
+            "scientific_questions": [],
+            "question_evidence": [],
+            "question_lineage": [],
+            "question_events": [],
+            "paper_relations": [],
+            "area_synthesis_answers": [],
+            "area_candidates": [],
+            "scientific_areas": [],
+        }
+        self._seq = 0
+
+    def next_id(self, prefix: str) -> str:
+        self._seq += 1
+        return f"{prefix}-{self._seq}"
+
+    def table(self, name: str) -> Any:
+        db = self
+
+        class _Q:
+            def __init__(self) -> None:
+                self._op = "select"
+                self._payload: Any = None
+                self._on_conflict = ""
+                self._filters: list[tuple[str, Any]] = []
+                self._limit: int | None = None
+                self._order_col: str | None = None
+                self._order_desc = False
+
+            def select(self, _cols: str) -> _Q:
+                self._op = "select"
+                return self
+
+            def eq(self, col: str, val: Any) -> _Q:
+                self._filters.append((col, val))
+                return self
+
+            def limit(self, n: int) -> _Q:
+                self._limit = n
+                return self
+
+            def order(self, col: str, desc: bool = False) -> _Q:
+                self._order_col = col
+                self._order_desc = desc
+                return self
+
+            def insert(self, payload: Any) -> _Q:
+                self._op = "insert"
+                self._payload = payload
+                return self
+
+            def update(self, payload: Any) -> _Q:
+                self._op = "update"
+                self._payload = payload
+                return self
+
+            def upsert(self, payload: Any, on_conflict: str = "") -> _Q:
+                self._op = "upsert"
+                self._payload = payload
+                self._on_conflict = on_conflict
+                return self
+
+            def _matches(self, row: dict[str, Any]) -> bool:
+                return all(row.get(c) == v for c, v in self._filters)
+
+            def execute(self) -> Any:
+                rows = db.tables.setdefault(name, [])
+                if self._op == "select":
+                    res = [dict(r) for r in rows if self._matches(r)]
+                    if self._order_col:
+                        res.sort(
+                            key=lambda r: str(r.get(self._order_col) or ""),
+                            reverse=self._order_desc,
+                        )
+                    if self._limit is not None:
+                        res = res[: self._limit]
+                    return SimpleNamespace(data=res)
+                if self._op == "insert":
+                    items = self._payload if isinstance(self._payload, list) else [self._payload]
+                    out: list[dict[str, Any]] = []
+                    for item in items:
+                        row = dict(item)
+                        row.setdefault("id", db.next_id(name[:2]))
+                        rows.append(row)
+                        out.append(dict(row))
+                    return SimpleNamespace(data=out)
+                if self._op == "update":
+                    out = []
+                    for row in rows:
+                        if self._matches(row):
+                            row.update(self._payload)
+                            out.append(dict(row))
+                    return SimpleNamespace(data=out)
+                if self._op == "upsert":
+                    items = self._payload if isinstance(self._payload, list) else [self._payload]
+                    keys = [k.strip() for k in self._on_conflict.split(",") if k.strip()]
+                    out = []
+                    for item in items:
+                        match = None
+                        if keys:
+                            for existing in rows:
+                                if all(existing.get(k) == item.get(k) for k in keys):
+                                    match = existing
+                                    break
+                        if match is not None:
+                            match.update(item)
+                            out.append(dict(match))
+                        else:
+                            row = dict(item)
+                            row.setdefault("id", db.next_id(name[:2]))
+                            rows.append(row)
+                            out.append(dict(row))
+                    return SimpleNamespace(data=out)
+                return SimpleNamespace(data=[])
+
+        return _Q()
+
+
+def test_gemini_client_thinking_level_fallback_and_paper_formatting() -> None:
+    fake_sdk = MagicMock()
+    captured: list[dict[str, Any]] = []
+    should_fail_first = True
+
+    def _fake_gen(**kwargs: Any) -> Any:
+        nonlocal should_fail_first
+        captured.append(kwargs)
+        cfg = kwargs["config"]
+        if should_fail_first and cfg.thinking_config is not None:
+            should_fail_first = False
+            raise ValueError("thinking_level is not supported for this model")
+        return SimpleNamespace(parsed=AreaSynthesisBatchOutput(answers=[]))
+
+    fake_sdk.models.generate_content.side_effect = _fake_gen
+    client = GeminiClient(_make_settings(), client=fake_sdk)
+
+    client.synthesize_area(
+        area_name="Bio",
+        area_description="Biology",
+        seed_papers=[
+            {
+                "work_id": "t1-1",
+                "decided_at": "2026-01-10T00:00:00Z",
+                "work": {"title": "Core Paper", "published_at": "2025-05-01", "venue": "Nature"},
+                "analysis": {
+                    "novelty_score": 0.9,
+                    "main_findings_summary": "Core claim.",
+                    "findings_structured": {
+                        "core_claim": "Claim A",
+                        "methodology": "Cryo-EM",
+                        "key_results": ["1.8A resolution"],
+                        "limitations": ["Static only"],
+                        "evidence_strength": "strong",
+                    },
+                    "methods_tags": ["cryo-em"],
+                    "datasets_tags": ["pdb"],
+                },
+                "answers": [],
+            }
+        ],
+        priority2_papers=[
+            {
+                "work_id": "t2-1",
+                "decided_at": "2026-02-01T00:00:00Z",
+                "work": {"title": "Bridge Paper", "published_at": "2026-01-15", "venue": "ICLR"},
+                "analysis": {
+                    "novelty_score": 0.85,
+                    "main_findings_summary": "Transferable method.",
+                    "methods_tags": ["flow-matching"],
+                    "datasets_tags": ["bindingdb"],
+                },
+                "answers": [],
+            }
+        ],
+        synthesis_questions=[{"id": "sq-1", "question_text": "Regimes?"}],
+        active_frontier_questions=[],
+        paper_relations=[
+            {
+                "source_work_id": "t2-1",
+                "target_work_id": "t1-1",
+                "relation_type": "borrows_method",
+                "explanation": "Adapts baseline.",
+            }
+        ],
+        thinking_level="xhigh",
+    )
+
+    assert len(captured) == 2
+    assert captured[0]["config"].thinking_config is not None
+    assert "XHIGH" in str(captured[0]["config"].thinking_config.thinking_level)
+    assert captured[1]["config"].thinking_config is None
+    prompt = captured[0]["contents"]
+    assert "findings_structured" in prompt
+    assert "Claim A" in prompt
+    assert "2026-01-10T00:00:00Z" in prompt
+    assert "[Transferable Methods: flow-matching]" in prompt
+    assert "[Transferable Datasets/Assays: bindingdb]" in prompt
+    assert "borrows_method" in prompt
+
+
+def test_select_diverse_t2_papers_three_buckets() -> None:
+    t1 = [{"work_id": "t1-a", "analysis": {"methods_tags": ["diffusion"], "datasets_tags": ["d1"]}}]
+    p2: list[dict[str, Any]] = []
+    for i in range(10):
+        month = str(i + 1).zfill(2)
+        p2.append(
+            {
+                "work_id": f"p2-{i}",
+                "work": {"published_at": f"2026-{month}-01"},
+                "analysis": {
+                    "novelty_score": 0.99 if i == 2 else (0.1 + i * 0.01),
+                    "methods_tags": ["diffusion"],
+                    "datasets_tags": ["d1"],
+                },
+            }
+        )
+    # p2-0 is oldest & low novelty, but covers an uncovered T2 method tag!
+    p2[0]["analysis"]["methods_tags"] = ["quantum-monte-carlo"]
+    # p2-1 is old & low novelty, but participates in a contradicts relation!
+    rels = [{"source_work_id": "p2-1", "target_work_id": "t1-a", "relation_type": "contradicts"}]
+
+    selected = select_diverse_t2_papers(p2, t1, rels, max_p2_papers=5)
+    ids = [item["work_id"] for item in selected]
+    assert len(ids) == 5
+    assert "p2-9" in ids  # newest (bucket 1)
+    assert "p2-8" in ids  # newest (bucket 1)
+    assert "p2-1" in ids  # contradicts (bucket 2)
+    assert "p2-2" in ids  # highest novelty (bucket 2)
+    assert "p2-0" in ids  # greedy set-cover over uncovered tag (bucket 3)
+
+
+def test_synthesize_stage1_to_stage2_coupling_and_thinking_level() -> None:
+    class _V2FakeRepo(_FakeSynthesisRepo):
+        def __init__(self) -> None:
+            super().__init__()
+            self.latest_answers: list[dict[str, Any]] = []
+            self.relations: list[dict[str, Any]] = []
+            self.excluded: list[dict[str, Any]] = []
+            self.last_synth_marked: list[str] = []
+
+        def list_area_paper_relations(self, _area_id: str) -> list[dict[str, Any]]:
+            return list(self.relations)
+
+        def list_latest_area_synthesis_answers(self, _area_id: str) -> list[dict[str, Any]]:
+            return list(self.latest_answers)
+
+        def list_area_excluded_boundaries(
+            self, _area_id: str, limit: int = 20
+        ) -> list[dict[str, Any]]:
+            return list(self.excluded[:limit])
+
+        def update_area_last_synthesized(self, area_id: str) -> None:
+            self.last_synth_marked.append(area_id)
+
+    repo = _V2FakeRepo()
+    area = {
+        "id": "area-v2",
+        "user_id": "u1",
+        "name": "Protein Design",
+        "description": "Design",
+        "query_config": {
+            "question_horizon": "study",
+            "frontier_constraints": ["Prefer wet-lab testable claims"],
+        },
+    }
+    repo.llm_settings["u1"] = {
+        "models": {},
+        "prompts": {},
+        "thinking_levels": {"synthesis": "medium", "frontier": "high"},
+    }
+    repo.synthesis_questions["area-v2"] = [
+        {"id": "sq-1", "question_text": "Core Regimes", "is_active": True}
+    ]
+    repo.included_details["area-v2"] = [
+        {
+            "area_id": "area-v2",
+            "work_id": "w1",
+            "priority": 1,
+            "is_seed": True,
+            "work": {"id": "w1", "title": "W1", "published_at": "2026-01-01"},
+        },
+        {
+            "area_id": "area-v2",
+            "work_id": "w2",
+            "priority": 2,
+            "is_seed": False,
+            "work": {"id": "w2", "title": "W2", "published_at": "2026-03-01"},
+        },
+    ]
+    repo.frontier_questions["area-v2"] = [
+        {
+            "id": "q-pin",
+            "question_text": "Pinned Q?",
+            "status": "open",
+            "is_pinned": True,
+            "impact_score": 5,
+            "feasibility_score": 4,
+            "embedding": [1.0, 0.0],
+        },
+        {
+            "id": "q-dup",
+            "question_text": "Near-duplicate Q?",
+            "status": "active",
+            "impact_score": 3,
+            "feasibility_score": 2,
+            "embedding": [0.99, 0.1],
+        },
+        {
+            "id": "q-dis",
+            "question_text": "Dismissed Q?",
+            "status": "dismissed",
+            "boundary_reason": "Out of lab scope",
+        },
+    ]
+    repo.excluded = [
+        {
+            "work_id": "ex-1",
+            "exclude_reason": "clinical_only",
+            "works": {"title": "Clinical Trial"},
+        }
+    ]
+    repo.relations = [
+        {
+            "source_work_id": "w2",
+            "target_work_id": "w1",
+            "relation_type": "borrows_method",
+            "explanation": "Reuses loss.",
+        }
+    ]
+
+    gemini = MagicMock()
+    gemini.synthesize_area.return_value = AreaSynthesisBatchOutput(
+        answers=[
+            AreaSynthesisAnswerOutput(
+                question_id="sq-1",
+                answer_markdown="Fresh Stage 1 monograph [w1].",
+                cited_work_ids=["w1"],
+            )
+        ]
+    )
+    gemini.synthesize_frontier_questions.return_value = FrontierSynthesisOutput(
+        question_mutations=[]
+    )
+
+    res = synthesize_area_overview(
+        area,
+        repo,  # type: ignore[arg-type]
+        gemini,
+        _make_settings(gemini_synthesis_thinking_level="xhigh"),
+        target="all",
+    )
+    assert res["status"] == "completed"
+    assert repo.last_synth_marked == ["area-v2"]
+    assert gemini.synthesize_area.call_args.kwargs["thinking_level"] == "medium"
+    f_kw = gemini.synthesize_frontier_questions.call_args.kwargs
+    assert f_kw["thinking_level"] == "high"
+    assert "Fresh Stage 1 monograph [w1]." in f_kw["area_decomposition_markdown"]
+    assert f_kw["question_horizon"] == "study"
+    assert f_kw["frontier_constraints"] == ["Prefer wet-lab testable claims"]
+    assert f_kw["pinned_examples"][0]["id"] == "q-pin"
+    assert f_kw["dismissed_boundaries"][0]["boundary_reason"] == "Out of lab scope"
+    assert f_kw["excluded_boundary_papers"][0]["work_id"] == "ex-1"
+    assert len(f_kw["duplicate_pairs"]) == 1
+    assert f_kw["pareto_hull_summary"]["non_dominated_frontier"][0]["id"] == "q-pin"
+
+    # target="frontier" loads saved Stage 1 answers & respects thinking_level_override
+    repo.latest_answers = [
+        {"question_id": "sq-1", "answer_markdown": "Saved Stage 1 snapshot [w2]."}
+    ]
+    synthesize_area_overview(
+        area,
+        repo,  # type: ignore[arg-type]
+        gemini,
+        _make_settings(gemini_synthesis_thinking_level="xhigh"),
+        target="frontier",
+        thinking_level_override="xhigh",
+    )
+    f_kw2 = gemini.synthesize_frontier_questions.call_args.kwargs
+    assert f_kw2["thinking_level"] == "xhigh"
+    assert "Saved Stage 1 snapshot [w2]." in f_kw2["area_decomposition_markdown"]
+
+
+def test_compute_duplicate_pairs_and_pareto_hull() -> None:
+    qs = [
+        {"id": "q1", "question_text": "A", "impact_score": 5, "feasibility_score": 4, "embedding": [1.0, 0.0]},
+        {"id": "q2", "question_text": "B", "impact_score": 3, "feasibility_score": 2, "embedding": [0.95, 0.31]},
+        {"id": "q3", "question_text": "C", "impact_score": 4, "feasibility_score": 5, "embedding": [0.0, 1.0]},
+        {"id": "q4", "question_text": "D"},
+    ]
+    pairs = compute_duplicate_question_pairs(qs, threshold=0.80)
+    assert len(pairs) == 1
+    assert {pairs[0]["question_id_a"], pairs[0]["question_id_b"]} == {"q1", "q2"}
+
+    hull = compute_pareto_hull_summary(qs)
+    nd_ids = {x["id"] for x in hull["non_dominated_frontier"]}
+    assert nd_ids == {"q1", "q3"}
+    assert hull["unscored_count"] == 1
+
+
+def test_dag_validator_split_merge_bridge_pin_and_cap() -> None:
+    fake_db = _InMemoryDagClient()
+    fake_db.tables["scientific_questions"] = [
+        {
+            "id": "q-parent-split",
+            "area_id": "a1",
+            "question_text": "Broad question?",
+            "status": "active",
+            "is_pinned": False,
+            "created_at": "2026-01-01T00:00:00Z",
+        },
+        {
+            "id": "q-pin-1",
+            "area_id": "a1",
+            "question_text": "Pinned older?",
+            "status": "open",
+            "is_pinned": True,
+            "created_at": "2026-01-02T00:00:00Z",
+        },
+        {
+            "id": "q-pin-2",
+            "area_id": "a1",
+            "question_text": "Pinned newer?",
+            "status": "open",
+            "is_pinned": True,
+            "created_at": "2026-02-02T00:00:00Z",
+        },
+        {
+            "id": "q-old",
+            "area_id": "a1",
+            "question_text": "Unpinned old?",
+            "status": "open",
+            "is_pinned": False,
+            "created_at": "2025-12-01T00:00:00Z",
+        },
+        {
+            "id": "q-bridge-a",
+            "area_id": "a1",
+            "question_text": "T1 chassis Q?",
+            "status": "active",
+            "is_pinned": False,
+            "impact_score": 3,
+            "feasibility_score": 5,
+            "created_at": "2026-01-10T00:00:00Z",
+        },
+        {
+            "id": "q-bridge-b",
+            "area_id": "a1",
+            "question_text": "T2 intrusion Q?",
+            "status": "open",
+            "is_pinned": False,
+            "impact_score": 5,
+            "feasibility_score": 2,
+            "created_at": "2026-01-11T00:00:00Z",
+        },
+    ]
+    fake_db.tables["question_evidence"] = [
+        {
+            "id": "ev-orphan-1",
+            "question_id": "q-parent-split",
+            "area_id": "a1",
+            "work_id": "w-orphan",
+            "evidence_role": "supports",
+            "polarity": "supporting",
+            "confidence": 0.9,
+            "finding_note": "Orphan note",
+        },
+        {
+            "id": "ev-orphan-2",
+            "question_id": "q-parent-split",
+            "area_id": "a1",
+            "work_id": "w-orphan",
+            "evidence_role": "contradicts",
+            "polarity": "contradicting",
+            "confidence": 0.7,
+            "finding_note": "Orphan counter-note",
+        },
+        {
+            "id": "ev-old",
+            "question_id": "q-old",
+            "area_id": "a1",
+            "work_id": "w1",
+            "evidence_role": "motivates",
+            "polarity": "supporting",
+            "confidence": 0.8,
+            "finding_note": "Old note",
+        },
+    ]
+
+    repo = SkimRepository(_make_settings(), client=fake_db)
+
+    def _embed(text: str) -> list[float]:
+        if "Child B" in text:
+            return [0.0, 1.0]
+        return [1.0, 0.0]
+
+    mutations = [
+        # 1. Split parent with orphaned multi-role evidence attached to Child B (cos=1.0)
+        QuestionMutation(
+            action="split",
+            question_id="q-parent-split",
+            summary="Split into A and B.",
+            children=[
+                ChildQuestionSpec(question_text="Child A", impact_score=4, feasibility_score=3),
+                ChildQuestionSpec(question_text="Child B", impact_score=5, feasibility_score=4),
+            ],
+        ),
+        # 2. Blocked merge of 2 pinned questions
+        QuestionMutation(
+            action="merge",
+            source_question_ids=["q-pin-1", "q-pin-2"],
+            question_text="Should NOT merge!",
+            summary="Blocked.",
+        ),
+        # 3. Allowed merge of 1 pinned + 1 unpinned -> single pinned MUST win survivor
+        QuestionMutation(
+            action="merge",
+            source_question_ids=["q-old", "q-pin-1"],
+            question_text="Unified pinned question?",
+            summary="Merge old into pinned.",
+            evidence_links=[
+                EvidenceLinkOutput(
+                    work_id="w1",
+                    evidence_role="motivates",
+                    finding_note="Refreshed hindsight note",
+                )
+            ],
+        ),
+        # 4. Blocked archive on pinned question
+        QuestionMutation(action="archive", question_id="q-pin-2", summary="Should block."),
+        # 5. Blocked create with only 1 work when valid_work_ids >= 2
+        QuestionMutation(
+            action="create",
+            question_text="Single paper question?",
+            summary="Should block.",
+            evidence_links=[EvidenceLinkOutput(work_id="w1", finding_note="Only one paper.")],
+        ),
+        # 6. Blocked bridge with empty recipe
+        QuestionMutation(
+            action="bridge",
+            parent_question_ids=["q-bridge-a", "q-bridge-b"],
+            question_text="Empty recipe bridge?",
+            summary="Should block.",
+            bridge_recipe=BridgeRecipeOutput(t1_chassis=" ", t2_intrusion="x", dropped_leap="y"),
+            evidence_links=[
+                EvidenceLinkOutput(work_id="w1", finding_note="n1"),
+                EvidenceLinkOutput(work_id="w2", finding_note="n2"),
+            ],
+        ),
+        # 7. Valid bridge keeping both parents active
+        QuestionMutation(
+            action="bridge",
+            parent_question_ids=["q-bridge-a", "q-bridge-b"],
+            question_text="Pareto bridge wedge?",
+            summary="Combines T1 chassis with T2 intrusion.",
+            impact_score=5,
+            feasibility_score=4,
+            bridge_recipe=BridgeRecipeOutput(
+                t1_chassis="Proven SE(3) assay",
+                t2_intrusion="Flow-matching prior",
+                dropped_leap="Full de novo scaffold search",
+            ),
+            evidence_links=[
+                EvidenceLinkOutput(work_id="w1", finding_note="Chassis evidence"),
+                EvidenceLinkOutput(work_id="w2", finding_note="Intrusion evidence"),
+            ],
+        ),
+    ]
+
+    repo.apply_question_mutations(
+        "a1",
+        mutations=mutations,
+        embed_fn=_embed,
+        valid_work_ids={"w1", "w2", "w-orphan"},
+        work_published_dates={"w1": "2026-06-01", "w2": "2026-05-01", "w-orphan": "2026-04-01"},
+        work_embeddings={"w-orphan": [0.0, 1.0]},
+        max_active_questions=20,
+    )
+
+    qs_by_id = {q["id"]: q for q in fake_db.tables["scientific_questions"]}
+    qs_by_text = {q["question_text"]: q for q in fake_db.tables["scientific_questions"]}
+
+    # Split checks
+    assert qs_by_id["q-parent-split"]["status"] == "split"
+    child_b_id = qs_by_text["Child B"]["id"]
+    orphan_ev = [
+        ev
+        for ev in fake_db.tables["question_evidence"]
+        if ev["question_id"] == child_b_id and ev["work_id"] == "w-orphan"
+    ]
+    assert {ev["evidence_role"] for ev in orphan_ev} == {"supports", "contradicts"}
+    assert len(
+        [e for e in fake_db.tables["question_lineage"] if e["relation_type"] == "split_into"]
+    ) == 2
+
+    # Merge & pin guards
+    assert qs_by_id["q-pin-1"]["status"] == "open"
+    assert qs_by_id["q-pin-1"]["question_text"] == "Unified pinned question?"
+    assert qs_by_id["q-pin-2"]["status"] == "open"  # NOT merged and NOT archived!
+    assert qs_by_id["q-old"]["status"] == "merged"
+    pin1_ev = [
+        ev
+        for ev in fake_db.tables["question_evidence"]
+        if ev["question_id"] == "q-pin-1" and ev["work_id"] == "w1"
+    ]
+    assert pin1_ev[0]["finding_note"] == "Refreshed hindsight note"
+    assert any(
+        e["parent_question_id"] == "q-old"
+        and e["child_question_id"] == "q-pin-1"
+        and e["relation_type"] == "merged_into"
+        for e in fake_db.tables["question_lineage"]
+    )
+
+    # Create floor
+    assert "Single paper question?" not in qs_by_text
+
+    # Bridge checks
+    assert "Empty recipe bridge?" not in qs_by_text
+    bridge_q = qs_by_text["Pareto bridge wedge?"]
+    assert bridge_q["archetype"] == "pareto_bridge"
+    assert bridge_q["tier_profile"] == "t1_t2_bridge"
+    assert bridge_q["bridge_recipe"]["dropped_leap"] == "Full de novo scaffold search"
+    assert qs_by_id["q-bridge-a"]["status"] == "active"  # stays active!
+    assert qs_by_id["q-bridge-b"]["status"] == "open"  # stays active!
+    bridge_edges = [
+        e
+        for e in fake_db.tables["question_lineage"]
+        if e["child_question_id"] == bridge_q["id"] and e["relation_type"] == "bridged_into"
+    ]
+    assert {e["parent_question_id"] for e in bridge_edges} == {"q-bridge-a", "q-bridge-b"}
+
+
+def test_dag_validator_enforces_20_question_cap_preserving_pinned() -> None:
+    fake_db = _InMemoryDagClient()
+    # Seed 20 unpinned low-score questions + 1 pinned ultra-low-score question
+    for i in range(20):
+        fake_db.tables["scientific_questions"].append(
+            {
+                "id": f"q-{i}",
+                "area_id": "a1",
+                "question_text": f"Q{i}",
+                "status": "open",
+                "is_pinned": False,
+                "impact_score": 1 if i == 0 else 4,
+                "feasibility_score": 1 if i == 0 else 4,
+                "created_at": f"2026-01-{str(i + 1).zfill(2)}T00:00:00Z",
+            }
+        )
+    fake_db.tables["scientific_questions"].append(
+        {
+            "id": "q-pinned-low",
+            "area_id": "a1",
+            "question_text": "Pinned low score",
+            "status": "open",
+            "is_pinned": True,
+            "impact_score": 1,
+            "feasibility_score": 1,
+            "created_at": "2026-01-01T00:00:00Z",
+        }
+    )
+
+    repo = SkimRepository(_make_settings(), client=fake_db)
+    repo.apply_question_mutations(
+        "a1",
+        mutations=[
+            QuestionMutation(
+                action="add_evidence",
+                question_id="q-1",
+                summary="Keep active.",
+                evidence_links=[EvidenceLinkOutput(work_id="w1", finding_note="Recent.")],
+            )
+        ],
+        valid_work_ids={"w1", "w2"},
+        work_published_dates={"w1": "2026-12-01"},
+        max_active_questions=20,
+    )
+
+    by_id = {q["id"]: q for q in fake_db.tables["scientific_questions"]}
+    active_after = [
+        q for q in fake_db.tables["scientific_questions"] if q["status"] in {"open", "active"}
+    ]
+    assert len(active_after) == 20
+    assert by_id["q-pinned-low"]["status"] == "open"  # pinned preserved!
+    assert by_id["q-0"]["status"] == "archived"  # lowest unpinned archived!
+    assert any(
+        ev["question_id"] == "q-0" and ev["event_type"] == "archived"
+        for ev in fake_db.tables["question_events"]
+    )
+
+
+def test_repository_v2_helpers_and_excluded_boundary_filter() -> None:
+    fake_db = _InMemoryDagClient()
+    fake_db.tables["area_candidates"] = [
+        {
+            "area_id": "a1",
+            "work_id": "w-auto",
+            "decision": "excluded",
+            "exclude_reason": "auto_declined_low_match",
+            "decided_at": "2026-03-01",
+        },
+        {
+            "area_id": "a1",
+            "work_id": "w-manual-reason",
+            "decision": "excluded",
+            "exclude_reason": "clinical_only",
+            "decided_at": "2026-02-01",
+        },
+        {
+            "area_id": "a1",
+            "work_id": "w-manual-none",
+            "decision": "excluded",
+            "exclude_reason": None,
+            "decided_at": "2026-04-01",
+        },
+    ]
+    fake_db.tables["area_synthesis_answers"] = [
+        {
+            "area_id": "a1",
+            "question_id": "sq-1",
+            "answer_markdown": "Old",
+            "generated_at": "2026-01-01T00:00:00Z",
+        },
+        {
+            "area_id": "a1",
+            "question_id": "sq-1",
+            "answer_markdown": "New",
+            "generated_at": "2026-05-01T00:00:00Z",
+        },
+    ]
+    fake_db.tables["scientific_areas"] = [{"id": "a1", "last_synthesized_at": None}]
+    fake_db.tables["paper_relations"] = [
+        {"area_id": "a1", "source_work_id": "w1", "target_work_id": "w2", "relation_type": "extends"}
+    ]
+
+    repo = SkimRepository(_make_settings(), client=fake_db)
+    excluded = repo.list_area_excluded_boundaries("a1", limit=10)
+    assert [r["work_id"] for r in excluded] == ["w-manual-none", "w-manual-reason"]
+
+    latest = repo.list_latest_area_synthesis_answers("a1")
+    assert len(latest) == 1
+    assert latest[0]["answer_markdown"] == "New"
+
+    assert len(repo.list_area_paper_relations("a1")) == 1
+    repo.update_area_last_synthesized("a1")
+    assert fake_db.tables["scientific_areas"][0]["last_synthesized_at"] is not None
+
+
+def test_cli_thinking_level_and_workflow_dispatch_limit(capsys: Any) -> None:
+    parser = _build_parser()
+    parsed = parser.parse_args(["synthesize", "--target", "all", "--thinking-level", "xhigh"])
+    assert parsed.thinking_level == "xhigh"
+
+    fake_runtime = (_make_settings(), MagicMock(), MagicMock(), MagicMock())
+    synth_mock = MagicMock(return_value=[{"area_id": "a1", "status": "completed"}])
+    with (
+        patch("app.cli._init_runtime", return_value=fake_runtime),
+        patch("app.pipelines.synthesis.run_area_synthesis", synth_mock),
+    ):
+        rc = main(["synthesize", "--thinking-level", "xhigh"])
+    assert rc == 0
+    assert synth_mock.call_args.kwargs["thinking_level_override"] == "xhigh"
+    capsys.readouterr()
+
+    wf_path = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "daily-scan.yml"
+    wf_text = wf_path.read_text(encoding="utf-8")
+    assert "thinking_level:" in wf_text
+    assert "INPUT_THINKING_LEVEL" in wf_text
+    assert "--thinking-level" in wf_text
+    # Count workflow_dispatch inputs (6-space indented keys directly under inputs:)
+    in_inputs = False
+    input_names: list[str] = []
+    for line in wf_text.splitlines():
+        if line.strip() == "inputs:":
+            in_inputs = True
+            continue
+        if in_inputs:
+            if line and not line.startswith(" "):
+                break
+            if line.startswith("      ") and not line.startswith("        ") and line.endswith(":"):
+                input_names.append(line.strip().rstrip(":"))
+    assert len(input_names) == 9
+    assert "thinking_level" in input_names

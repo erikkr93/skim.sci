@@ -10,6 +10,13 @@ const CORS_HEADERS: Record<string, string> = {
 
 const VALID_MODES = new Set(["run-daily", "scan", "analyze", "synthesize"]);
 const VALID_SYNTHESIS_TARGETS = new Set(["all", "insights", "frontier"]);
+const VALID_THINKING_LEVELS = new Set([
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+]);
 const MODEL_ID_REGEX = /^[a-zA-Z0-9._-]{3,80}$/;
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -235,6 +242,30 @@ Deno.serve(async (req: Request): Promise<Response> => {
     }
   }
 
+  let thinkingLevel: string | null = null;
+  if (
+    payload.thinking_level !== undefined &&
+    payload.thinking_level !== null &&
+    payload.thinking_level !== ""
+  ) {
+    if (typeof payload.thinking_level !== "string") {
+      return jsonResponse(
+        { ok: false, error: "thinking_level must be a string" },
+        400,
+      );
+    }
+    const trimmedThinking = payload.thinking_level.trim().toLowerCase();
+    if (trimmedThinking.length > 0) {
+      if (!VALID_THINKING_LEVELS.has(trimmedThinking)) {
+        return jsonResponse(
+          { ok: false, error: `Invalid thinking_level: ${trimmedThinking}` },
+          400,
+        );
+      }
+      thinkingLevel = trimmedThinking;
+    }
+  }
+
   let modelOverride: string | null = null;
   if (
     payload.model_override !== undefined &&
@@ -307,6 +338,9 @@ Deno.serve(async (req: Request): Promise<Response> => {
   if (supportsSynthesisTarget && synthesisTarget !== null) {
     inputs.synthesis_target = synthesisTarget;
   }
+  if (supportsSynthesisTarget && thinkingLevel !== null) {
+    inputs.thinking_level = thinkingLevel;
+  }
   if (supportsModelOverride && modelOverride !== null) {
     inputs.model_override = modelOverride;
   }
@@ -352,6 +386,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
     max_candidates: supportsLookback ? maxCandidates : null,
     auto_decline_threshold: supportsLookback ? autoDeclineThreshold : null,
     synthesis_target: supportsSynthesisTarget ? synthesisTarget : null,
+    thinking_level: supportsSynthesisTarget ? thinkingLevel : null,
     model_override: supportsModelOverride ? modelOverride : null,
     workflow_url: `https://github.com/${repo}/actions/workflows/${workflowFile}`,
   });

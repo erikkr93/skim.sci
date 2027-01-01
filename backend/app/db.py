@@ -1,7 +1,8 @@
 import json
 import logging
+import math
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from supabase import create_client
@@ -9,6 +10,9 @@ from supabase import create_client
 from app.config import Settings
 from app.models import (
     AreaSynthesisAnswerOutput,
+    BridgeRecipeOutput,
+    ChildQuestionSpec,
+    EvidenceLinkOutput,
     NormalizedWork,
     PaperQuestionAnswerOutput,
     PaperRelationOutput,
@@ -19,6 +23,11 @@ from app.sources.dedup import canonicalize_work, compute_title_fingerprint, work
 logger = logging.getLogger(__name__)
 
 STORAGE_BUCKET = "paper-fulltext"
+
+_ACTIVE_QUESTION_STATUSES = frozenset({"open", "active", "partially_addressed"})
+_CONTRADICTION_ROLES = frozenset({"contradicts", "complicates"})
+_CONTRADICTION_POLARITIES = frozenset({"contradicting", "complicating"})
+_MAX_ACTIVE_QUESTIONS_DEFAULT = 20
 
 
 def _utc_now_iso() -> str:
@@ -57,6 +66,142 @@ def _clamp_score(value: float) -> float:
     return max(0.0, min(1.0, float(value)))
 
 
+def _cosine_similarity(vec_a: list[float] | None, vec_b: list[float] | None) -> float:
+    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
+        return 0.0
+    dot = sum(a * b for a, b in zip(vec_a, vec_b, strict=True))
+    norm_a = math.sqrt(sum(a * a for a in vec_a))
+    norm_b = math.sqrt(sum(b * b for b in vec_b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def _parse_date(value: Any) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(raw[:10])
+    except ValueError:
+        pass
+    if len(raw) >= 4 and raw[:4].isdigit():
+        try:
+            return date(int(raw[:4]), 1, 1)
+        except ValueError:
+            return None
+    return None
+
+
+def _compute_momentum_score(
+    question: dict[str, Any],
+    evidence_rows: list[dict[str, Any]],
+    work_pub_dates: dict[str, date],
+    today: date,
+) -> float:
+    impact = max(0.0, min(5.0, float(question.get("impact_score") or 0.0)))
+    feasibility = max(0.0, min(5.0, float(question.get("feasibility_score") or 0.0)))
+    recency_sum = 0.0
+    has_signal = (
+        question.get("archetype") == "pareto_bridge"
+        or question.get("tier_profile") == "t1_t2_bridge"
+    )
+    for ev in evidence_rows:
+        wid = str(ev.get("work_id") or "")
+        pub_date = work_pub_dates.get(wid)
+        if pub_date is None and isinstance(ev.get("works"), dict):
+            pub_date = _parse_date(ev["works"].get("published_at"))
+        if pub_date is None:
+            pub_date = _parse_date(ev.get("created_at"))
+        if pub_date is not None:
+            delta_days = max(0, (today - pub_date).days)
+            recency_sum += 0.5 ** (delta_days / 180.0)
+        else:
+            recency_sum += 0.5
+        if (
+            str(ev.get("evidence_role") or "") in _CONTRADICTION_ROLES
+            or str(ev.get("polarity") or "") in _CONTRADICTION_POLARITIES
+        ):
+            has_signal = True
+    indicator = 1.0 if has_signal else 0.0
+    return round(
+        0.35 * (impact / 5.0)
+        + 0.25 * (feasibility / 5.0)
+        + 0.25 * math.tanh(recency_sum)
+        + 0.15 * indicator,
+        6,
+    )
+
+
+def _is_valid_bridge_recipe(recipe: BridgeRecipeOutput | None) -> bool:
+    if recipe is None:
+        return False
+    return bool(
+        recipe.t1_chassis.strip()
+        and recipe.t2_intrusion.strip()
+        and recipe.dropped_leap.strip()
+    )
+
+
+def _filter_evidence_links(
+    links: list[EvidenceLinkOutput],
+    valid_work_ids: set[str] | None,
+) -> list[EvidenceLinkOutput]:
+    filtered: list[EvidenceLinkOutput] = []
+    for link in links:
+        wid = str(link.work_id or "").strip()
+        note = str(link.finding_note or "").strip()
+        if not wid or not note:
+            continue
+        if valid_work_ids is not None and wid not in valid_work_ids:
+            continue
+        filtered.append(link.model_copy(update={"work_id": wid, "finding_note": note}))
+    return filtered
+
+
+def _extract_v2_fields(obj: QuestionMutation | ChildQuestionSpec) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    for key in (
+        "archetype",
+        "tier_profile",
+        "impact_score",
+        "impact_rationale",
+        "feasibility_score",
+        "feasibility_rationale",
+        "unlock_summary",
+        "first_wedge",
+    ):
+        val = getattr(obj, key, None)
+        if val is not None:
+            fields[key] = val.strip() if isinstance(val, str) else val
+    recipe = getattr(obj, "bridge_recipe", None)
+    if recipe is not None:
+        fields["bridge_recipe"] = recipe.model_dump()
+    return fields
+
+
+def _select_merge_survivor(source_rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    pinned = [row for row in source_rows if bool(row.get("is_pinned"))]
+    if len(pinned) >= 2:
+        return None
+    if len(pinned) == 1:
+        return pinned[0]
+    ordered = sorted(
+        source_rows,
+        key=lambda row: (
+            str(row.get("created_at") or "9999-12-31T23:59:59+00:00"),
+            str(row.get("id") or ""),
+        ),
+    )
+    return ordered[0] if ordered else None
+
+
 class SkimRepository:
     """Data access layer for Supabase Postgres tables and paper-fulltext Storage."""
 
@@ -70,21 +215,39 @@ class SkimRepository:
         self._llm_settings_cache: dict[str, dict[str, dict[str, str]]] = {}
 
     def get_user_llm_settings(self, user_id: str) -> dict[str, dict[str, str]]:
-        """Fetch and cache per-user LLM model and prompt overrides."""
+        """Fetch and cache per-user LLM model, prompt, and thinking-level overrides."""
         uid = str(user_id or "").strip()
         if not uid:
-            return {"models": {}, "prompts": {}}
+            return {"models": {}, "prompts": {}, "thinking_levels": {}}
         if uid in self._llm_settings_cache:
             return self._llm_settings_cache[uid]
-        result: dict[str, dict[str, str]] = {"models": {}, "prompts": {}}
+        result: dict[str, dict[str, str]] = {
+            "models": {},
+            "prompts": {},
+            "thinking_levels": {},
+        }
         try:
-            resp = (
-                self.client.table("user_llm_settings")
-                .select("models, prompts")
-                .eq("user_id", uid)
-                .limit(1)
-                .execute()
-            )
+            try:
+                resp = (
+                    self.client.table("user_llm_settings")
+                    .select("models, prompts, thinking_levels")
+                    .eq("user_id", uid)
+                    .limit(1)
+                    .execute()
+                )
+            except Exception as col_exc:
+                if "thinking_levels" not in str(col_exc).lower():
+                    raise
+                logger.warning(
+                    "user_llm_settings.thinking_levels unavailable; falling back: %s", col_exc
+                )
+                resp = (
+                    self.client.table("user_llm_settings")
+                    .select("models, prompts")
+                    .eq("user_id", uid)
+                    .limit(1)
+                    .execute()
+                )
             rows = resp.data or []
             if rows and isinstance(rows[0], dict):
                 raw_models = rows[0].get("models")
@@ -101,9 +264,16 @@ class SkimRepository:
                         for k, v in raw_prompts.items()
                         if isinstance(k, str) and isinstance(v, str) and v.strip()
                     }
+                raw_thinking = rows[0].get("thinking_levels")
+                if isinstance(raw_thinking, dict):
+                    result["thinking_levels"] = {
+                        str(k): v.strip().lower()
+                        for k, v in raw_thinking.items()
+                        if isinstance(k, str) and isinstance(v, str) and v.strip()
+                    }
         except Exception as exc:
             logger.warning("Failed to load user_llm_settings for %s: %s", uid, exc)
-            return {"models": {}, "prompts": {}}
+            return {"models": {}, "prompts": {}, "thinking_levels": {}}
         self._llm_settings_cache[uid] = result
         return result
 
@@ -152,6 +322,15 @@ class SkimRepository:
         (
             self.client.table("scientific_areas")
             .update({"query_config": query_config})
+            .eq("id", area_id)
+            .execute()
+        )
+
+    def update_area_last_synthesized(self, area_id: str) -> None:
+        """Stamp last_synthesized_at after a successful synthesis run."""
+        (
+            self.client.table("scientific_areas")
+            .update({"last_synthesized_at": _utc_now_iso()})
             .eq("id", area_id)
             .execute()
         )
@@ -819,13 +998,88 @@ class SkimRepository:
         resp = self.client.table("area_synthesis_answers").insert(rows).execute()
         return list(resp.data or rows)
 
+    def list_area_paper_relations(self, area_id: str) -> list[dict[str, Any]]:
+        """List directed inter-paper relations for an area."""
+        resp = (
+            self.client.table("paper_relations")
+            .select("*")
+            .eq("area_id", area_id)
+            .execute()
+        )
+        return list(resp.data or [])
+
+    def list_latest_area_synthesis_answers(self, area_id: str) -> list[dict[str, Any]]:
+        """Return the latest synthesis answer snapshot per question_id for an area."""
+        query = (
+            self.client.table("area_synthesis_answers")
+            .select("*")
+            .eq("area_id", area_id)
+        )
+        if callable(getattr(query, "order", None)):
+            query = query.order("generated_at", desc=True)
+        resp = query.execute()
+        rows = list(resp.data or [])
+        rows.sort(key=lambda r: str(r.get("generated_at") or ""), reverse=True)
+        latest: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            qid = str(row.get("question_id") or "").strip()
+            if qid and qid not in latest:
+                latest[qid] = row
+        return list(latest.values())
+
+    def list_area_excluded_boundaries(
+        self,
+        area_id: str,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """List manually excluded papers for negative boundary memory."""
+        if limit <= 0:
+            return []
+        resp = (
+            self.client.table("area_candidates")
+            .select(
+                "area_id, work_id, exclude_reason, decided_at, "
+                "works(id, title, abstract, published_at, venue)"
+            )
+            .eq("area_id", area_id)
+            .eq("decision", "excluded")
+            .execute()
+        )
+        rows = [
+            row
+            for row in (resp.data or [])
+            if row.get("exclude_reason") != "auto_declined_low_match"
+        ]
+        rows.sort(key=lambda r: str(r.get("decided_at") or ""), reverse=True)
+        return rows[:limit]
+
+    def list_area_question_evidence(self, area_id: str) -> list[dict[str, Any]]:
+        """List all question_evidence rows for an area (joined with work dates)."""
+        resp = (
+            self.client.table("question_evidence")
+            .select("*, works(id, title, published_at)")
+            .eq("area_id", area_id)
+            .execute()
+        )
+        return list(resp.data or [])
+
+    def list_area_question_lineage(self, area_id: str) -> list[dict[str, Any]]:
+        """List all question_lineage DAG edges for an area."""
+        resp = (
+            self.client.table("question_lineage")
+            .select("*")
+            .eq("area_id", area_id)
+            .execute()
+        )
+        return list(resp.data or [])
+
     def list_area_included_with_details(self, area_id: str) -> list[dict[str, Any]]:
         """Return included candidates with priority, is_seed, work, analysis, and answers."""
         candidates_resp = (
             self.client.table("area_candidates")
             .select(
                 "area_id, work_id, priority, is_seed, decision, tldr, relevance_score, "
-                "discovered_at, works(*)"
+                "discovered_at, decided_at, works(*)"
             )
             .eq("area_id", area_id)
             .eq("decision", "included")
@@ -872,6 +1126,7 @@ class SkimRepository:
                     "tldr": row.get("tldr"),
                     "relevance_score": row.get("relevance_score"),
                     "discovered_at": row.get("discovered_at"),
+                    "decided_at": row.get("decided_at"),
                 }
             )
         return items
@@ -924,6 +1179,204 @@ class SkimRepository:
             }
         ).execute()
 
+    def _upsert_question_evidence(
+        self,
+        *,
+        question_id: str,
+        area_id: str,
+        links: list[EvidenceLinkOutput],
+    ) -> None:
+        if not links:
+            return
+        now_iso = _utc_now_iso()
+        deduped: dict[tuple[str, str], dict[str, Any]] = {}
+        for link in links:
+            key = (link.work_id, link.evidence_role)
+            deduped[key] = {
+                "question_id": question_id,
+                "area_id": area_id,
+                "work_id": link.work_id,
+                "evidence_role": link.evidence_role,
+                "polarity": link.polarity,
+                "confidence": _clamp_score(link.confidence),
+                "finding_note": link.finding_note,
+                "updated_at": now_iso,
+            }
+        rows = list(deduped.values())
+        if not rows:
+            return
+        (
+            self.client.table("question_evidence")
+            .upsert(rows, on_conflict="question_id,work_id,evidence_role")
+            .execute()
+        )
+
+    def _upsert_question_lineage(
+        self,
+        *,
+        area_id: str,
+        parent_question_id: str,
+        child_question_id: str,
+        relation_type: str,
+        rationale: str | None = None,
+    ) -> None:
+        if not parent_question_id or not child_question_id:
+            return
+        if parent_question_id == child_question_id:
+            return
+        row = {
+            "area_id": area_id,
+            "parent_question_id": parent_question_id,
+            "child_question_id": child_question_id,
+            "relation_type": relation_type,
+            "rationale": rationale,
+        }
+        (
+            self.client.table("question_lineage")
+            .upsert(row, on_conflict="parent_question_id,child_question_id")
+            .execute()
+        )
+
+    def _list_question_evidence_for_question(
+        self,
+        area_id: str,
+        question_id: str,
+    ) -> list[dict[str, Any]]:
+        resp = (
+            self.client.table("question_evidence")
+            .select("*")
+            .eq("area_id", area_id)
+            .eq("question_id", question_id)
+            .execute()
+        )
+        return list(resp.data or [])
+
+    def _insert_question_row(
+        self,
+        *,
+        area_id: str,
+        question_text: str,
+        rationale: str | None,
+        status: str,
+        momentum_score: float,
+        extra_fields: dict[str, Any],
+        embed_fn: Callable[[str], list[float]] | None,
+    ) -> tuple[dict[str, Any], list[float] | None]:
+        payload: dict[str, Any] = {
+            "area_id": area_id,
+            "question_text": question_text,
+            "rationale": rationale,
+            "status": status,
+            "momentum_score": momentum_score,
+            **extra_fields,
+        }
+        vec = self._safe_embed(question_text, embed_fn)
+        if vec is not None:
+            payload["embedding"] = vec
+        resp = self.client.table("scientific_questions").insert(payload).execute()
+        row = (resp.data or [payload])[0]
+        return row, vec
+
+    def _distinct_valid_evidence_work_ids(
+        self,
+        links: list[EvidenceLinkOutput],
+        effective_work_id: str | None,
+        valid_work_ids: set[str] | None,
+    ) -> set[str]:
+        work_ids = {link.work_id for link in links if link.work_id}
+        if effective_work_id and (
+            valid_work_ids is None or effective_work_id in valid_work_ids
+        ):
+            work_ids.add(effective_work_id)
+        return work_ids
+
+    def _recompute_momentum_and_govern_cap(
+        self,
+        area_id: str,
+        *,
+        work_published_dates: dict[str, str | date | None] | None = None,
+        max_active_questions: int = _MAX_ACTIVE_QUESTIONS_DEFAULT,
+    ) -> list[dict[str, Any]]:
+        all_questions = self.list_area_questions(area_id)
+        active = [
+            q for q in all_questions if str(q.get("status") or "") in _ACTIVE_QUESTION_STATUSES
+        ]
+        if not active:
+            return []
+
+        pub_dates: dict[str, date] = {}
+        for wid, raw_dt in (work_published_dates or {}).items():
+            parsed = _parse_date(raw_dt)
+            if parsed is not None:
+                pub_dates[str(wid)] = parsed
+
+        evidence_by_q: dict[str, list[dict[str, Any]]] = {}
+        for ev in self.list_area_question_evidence(area_id):
+            qid = str(ev.get("question_id") or "")
+            if qid:
+                evidence_by_q.setdefault(qid, []).append(ev)
+
+        today = datetime.now(UTC).date()
+        scored: list[tuple[dict[str, Any], float]] = []
+        for q in active:
+            qid = str(q.get("id") or "")
+            if not qid:
+                continue
+            new_score = _compute_momentum_score(
+                q,
+                evidence_by_q.get(qid, []),
+                pub_dates,
+                today,
+            )
+            scored.append((q, new_score))
+            if abs(float(q.get("momentum_score") or 0.0) - new_score) > 1e-6:
+                (
+                    self.client.table("scientific_questions")
+                    .update({"momentum_score": new_score})
+                    .eq("id", qid)
+                    .eq("area_id", area_id)
+                    .execute()
+                )
+                q["momentum_score"] = new_score
+
+        archived: list[dict[str, Any]] = []
+        if len(scored) > max_active_questions:
+            overflow = len(scored) - max_active_questions
+            unpinned = [
+                (q, score) for q, score in scored if not bool(q.get("is_pinned"))
+            ]
+            unpinned.sort(
+                key=lambda pair: (
+                    pair[1],
+                    str(pair[0].get("created_at") or ""),
+                    str(pair[0].get("id") or ""),
+                )
+            )
+            for q, score in unpinned[:overflow]:
+                qid = str(q["id"])
+                (
+                    self.client.table("scientific_questions")
+                    .update({"status": "archived"})
+                    .eq("id", qid)
+                    .eq("area_id", area_id)
+                    .execute()
+                )
+                q["status"] = "archived"
+                self._record_question_event(
+                    question_id=qid,
+                    area_id=area_id,
+                    work_id=None,
+                    event_type="archived",
+                    summary=(
+                        f"Auto-archived to enforce portfolio cap of {max_active_questions} "
+                        f"active questions (momentum_score={score:.3f})."
+                    ),
+                    previous_text=q.get("question_text"),
+                    new_text=q.get("question_text"),
+                )
+                archived.append(q)
+        return archived
+
     def apply_question_mutations(
         self,
         area_id: str,
@@ -932,10 +1385,19 @@ class SkimRepository:
         embed_fn: Callable[[str], list[float]] | None = None,
         *,
         valid_work_ids: set[str] | None = None,
+        work_published_dates: dict[str, str | date | None] | None = None,
+        work_embeddings: dict[str, list[float]] | None = None,
+        max_active_questions: int = _MAX_ACTIVE_QUESTIONS_DEFAULT,
     ) -> list[dict[str, Any]]:
-        """Apply atomic question mutations and append audit entries to question_events."""
+        """Apply validated DAG question mutations, recompute momentum, and enforce active cap."""
+        muts = list(mutations or [])
+        if not muts:
+            return []
+
+        require_two_works = valid_work_ids is not None and len(valid_work_ids) >= 2
         updated_questions: list[dict[str, Any]] = []
-        for mut in mutations or []:
+
+        for mut in muts:
             action = mut.action
             raw_supporting = (
                 mut.supporting_work_id.strip()
@@ -948,30 +1410,396 @@ class SkimRepository:
                 and (valid_work_ids is None or raw_supporting in valid_work_ids)
                 else work_id
             )
+            if effective_work_id is not None and (
+                valid_work_ids is not None and effective_work_id not in valid_work_ids
+            ):
+                effective_work_id = None
+
+            valid_links = _filter_evidence_links(mut.evidence_links, valid_work_ids)
+            if (
+                effective_work_id
+                and mut.summary.strip()
+                and not any(link.work_id == effective_work_id for link in valid_links)
+            ):
+                default_role = (
+                    "resolves"
+                    if action == "resolve"
+                    else (
+                        "partially_addresses"
+                        if action == "partially_address"
+                        else ("motivates" if action == "create" else "supports")
+                    )
+                )
+                valid_links.append(
+                    EvidenceLinkOutput(
+                        work_id=effective_work_id,
+                        evidence_role=default_role,
+                        polarity="supporting",
+                        confidence=0.8,
+                        finding_note=mut.summary.strip(),
+                    )
+                )
 
             if action == "create":
-                payload: dict[str, Any] = {
-                    "area_id": area_id,
-                    "question_text": mut.question_text,
-                    "rationale": mut.rationale,
-                    "status": "open",
-                    "momentum_score": 1.0,
-                }
-                vec = self._safe_embed(mut.question_text, embed_fn)
-                if vec is not None:
-                    payload["embedding"] = vec
-                resp = self.client.table("scientific_questions").insert(payload).execute()
-                row = (resp.data or [payload])[0]
+                distinct_wids = self._distinct_valid_evidence_work_ids(
+                    valid_links, effective_work_id, valid_work_ids
+                )
+                if require_two_works and len(distinct_wids) < 2:
+                    logger.warning(
+                        "Skipping create mutation %r in area %s: requires >=2 distinct valid "
+                        "work_ids (got %d).",
+                        mut.question_text,
+                        area_id,
+                        len(distinct_wids),
+                    )
+                    continue
+                extra = _extract_v2_fields(mut)
+                row, _ = self._insert_question_row(
+                    area_id=area_id,
+                    question_text=mut.question_text,
+                    rationale=mut.rationale,
+                    status="open",
+                    momentum_score=1.0,
+                    extra_fields=extra,
+                    embed_fn=embed_fn,
+                )
                 if row.get("id"):
+                    self._upsert_question_evidence(
+                        question_id=row["id"], area_id=area_id, links=valid_links
+                    )
                     self._record_question_event(
                         question_id=row["id"],
                         area_id=area_id,
                         work_id=effective_work_id,
                         event_type="created",
-                        summary=mut.summary,
+                        summary=mut.summary or mut.question_text,
                         new_text=mut.question_text,
                     )
                 updated_questions.append(row)
+                continue
+
+            if action == "bridge":
+                parent_ids = list(
+                    dict.fromkeys(
+                        str(pid).strip() for pid in mut.parent_question_ids if str(pid).strip()
+                    )
+                )
+                if len(parent_ids) < 2:
+                    logger.warning(
+                        "Skipping bridge mutation in area %s: requires 2 active parents.",
+                        area_id,
+                    )
+                    continue
+                if not _is_valid_bridge_recipe(mut.bridge_recipe):
+                    logger.warning(
+                        "Skipping bridge mutation in area %s: missing/empty bridge_recipe.",
+                        area_id,
+                    )
+                    continue
+                parents = [self._get_question(area_id, pid) for pid in parent_ids[:2]]
+                if any(
+                    p is None or str(p.get("status") or "") not in _ACTIVE_QUESTION_STATUSES
+                    for p in parents
+                ):
+                    logger.warning(
+                        "Skipping bridge mutation in area %s: parents must both exist and be "
+                        "active.",
+                        area_id,
+                    )
+                    continue
+                distinct_wids = self._distinct_valid_evidence_work_ids(
+                    valid_links, effective_work_id, valid_work_ids
+                )
+                if require_two_works and len(distinct_wids) < 2:
+                    logger.warning(
+                        "Skipping bridge mutation in area %s: requires >=2 distinct valid "
+                        "work_ids (got %d).",
+                        area_id,
+                        len(distinct_wids),
+                    )
+                    continue
+                extra = _extract_v2_fields(mut)
+                extra["archetype"] = "pareto_bridge"
+                extra["tier_profile"] = "t1_t2_bridge"
+                extra["bridge_recipe"] = (
+                    mut.bridge_recipe.model_dump() if mut.bridge_recipe else None
+                )
+                row, _ = self._insert_question_row(
+                    area_id=area_id,
+                    question_text=mut.question_text,
+                    rationale=mut.rationale,
+                    status="open",
+                    momentum_score=1.0,
+                    extra_fields=extra,
+                    embed_fn=embed_fn,
+                )
+                child_id = row.get("id")
+                if child_id:
+                    for p in parents:
+                        assert p is not None
+                        self._upsert_question_lineage(
+                            area_id=area_id,
+                            parent_question_id=str(p["id"]),
+                            child_question_id=str(child_id),
+                            relation_type="bridged_into",
+                            rationale=mut.summary or mut.rationale,
+                        )
+                    self._upsert_question_evidence(
+                        question_id=str(child_id), area_id=area_id, links=valid_links
+                    )
+                    self._record_question_event(
+                        question_id=str(child_id),
+                        area_id=area_id,
+                        work_id=effective_work_id,
+                        event_type="bridged",
+                        summary=mut.summary or f"Bridged {parent_ids[0]} and {parent_ids[1]}.",
+                        new_text=mut.question_text,
+                    )
+                updated_questions.append(row)
+                continue
+
+            if action == "split":
+                if not mut.question_id or len(mut.children) < 2:
+                    logger.warning(
+                        "Skipping split mutation in area %s: requires parent question_id "
+                        "and >=2 children.",
+                        area_id,
+                    )
+                    continue
+                parent = self._get_question(area_id, mut.question_id)
+                if parent is None:
+                    logger.warning(
+                        "Skipping split mutation in area %s: parent %s not found.",
+                        area_id,
+                        mut.question_id,
+                    )
+                    continue
+                parent_id = str(parent["id"])
+                parent_evidence = self._list_question_evidence_for_question(area_id, parent_id)
+                (
+                    self.client.table("scientific_questions")
+                    .update({"status": "split"})
+                    .eq("id", parent_id)
+                    .eq("area_id", area_id)
+                    .execute()
+                )
+                parent["status"] = "split"
+                child_rows: list[dict[str, Any]] = []
+                child_vecs: list[list[float] | None] = []
+                assigned_work_ids: set[str] = set()
+                for spec in mut.children:
+                    child_extra = _extract_v2_fields(spec)
+                    child_links = _filter_evidence_links(spec.evidence_links, valid_work_ids)
+                    child_row, child_vec = self._insert_question_row(
+                        area_id=area_id,
+                        question_text=spec.question_text,
+                        rationale=spec.rationale or mut.rationale,
+                        status="open",
+                        momentum_score=1.0,
+                        extra_fields=child_extra,
+                        embed_fn=embed_fn,
+                    )
+                    if child_vec is None:
+                        child_vec = parse_vector(child_row.get("embedding"))
+                    child_rows.append(child_row)
+                    child_vecs.append(child_vec)
+                    cid = child_row.get("id")
+                    if cid:
+                        self._upsert_question_lineage(
+                            area_id=area_id,
+                            parent_question_id=parent_id,
+                            child_question_id=str(cid),
+                            relation_type="split_into",
+                            rationale=mut.summary or spec.rationale,
+                        )
+                        self._upsert_question_evidence(
+                            question_id=str(cid), area_id=area_id, links=child_links
+                        )
+                        for link in child_links:
+                            assigned_work_ids.add(link.work_id)
+                        self._record_question_event(
+                            question_id=str(cid),
+                            area_id=area_id,
+                            work_id=None,
+                            event_type="created",
+                            summary=mut.summary or f"Split from {parent_id}.",
+                            previous_text=parent.get("question_text"),
+                            new_text=spec.question_text,
+                        )
+                    updated_questions.append(child_row)
+
+                # Losslessly attach any orphaned parent evidence to closest-embedding child.
+                explicit_assigned_work_ids = set(assigned_work_ids)
+                orphan_child_by_work: dict[str, int] = {}
+                for pev in parent_evidence:
+                    pwid = str(pev.get("work_id") or "").strip()
+                    if not pwid or pwid in explicit_assigned_work_ids or not child_rows:
+                        continue
+                    if pwid in orphan_child_by_work:
+                        best_idx = orphan_child_by_work[pwid]
+                    else:
+                        best_idx = 0
+                        ev_vec = (work_embeddings or {}).get(pwid)
+                        if ev_vec is None and pev.get("finding_note"):
+                            ev_vec = self._safe_embed(str(pev["finding_note"]), embed_fn)
+                        if ev_vec is not None:
+                            best_sim = -1.0
+                            for idx, cvec in enumerate(child_vecs):
+                                sim = _cosine_similarity(ev_vec, cvec)
+                                if sim > best_sim:
+                                    best_sim = sim
+                                    best_idx = idx
+                        orphan_child_by_work[pwid] = best_idx
+                    target_child_id = child_rows[best_idx].get("id")
+                    if target_child_id:
+                        self._upsert_question_evidence(
+                            question_id=str(target_child_id),
+                            area_id=area_id,
+                            links=[
+                                EvidenceLinkOutput(
+                                    work_id=pwid,
+                                    evidence_role=pev.get("evidence_role") or "supports",
+                                    polarity=pev.get("polarity") or "supporting",
+                                    confidence=_clamp_score(float(pev.get("confidence") or 0.8)),
+                                    finding_note=str(
+                                        pev.get("finding_note") or "Inherited from split parent."
+                                    ),
+                                )
+                            ],
+                        )
+                        assigned_work_ids.add(pwid)
+
+                self._record_question_event(
+                    question_id=parent_id,
+                    area_id=area_id,
+                    work_id=effective_work_id,
+                    event_type="split",
+                    summary=mut.summary or f"Split into {len(child_rows)} sub-questions.",
+                    previous_text=parent.get("question_text"),
+                    new_text=parent.get("question_text"),
+                )
+                updated_questions.append(parent)
+                continue
+
+            if action == "merge":
+                raw_sources = list(mut.source_question_ids)
+                if not raw_sources:
+                    raw_sources = [
+                        *( [mut.question_id] if mut.question_id else [] ),
+                        *mut.parent_question_ids,
+                    ]
+                source_ids = list(
+                    dict.fromkeys(str(sid).strip() for sid in raw_sources if str(sid).strip())
+                )
+                if len(source_ids) < 2:
+                    logger.warning(
+                        "Skipping merge mutation in area %s: requires >=2 source_question_ids.",
+                        area_id,
+                    )
+                    continue
+                source_rows: list[dict[str, Any]] = []
+                for sid in source_ids:
+                    row = self._get_question(area_id, sid)
+                    if row is not None:
+                        source_rows.append(row)
+                if len(source_rows) < 2:
+                    logger.warning(
+                        "Skipping merge mutation in area %s: fewer than 2 valid source questions.",
+                        area_id,
+                    )
+                    continue
+                survivor = _select_merge_survivor(source_rows)
+                if survivor is None:
+                    logger.warning(
+                        "Blocking merge mutation in area %s: 2+ source questions are pinned.",
+                        area_id,
+                    )
+                    continue
+                survivor_id = str(survivor["id"])
+                absorbed_rows = [r for r in source_rows if str(r["id"]) != survivor_id]
+                prev_survivor_text = survivor.get("question_text")
+                survivor_updates: dict[str, Any] = _extract_v2_fields(mut)
+                if mut.question_text.strip():
+                    survivor_updates["question_text"] = mut.question_text.strip()
+                    vec = self._safe_embed(mut.question_text.strip(), embed_fn)
+                    if vec is not None:
+                        survivor_updates["embedding"] = vec
+                if mut.rationale:
+                    survivor_updates["rationale"] = mut.rationale
+                if survivor_updates:
+                    resp = (
+                        self.client.table("scientific_questions")
+                        .update(survivor_updates)
+                        .eq("id", survivor_id)
+                        .eq("area_id", area_id)
+                        .execute()
+                    )
+                    updated_surv = (resp.data or [None])[0]
+                    survivor = (
+                        updated_surv
+                        if updated_surv is not None
+                        else {**survivor, **survivor_updates}
+                    )
+
+                # Seed absorbed historical evidence first so fresh mutation links win on refresh.
+                merged_links: list[EvidenceLinkOutput] = []
+                for abs_row in absorbed_rows:
+                    abs_id = str(abs_row["id"])
+                    for ev in self._list_question_evidence_for_question(area_id, abs_id):
+                        ev_wid = str(ev.get("work_id") or "").strip()
+                        if not ev_wid:
+                            continue
+                        merged_links.append(
+                            EvidenceLinkOutput(
+                                work_id=ev_wid,
+                                evidence_role=ev.get("evidence_role") or "supports",
+                                polarity=ev.get("polarity") or "supporting",
+                                confidence=_clamp_score(float(ev.get("confidence") or 0.8)),
+                                finding_note=str(
+                                    ev.get("finding_note") or "Merged from absorbed question."
+                                ),
+                            )
+                        )
+                    (
+                        self.client.table("scientific_questions")
+                        .update({"status": "merged"})
+                        .eq("id", abs_id)
+                        .eq("area_id", area_id)
+                        .execute()
+                    )
+                    abs_row["status"] = "merged"
+                    self._upsert_question_lineage(
+                        area_id=area_id,
+                        parent_question_id=abs_id,
+                        child_question_id=survivor_id,
+                        relation_type="merged_into",
+                        rationale=mut.summary or f"Merged into {survivor_id}.",
+                    )
+                    self._record_question_event(
+                        question_id=abs_id,
+                        area_id=area_id,
+                        work_id=effective_work_id,
+                        event_type="merged",
+                        summary=mut.summary or f"Merged into {survivor_id}.",
+                        previous_text=abs_row.get("question_text"),
+                        new_text=survivor.get("question_text"),
+                    )
+
+                merged_links.extend(valid_links)
+                self._upsert_question_evidence(
+                    question_id=survivor_id, area_id=area_id, links=merged_links
+                )
+                self._record_question_event(
+                    question_id=survivor_id,
+                    area_id=area_id,
+                    work_id=effective_work_id,
+                    event_type="merged",
+                    summary=mut.summary
+                    or f"Absorbed {', '.join(str(r['id']) for r in absorbed_rows)}.",
+                    previous_text=prev_survivor_text,
+                    new_text=survivor.get("question_text"),
+                )
+                updated_questions.append(survivor)
                 continue
 
             if action == "branch":
@@ -980,29 +1808,54 @@ class SkimRepository:
                     if mut.question_id
                     else None
                 )
-                payload = {
-                    "area_id": area_id,
-                    "question_text": mut.question_text,
-                    "rationale": mut.rationale,
-                    "status": "open",
-                    "momentum_score": 1.0,
-                }
-                vec = self._safe_embed(mut.question_text, embed_fn)
-                if vec is not None:
-                    payload["embedding"] = vec
-                resp = self.client.table("scientific_questions").insert(payload).execute()
-                row = (resp.data or [payload])[0]
-                if row.get("id"):
-                    self._record_question_event(
-                        question_id=row["id"],
+                branch_specs: list[tuple[str, str | None, dict[str, Any], list[EvidenceLinkOutput]]]
+                if mut.children:
+                    branch_specs = [
+                        (
+                            spec.question_text,
+                            spec.rationale or mut.rationale,
+                            _extract_v2_fields(spec),
+                            _filter_evidence_links(spec.evidence_links, valid_work_ids),
+                        )
+                        for spec in mut.children
+                    ]
+                else:
+                    branch_specs = [
+                        (mut.question_text, mut.rationale, _extract_v2_fields(mut), valid_links)
+                    ]
+                for b_text, b_rat, b_extra, b_links in branch_specs:
+                    row, _ = self._insert_question_row(
                         area_id=area_id,
-                        work_id=effective_work_id,
-                        event_type="branched",
-                        summary=mut.summary,
-                        previous_text=parent.get("question_text") if parent else None,
-                        new_text=mut.question_text,
+                        question_text=b_text,
+                        rationale=b_rat,
+                        status="open",
+                        momentum_score=1.0,
+                        extra_fields=b_extra,
+                        embed_fn=embed_fn,
                     )
-                updated_questions.append(row)
+                    cid = row.get("id")
+                    if cid:
+                        if parent and parent.get("id"):
+                            self._upsert_question_lineage(
+                                area_id=area_id,
+                                parent_question_id=str(parent["id"]),
+                                child_question_id=str(cid),
+                                relation_type="branched_into",
+                                rationale=mut.summary or b_rat,
+                            )
+                        self._upsert_question_evidence(
+                            question_id=str(cid), area_id=area_id, links=b_links
+                        )
+                        self._record_question_event(
+                            question_id=str(cid),
+                            area_id=area_id,
+                            work_id=effective_work_id,
+                            event_type="branched",
+                            summary=mut.summary or b_text,
+                            previous_text=parent.get("question_text") if parent else None,
+                            new_text=b_text,
+                        )
+                    updated_questions.append(row)
                 continue
 
             existing = (
@@ -1010,29 +1863,78 @@ class SkimRepository:
                 if mut.question_id
                 else None
             )
+            if action == "archive":
+                if existing is None:
+                    logger.warning(
+                        "Skipping archive mutation in area %s: question %s not found.",
+                        area_id,
+                        mut.question_id,
+                    )
+                    continue
+                if bool(existing.get("is_pinned")):
+                    logger.warning(
+                        "Blocking archive mutation on pinned question %s in area %s.",
+                        existing["id"],
+                        area_id,
+                    )
+                    continue
+                resp = (
+                    self.client.table("scientific_questions")
+                    .update({"status": "archived"})
+                    .eq("id", existing["id"])
+                    .eq("area_id", area_id)
+                    .execute()
+                )
+                row = (resp.data or [None])[0]
+                result_row = row if row is not None else {**existing, "status": "archived"}
+                self._record_question_event(
+                    question_id=existing["id"],
+                    area_id=area_id,
+                    work_id=effective_work_id,
+                    event_type="archived",
+                    summary=mut.summary or "Archived question.",
+                    previous_text=existing.get("question_text"),
+                    new_text=existing.get("question_text"),
+                )
+                updated_questions.append(result_row)
+                continue
+
             if existing is None:
                 # Gracefully create if model referenced an unknown question_id
-                payload = {
-                    "area_id": area_id,
-                    "question_text": mut.question_text,
-                    "rationale": mut.rationale,
-                    "status": "partially_addressed"
+                distinct_wids = self._distinct_valid_evidence_work_ids(
+                    valid_links, effective_work_id, valid_work_ids
+                )
+                if require_two_works and len(distinct_wids) < 2:
+                    logger.warning(
+                        "Skipping fallback create for unknown question_id %s in area %s: "
+                        "requires >=2 distinct valid work_ids (got %d).",
+                        mut.question_id,
+                        area_id,
+                        len(distinct_wids),
+                    )
+                    continue
+                extra = _extract_v2_fields(mut)
+                row, _ = self._insert_question_row(
+                    area_id=area_id,
+                    question_text=mut.question_text,
+                    rationale=mut.rationale,
+                    status="partially_addressed"
                     if action == "partially_address"
                     else ("resolved" if action == "resolve" else "open"),
-                    "momentum_score": 1.0,
-                }
-                vec = self._safe_embed(mut.question_text, embed_fn)
-                if vec is not None:
-                    payload["embedding"] = vec
-                resp = self.client.table("scientific_questions").insert(payload).execute()
-                row = (resp.data or [payload])[0]
+                    momentum_score=1.0,
+                    extra_fields=extra,
+                    embed_fn=embed_fn,
+                )
                 if row.get("id"):
+                    self._upsert_question_evidence(
+                        question_id=row["id"], area_id=area_id, links=valid_links
+                    )
                     self._record_question_event(
                         question_id=row["id"],
                         area_id=area_id,
                         work_id=effective_work_id,
                         event_type="created",
-                        summary=mut.summary,
+                        summary=mut.summary or mut.question_text,
                         new_text=mut.question_text,
                     )
                 updated_questions.append(row)
@@ -1040,37 +1942,31 @@ class SkimRepository:
 
             prev_text = existing.get("question_text")
             current_momentum = float(existing.get("momentum_score") or 0.0)
-            updates: dict[str, Any] = {}
+            updates: dict[str, Any] = _extract_v2_fields(mut)
             event_type = "evidence_added"
 
             if action == "refine":
-                updates = {
-                    "question_text": mut.question_text,
-                    "rationale": mut.rationale or existing.get("rationale"),
-                    "momentum_score": current_momentum + 1.0,
-                }
-                vec = self._safe_embed(mut.question_text, embed_fn)
-                if vec is not None:
-                    updates["embedding"] = vec
+                if mut.question_text.strip():
+                    updates["question_text"] = mut.question_text.strip()
+                    vec = self._safe_embed(mut.question_text.strip(), embed_fn)
+                    if vec is not None:
+                        updates["embedding"] = vec
+                if mut.rationale:
+                    updates["rationale"] = mut.rationale
+                updates["momentum_score"] = current_momentum + 1.0
                 event_type = "refined"
             elif action == "add_evidence":
-                updates = {
-                    "momentum_score": current_momentum + 1.0,
-                }
+                updates["momentum_score"] = current_momentum + 1.0
                 if existing.get("status") == "open":
                     updates["status"] = "active"
                 event_type = "evidence_added"
             elif action == "partially_address":
-                updates = {
-                    "status": "partially_addressed",
-                    "momentum_score": current_momentum + 1.0,
-                }
+                updates["status"] = "partially_addressed"
+                updates["momentum_score"] = current_momentum + 1.0
                 event_type = "partially_addressed"
             elif action == "resolve":
-                updates = {
-                    "status": "resolved",
-                    "momentum_score": current_momentum + 0.5,
-                }
+                updates["status"] = "resolved"
+                updates["momentum_score"] = current_momentum + 0.5
                 event_type = "resolved"
 
             resp = (
@@ -1082,6 +1978,9 @@ class SkimRepository:
             )
             row = (resp.data or [None])[0]
             result_row = row if row is not None else {**existing, **updates}
+            self._upsert_question_evidence(
+                question_id=existing["id"], area_id=area_id, links=valid_links
+            )
             self._record_question_event(
                 question_id=existing["id"],
                 area_id=area_id,
@@ -1093,6 +1992,11 @@ class SkimRepository:
             )
             updated_questions.append(result_row)
 
+        self._recompute_momentum_and_govern_cap(
+            area_id,
+            work_published_dates=work_published_dates,
+            max_active_questions=max_active_questions,
+        )
         return updated_questions
 
     def upload_fulltext(self, storage_path: str, content: bytes, content_type: str) -> str:

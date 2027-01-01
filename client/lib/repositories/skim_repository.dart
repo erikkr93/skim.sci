@@ -9,6 +9,10 @@ import '../models/skim_models.dart';
 /// Column projections that omit 768-dim pgvector blobs to keep client payloads small.
 const String _areaColumns =
     'id, user_id, name, description, query_config, scan_enabled, '
+    'last_scanned_at, last_synthesized_at, created_at, updated_at';
+
+const String _areaColumnsV1 =
+    'id, user_id, name, description, query_config, scan_enabled, '
     'last_scanned_at, created_at, updated_at';
 
 const String _workColumns =
@@ -17,6 +21,13 @@ const String _workColumns =
     'fulltext_storage_path, metadata, created_at, updated_at';
 
 const String _questionColumns =
+    'id, area_id, question_text, rationale, status, momentum_score, '
+    'archetype, tier_profile, impact_score, impact_rationale, '
+    'feasibility_score, feasibility_rationale, unlock_summary, first_wedge, '
+    'bridge_recipe, is_pinned, researcher_note, boundary_reason, '
+    'created_at, updated_at';
+
+const String _questionColumnsV1 =
     'id, area_id, question_text, rationale, status, momentum_score, '
     'created_at, updated_at';
 
@@ -51,14 +62,42 @@ class SkimRepository {
 
   Future<void> signOut() => _client.auth.signOut();
 
+  bool _isMissingSchemaError(Object error) {
+    if (error is PostgrestException) {
+      final code = error.code ?? '';
+      if (code == '42703' ||
+          code == '42P01' ||
+          code == 'PGRST204' ||
+          code == 'PGRST205') {
+        return true;
+      }
+      final msg = error.message.toLowerCase();
+      return msg.contains('does not exist') || msg.contains('could not find');
+    }
+    final msg = error.toString().toLowerCase();
+    return msg.contains('42703') ||
+        msg.contains('42p01') ||
+        msg.contains('pgrst204') ||
+        msg.contains('pgrst205');
+  }
+
   // --- Scientific Areas ---
 
   Future<List<ScientificArea>> listAreas() async {
-    final rows = await _client
-        .from('scientific_areas')
-        .select(_areaColumns)
-        .order('created_at', ascending: true);
-    return rows.map(ScientificArea.fromJson).toList();
+    try {
+      final rows = await _client
+          .from('scientific_areas')
+          .select(_areaColumns)
+          .order('created_at', ascending: true);
+      return rows.map(ScientificArea.fromJson).toList();
+    } catch (e) {
+      if (!_isMissingSchemaError(e)) rethrow;
+      final rows = await _client
+          .from('scientific_areas')
+          .select(_areaColumnsV1)
+          .order('created_at', ascending: true);
+      return rows.map(ScientificArea.fromJson).toList();
+    }
   }
 
   Future<ScientificArea> createArea({
@@ -71,18 +110,29 @@ class SkimRepository {
     if (user == null) {
       throw const AuthException('You must be signed in to create an area.');
     }
-    final row = await _client
-        .from('scientific_areas')
-        .insert(<String, dynamic>{
-          'user_id': user.id,
-          'name': name.trim(),
-          'description': description.trim(),
-          'query_config': queryConfig,
-          'scan_enabled': scanEnabled,
-        })
-        .select(_areaColumns)
-        .single();
-    return ScientificArea.fromJson(row);
+    final payload = <String, dynamic>{
+      'user_id': user.id,
+      'name': name.trim(),
+      'description': description.trim(),
+      'query_config': queryConfig,
+      'scan_enabled': scanEnabled,
+    };
+    try {
+      final row = await _client
+          .from('scientific_areas')
+          .insert(payload)
+          .select(_areaColumns)
+          .single();
+      return ScientificArea.fromJson(row);
+    } catch (e) {
+      if (!_isMissingSchemaError(e)) rethrow;
+      final row = await _client
+          .from('scientific_areas')
+          .insert(payload)
+          .select(_areaColumnsV1)
+          .single();
+      return ScientificArea.fromJson(row);
+    }
   }
 
   Future<ScientificArea> updateArea({
@@ -92,18 +142,59 @@ class SkimRepository {
     required Map<String, dynamic> queryConfig,
     required bool scanEnabled,
   }) async {
-    final row = await _client
-        .from('scientific_areas')
-        .update(<String, dynamic>{
-          'name': name.trim(),
-          'description': description.trim(),
-          'query_config': queryConfig,
-          'scan_enabled': scanEnabled,
-        })
-        .eq('id', areaId)
-        .select(_areaColumns)
-        .single();
-    return ScientificArea.fromJson(row);
+    final payload = <String, dynamic>{
+      'name': name.trim(),
+      'description': description.trim(),
+      'query_config': queryConfig,
+      'scan_enabled': scanEnabled,
+    };
+    try {
+      final row = await _client
+          .from('scientific_areas')
+          .update(payload)
+          .eq('id', areaId)
+          .select(_areaColumns)
+          .single();
+      return ScientificArea.fromJson(row);
+    } catch (e) {
+      if (!_isMissingSchemaError(e)) rethrow;
+      final row = await _client
+          .from('scientific_areas')
+          .update(payload)
+          .eq('id', areaId)
+          .select(_areaColumnsV1)
+          .single();
+      return ScientificArea.fromJson(row);
+    }
+  }
+
+  Future<ScientificArea> updateAreaFrontierConfig({
+    required ScientificArea area,
+    QuestionHorizon? horizon,
+    List<String>? frontierConstraints,
+  }) async {
+    final nextConfig = Map<String, dynamic>.from(area.queryConfig);
+    if (horizon != null) {
+      nextConfig['question_horizon'] = horizon.value;
+    }
+    if (frontierConstraints != null) {
+      final cleaned = frontierConstraints
+          .map((String s) => s.trim())
+          .where((String s) => s.isNotEmpty)
+          .toList();
+      if (cleaned.isEmpty) {
+        nextConfig.remove('frontier_constraints');
+      } else {
+        nextConfig['frontier_constraints'] = cleaned;
+      }
+    }
+    return updateArea(
+      areaId: area.id,
+      name: area.name,
+      description: area.description,
+      queryConfig: nextConfig,
+      scanEnabled: area.scanEnabled,
+    );
   }
 
   Future<void> toggleAreaScanEnabled({
@@ -559,33 +650,604 @@ class SkimRepository {
     );
   }
 
-  // --- Living Scientific Questions ---
+  // --- Living Scientific Questions & Frontier DAG ---
+
+  Future<List<Map<String, dynamic>>> _fetchQuestionRowsWithFallback(
+    String areaId,
+  ) async {
+    try {
+      return await _client
+          .from('scientific_questions')
+          .select(_questionColumns)
+          .eq('area_id', areaId)
+          .order('momentum_score', ascending: false)
+          .order('updated_at', ascending: false);
+    } catch (e) {
+      if (!_isMissingSchemaError(e)) rethrow;
+      return await _client
+          .from('scientific_questions')
+          .select(_questionColumnsV1)
+          .eq('area_id', areaId)
+          .order('momentum_score', ascending: false)
+          .order('updated_at', ascending: false);
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> _fetchOptionalTableRows(
+    Future<List<Map<String, dynamic>>> Function() loader,
+  ) async {
+    try {
+      return await loader();
+    } catch (e) {
+      if (_isMissingSchemaError(e)) {
+        return const <Map<String, dynamic>>[];
+      }
+      rethrow;
+    }
+  }
 
   Future<List<ScientificQuestion>> listQuestions(String areaId) async {
-    final questionRows = await _client
-        .from('scientific_questions')
-        .select(_questionColumns)
-        .eq('area_id', areaId)
-        .order('momentum_score', ascending: false)
-        .order('updated_at', ascending: false);
+    final results = await Future.wait<List<Map<String, dynamic>>>(
+      <Future<List<Map<String, dynamic>>>>[
+        _fetchQuestionRowsWithFallback(areaId),
+        _fetchOptionalTableRows(
+          () => _client
+              .from('question_evidence')
+              .select('*, works($_workColumns)')
+              .eq('area_id', areaId),
+        ),
+        _fetchOptionalTableRows(
+          () => _client
+              .from('question_lineage')
+              .select()
+              .eq('area_id', areaId)
+              .order('created_at', ascending: true),
+        ),
+        _client
+            .from('question_events')
+            .select()
+            .eq('area_id', areaId)
+            .order('created_at', ascending: false),
+        _client
+            .from('area_candidates')
+            .select('work_id, priority, is_seed, decision, decided_at')
+            .eq('area_id', areaId),
+      ],
+    );
 
-    final eventRows = await _client
-        .from('question_events')
-        .select()
-        .eq('area_id', areaId)
-        .order('created_at', ascending: false);
+    final questionRows = results[0];
+    final evidenceRows = results[1];
+    final lineageRows = results[2];
+    final eventRows = results[3];
+    final candidateRows = results[4];
+
+    final candidateMetaByWork = <String, ({DateTime? decidedAt, CorpusTier tier})>{};
+    for (final row in candidateRows) {
+      final workId = row['work_id']?.toString().trim() ?? '';
+      if (workId.isEmpty) continue;
+      final isSeed = row['is_seed'] is bool ? row['is_seed'] as bool : false;
+      final rawPriority = row['priority'];
+      final priority = rawPriority is int
+          ? rawPriority
+          : (rawPriority is num ? rawPriority.toInt() : (isSeed ? 1 : 2));
+      final decision = CandidateDecision.fromString(
+        row['decision']?.toString(),
+      );
+      final tier = decision == CandidateDecision.excluded
+          ? CorpusTier.negativeBoundary
+          : CorpusTier.fromPriority(priority, isSeed: isSeed);
+      final rawDecided = row['decided_at']?.toString();
+      final decidedAt = (rawDecided != null && rawDecided.trim().isNotEmpty)
+          ? DateTime.tryParse(rawDecided.trim())
+          : null;
+      candidateMetaByWork[workId] = (decidedAt: decidedAt, tier: tier);
+    }
+
+    final evidenceByQuestion = <String, List<QuestionEvidenceItem>>{};
+    for (final row in evidenceRows) {
+      var item = QuestionEvidenceItem.fromJson(row);
+      final meta = candidateMetaByWork[item.workId];
+      if (meta != null) {
+        item = item.copyWith(
+          candidateDecidedAt: meta.decidedAt,
+          corpusTier: meta.tier,
+        );
+      }
+      evidenceByQuestion
+          .putIfAbsent(item.questionId, () => <QuestionEvidenceItem>[])
+          .add(item);
+    }
+    for (final list in evidenceByQuestion.values) {
+      list.sort((QuestionEvidenceItem a, QuestionEvidenceItem b) {
+        final aDate = (a.workPublishedAt ?? a.createdAt).toUtc();
+        final bDate = (b.workPublishedAt ?? b.createdAt).toUtc();
+        final cmp = aDate.compareTo(bDate);
+        if (cmp != 0) return cmp;
+        return a.createdAt.toUtc().compareTo(b.createdAt.toUtc());
+      });
+    }
+
+    final parentEdgesByChild = <String, List<QuestionLineageEdge>>{};
+    final childEdgesByParent = <String, List<QuestionLineageEdge>>{};
+    for (final row in lineageRows) {
+      final edge = QuestionLineageEdge.fromJson(row);
+      parentEdgesByChild
+          .putIfAbsent(edge.childQuestionId, () => <QuestionLineageEdge>[])
+          .add(edge);
+      childEdgesByParent
+          .putIfAbsent(edge.parentQuestionId, () => <QuestionLineageEdge>[])
+          .add(edge);
+    }
 
     final eventsByQuestion = <String, List<QuestionEvent>>{};
     for (final row in eventRows) {
       final event = QuestionEvent.fromJson(row);
-      eventsByQuestion.putIfAbsent(event.questionId, () => <QuestionEvent>[]);
-      eventsByQuestion[event.questionId]!.add(event);
+      eventsByQuestion
+          .putIfAbsent(event.questionId, () => <QuestionEvent>[])
+          .add(event);
     }
 
-    return questionRows.map((Map<String, dynamic> row) {
+    final questions = questionRows.map((Map<String, dynamic> row) {
       final q = ScientificQuestion.fromJson(row);
-      return q.copyWith(events: eventsByQuestion[q.id] ?? const <QuestionEvent>[]);
+      return q.copyWith(
+        evidence:
+            evidenceByQuestion[q.id] ?? const <QuestionEvidenceItem>[],
+        parentEdges:
+            parentEdgesByChild[q.id] ?? const <QuestionLineageEdge>[],
+        childEdges:
+            childEdgesByParent[q.id] ?? const <QuestionLineageEdge>[],
+        events: eventsByQuestion[q.id] ?? const <QuestionEvent>[],
+      );
     }).toList();
+
+    return ScientificQuestion.computeParetoHullFlags(questions);
+  }
+
+  Future<void> _recordQuestionEvent({
+    required String questionId,
+    required String areaId,
+    required QuestionEventType eventType,
+    required String summary,
+    String? workId,
+    String? previousText,
+    String? newText,
+  }) async {
+    await _client.from('question_events').insert(<String, dynamic>{
+      'question_id': questionId,
+      'area_id': areaId,
+      'event_type': eventType.value,
+      'summary': summary,
+      if (workId != null && workId.trim().isNotEmpty) 'work_id': workId.trim(),
+      if (previousText != null) 'previous_text': previousText,
+      if (newText != null) 'new_text': newText,
+    });
+  }
+
+  Future<void> toggleQuestionPin(
+    String questionId, {
+    required String areaId,
+    required bool isPinned,
+  }) async {
+    await _client
+        .from('scientific_questions')
+        .update(<String, dynamic>{
+          'is_pinned': isPinned,
+          'updated_at': DateTime.now().toUtc().toIso8601String(),
+        })
+        .eq('id', questionId);
+    await _recordQuestionEvent(
+      questionId: questionId,
+      areaId: areaId,
+      eventType:
+          isPinned ? QuestionEventType.pinned : QuestionEventType.unpinned,
+      summary: isPinned
+          ? 'Pinned by researcher as a priority frontier anchor.'
+          : 'Unpinned by researcher.',
+    );
+  }
+
+  Future<void> updateQuestionResearcherNote(
+    String questionId, {
+    required String areaId,
+    String? note,
+  }) async {
+    final trimmed = note?.trim();
+    final stored = (trimmed != null && trimmed.isNotEmpty) ? trimmed : null;
+    await _client
+        .from('scientific_questions')
+        .update(<String, dynamic>{
+          'researcher_note': stored,
+          'updated_at': DateTime.now().toUtc().toIso8601String(),
+        })
+        .eq('id', questionId);
+    await _recordQuestionEvent(
+      questionId: questionId,
+      areaId: areaId,
+      eventType: QuestionEventType.noteUpdated,
+      summary: stored != null
+          ? 'Researcher note updated.'
+          : 'Researcher note cleared.',
+      newText: stored,
+    );
+  }
+
+  Future<void> dismissQuestionWithBoundary(
+    String questionId, {
+    required String areaId,
+    required String boundaryReason,
+  }) async {
+    final trimmed = boundaryReason.trim();
+    final reasonText =
+        trimmed.isNotEmpty ? trimmed : 'Dismissed as out-of-scope boundary.';
+    await _client
+        .from('scientific_questions')
+        .update(<String, dynamic>{
+          'status': QuestionStatus.dismissed.value,
+          'boundary_reason': reasonText,
+          'is_pinned': false,
+          'updated_at': DateTime.now().toUtc().toIso8601String(),
+        })
+        .eq('id', questionId);
+    await _recordQuestionEvent(
+      questionId: questionId,
+      areaId: areaId,
+      eventType: QuestionEventType.dismissed,
+      summary: 'Dismissed with boundary rationale: $reasonText',
+      newText: reasonText,
+    );
+  }
+
+  Future<void> manualMergeQuestions({
+    required String areaId,
+    required String survivorId,
+    required List<String> absorbedIds,
+    String? mergedText,
+  }) async {
+    final cleanAbsorbed = <String>{
+      for (final raw in absorbedIds)
+        if (raw.trim().isNotEmpty && raw.trim() != survivorId.trim()) raw.trim(),
+    }.toList();
+    if (cleanAbsorbed.isEmpty) return;
+
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final trimmedMergedText = mergedText?.trim();
+    if (trimmedMergedText != null && trimmedMergedText.isNotEmpty) {
+      await _client
+          .from('scientific_questions')
+          .update(<String, dynamic>{
+            'question_text': trimmedMergedText,
+            'updated_at': nowIso,
+          })
+          .eq('id', survivorId);
+    } else {
+      await _client
+          .from('scientific_questions')
+          .update(<String, dynamic>{'updated_at': nowIso})
+          .eq('id', survivorId);
+    }
+
+    final absorbedEvidence = await _client
+        .from('question_evidence')
+        .select('work_id, evidence_role, polarity, confidence, finding_note')
+        .inFilter('question_id', cleanAbsorbed);
+
+    if (absorbedEvidence.isNotEmpty) {
+      final upsertRows = <Map<String, dynamic>>[
+        for (final row in absorbedEvidence)
+          <String, dynamic>{
+            'question_id': survivorId,
+            'area_id': areaId,
+            'work_id': row['work_id'],
+            'evidence_role': row['evidence_role'],
+            'polarity': row['polarity'] ?? EvidencePolarity.supporting.value,
+            'confidence': row['confidence'] ?? 0.8,
+            'finding_note': row['finding_note'] ?? 'Merged evidence link.',
+            'updated_at': nowIso,
+          },
+      ];
+      await _client.from('question_evidence').upsert(
+            upsertRows,
+            onConflict: 'question_id,work_id,evidence_role',
+          );
+    }
+
+    await _client
+        .from('scientific_questions')
+        .update(<String, dynamic>{
+          'status': QuestionStatus.merged.value,
+          'is_pinned': false,
+          'updated_at': nowIso,
+        })
+        .inFilter('id', cleanAbsorbed);
+
+    final lineageRows = <Map<String, dynamic>>[
+      for (final absId in cleanAbsorbed)
+        <String, dynamic>{
+          'area_id': areaId,
+          'parent_question_id': absId,
+          'child_question_id': survivorId,
+          'relation_type': LineageRelationType.mergedInto.value,
+          'rationale': 'Manual researcher merge.',
+        },
+    ];
+    await _client.from('question_lineage').upsert(
+          lineageRows,
+          onConflict: 'parent_question_id,child_question_id',
+        );
+
+    await _recordQuestionEvent(
+      questionId: survivorId,
+      areaId: areaId,
+      eventType: QuestionEventType.merged,
+      summary:
+          'Absorbed ${cleanAbsorbed.length} question(s) via manual merge.',
+      newText: (trimmedMergedText != null && trimmedMergedText.isNotEmpty)
+          ? trimmedMergedText
+          : null,
+    );
+    for (final absId in cleanAbsorbed) {
+      await _recordQuestionEvent(
+        questionId: absId,
+        areaId: areaId,
+        eventType: QuestionEventType.merged,
+        summary: 'Merged into survivor question $survivorId.',
+      );
+    }
+  }
+
+  Future<List<String>> manualSplitQuestion({
+    required String areaId,
+    required String parentId,
+    required List<({String text, List<String> workIds})> children,
+  }) async {
+    final validChildren = children
+        .where((({String text, List<String> workIds}) c) =>
+            c.text.trim().isNotEmpty)
+        .toList();
+    if (validChildren.length < 2) {
+      throw ArgumentError('Manual split requires at least 2 child questions.');
+    }
+
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final parentRow = await _client
+        .from('scientific_questions')
+        .select(
+          'rationale, archetype, tier_profile, impact_score, feasibility_score',
+        )
+        .eq('id', parentId)
+        .maybeSingle();
+
+    final parentEvidenceRows = await _client
+        .from('question_evidence')
+        .select('work_id, evidence_role, polarity, confidence, finding_note')
+        .eq('question_id', parentId);
+
+    final evidenceByWork = <String, List<Map<String, dynamic>>>{};
+    for (final row in parentEvidenceRows) {
+      final wid = row['work_id']?.toString() ?? '';
+      if (wid.isEmpty) continue;
+      evidenceByWork
+          .putIfAbsent(wid, () => <Map<String, dynamic>>[])
+          .add(row);
+    }
+
+    final childIds = <String>[];
+    for (final child in validChildren) {
+      final childText = child.text.trim();
+      final inserted = await _client
+          .from('scientific_questions')
+          .insert(<String, dynamic>{
+            'area_id': areaId,
+            'question_text': childText,
+            'status': QuestionStatus.open.value,
+            if (parentRow?['rationale'] != null)
+              'rationale': parentRow!['rationale'],
+            if (parentRow?['archetype'] != null)
+              'archetype': parentRow!['archetype'],
+            if (parentRow?['tier_profile'] != null)
+              'tier_profile': parentRow!['tier_profile'],
+            if (parentRow?['impact_score'] != null)
+              'impact_score': parentRow!['impact_score'],
+            if (parentRow?['feasibility_score'] != null)
+              'feasibility_score': parentRow!['feasibility_score'],
+            'updated_at': nowIso,
+          })
+          .select('id')
+          .single();
+      final childId = inserted['id'].toString();
+      childIds.add(childId);
+
+      await _client.from('question_lineage').upsert(
+        <String, dynamic>{
+          'area_id': areaId,
+          'parent_question_id': parentId,
+          'child_question_id': childId,
+          'relation_type': LineageRelationType.splitInto.value,
+          'rationale': 'Manual researcher split.',
+        },
+        onConflict: 'parent_question_id,child_question_id',
+      );
+
+      final childEvidenceRows = <Map<String, dynamic>>[];
+      final seenWorkIds = <String>{};
+      for (final rawWid in child.workIds) {
+        final wid = rawWid.trim();
+        if (wid.isEmpty || !seenWorkIds.add(wid)) continue;
+        final existing = evidenceByWork[wid];
+        if (existing != null && existing.isNotEmpty) {
+          for (final row in existing) {
+            childEvidenceRows.add(<String, dynamic>{
+              'question_id': childId,
+              'area_id': areaId,
+              'work_id': wid,
+              'evidence_role': row['evidence_role'],
+              'polarity':
+                  row['polarity'] ?? EvidencePolarity.supporting.value,
+              'confidence': row['confidence'] ?? 0.8,
+              'finding_note':
+                  row['finding_note'] ?? 'Partitioned from parent question.',
+              'updated_at': nowIso,
+            });
+          }
+        } else {
+          childEvidenceRows.add(<String, dynamic>{
+            'question_id': childId,
+            'area_id': areaId,
+            'work_id': wid,
+            'evidence_role': EvidenceRole.motivates.value,
+            'polarity': EvidencePolarity.supporting.value,
+            'confidence': 0.8,
+            'finding_note': 'Assigned during manual split.',
+            'updated_at': nowIso,
+          });
+        }
+      }
+      if (childEvidenceRows.isNotEmpty) {
+        await _client.from('question_evidence').upsert(
+              childEvidenceRows,
+              onConflict: 'question_id,work_id,evidence_role',
+            );
+      }
+
+      await _recordQuestionEvent(
+        questionId: childId,
+        areaId: areaId,
+        eventType: QuestionEventType.created,
+        summary: 'Split from parent question $parentId.',
+        newText: childText,
+      );
+    }
+
+    await _client
+        .from('scientific_questions')
+        .update(<String, dynamic>{
+          'status': QuestionStatus.split.value,
+          'is_pinned': false,
+          'updated_at': nowIso,
+        })
+        .eq('id', parentId);
+
+    await _recordQuestionEvent(
+      questionId: parentId,
+      areaId: areaId,
+      eventType: QuestionEventType.split,
+      summary: 'Split into ${childIds.length} child questions.',
+    );
+
+    return childIds;
+  }
+
+  Future<ScientificQuestion> createBridgeOrPromotedQuestion({
+    required String areaId,
+    required String questionText,
+    String? rationale,
+    QuestionArchetype? archetype,
+    QuestionTierProfile? tierProfile,
+    int? impactScore,
+    int? feasibilityScore,
+    String? unlockSummary,
+    String? firstWedge,
+    BridgeRecipe? bridgeRecipe,
+    List<String> parentQuestionIds = const <String>[],
+    LineageRelationType parentRelationType = LineageRelationType.bridgedInto,
+    List<String> citedWorkIds = const <String>[],
+  }) async {
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final trimmedText = questionText.trim();
+    final trimmedRationale = rationale?.trim();
+    final trimmedUnlock = unlockSummary?.trim();
+    final trimmedWedge = firstWedge?.trim();
+
+    final row = await _client
+        .from('scientific_questions')
+        .insert(<String, dynamic>{
+          'area_id': areaId,
+          'question_text': trimmedText,
+          if (trimmedRationale != null && trimmedRationale.isNotEmpty)
+            'rationale': trimmedRationale,
+          'status': QuestionStatus.open.value,
+          if (archetype != null) 'archetype': archetype.value,
+          if (tierProfile != null) 'tier_profile': tierProfile.value,
+          if (impactScore != null) 'impact_score': impactScore.clamp(1, 5),
+          if (feasibilityScore != null)
+            'feasibility_score': feasibilityScore.clamp(1, 5),
+          if (trimmedUnlock != null && trimmedUnlock.isNotEmpty)
+            'unlock_summary': trimmedUnlock,
+          if (trimmedWedge != null && trimmedWedge.isNotEmpty)
+            'first_wedge': trimmedWedge,
+          if (bridgeRecipe != null && bridgeRecipe.isNotEmpty)
+            'bridge_recipe': bridgeRecipe.toJson(),
+          'updated_at': nowIso,
+        })
+        .select(_questionColumns)
+        .single();
+    final created = ScientificQuestion.fromJson(row);
+
+    final cleanParents = <String>{
+      for (final p in parentQuestionIds)
+        if (p.trim().isNotEmpty && p.trim() != created.id) p.trim(),
+    }.toList();
+    if (cleanParents.isNotEmpty) {
+      final edgeRows = <Map<String, dynamic>>[
+        for (final parentId in cleanParents)
+          <String, dynamic>{
+            'area_id': areaId,
+            'parent_question_id': parentId,
+            'child_question_id': created.id,
+            'relation_type': parentRelationType.value,
+            'rationale':
+                parentRelationType == LineageRelationType.bridgedInto
+                    ? 'Researcher-created Pareto bridge.'
+                    : 'Researcher-created lineage link.',
+          },
+      ];
+      await _client.from('question_lineage').upsert(
+            edgeRows,
+            onConflict: 'parent_question_id,child_question_id',
+          );
+    }
+
+    final cleanWorks = <String>{
+      for (final w in citedWorkIds)
+        if (w.trim().isNotEmpty) w.trim(),
+    }.toList();
+    if (cleanWorks.isNotEmpty) {
+      final evidenceRows = <Map<String, dynamic>>[
+        for (final workId in cleanWorks)
+          <String, dynamic>{
+            'question_id': created.id,
+            'area_id': areaId,
+            'work_id': workId,
+            'evidence_role': EvidenceRole.motivates.value,
+            'polarity': EvidencePolarity.supporting.value,
+            'confidence': 0.8,
+            'finding_note': cleanParents.isNotEmpty
+                ? 'Cited when bridging frontier questions.'
+                : 'Cited when promoting to frontier question.',
+            'updated_at': nowIso,
+          },
+      ];
+      await _client.from('question_evidence').upsert(
+            evidenceRows,
+            onConflict: 'question_id,work_id,evidence_role',
+            ignoreDuplicates: true,
+          );
+    }
+
+    final isBridge = parentRelationType == LineageRelationType.bridgedInto &&
+        cleanParents.isNotEmpty;
+    await _recordQuestionEvent(
+      questionId: created.id,
+      areaId: areaId,
+      eventType:
+          isBridge ? QuestionEventType.bridged : QuestionEventType.created,
+      summary: isBridge
+          ? 'Bridged from ${cleanParents.length} parent frontier question(s).'
+          : 'Created manually by researcher.',
+      newText: trimmedText,
+    );
+
+    return created;
   }
 
   // --- Extraction Questions & Per-Paper Answers ---
@@ -820,6 +1482,7 @@ class SkimRepository {
   Future<UserLlmSettings> saveUserLlmSettings({
     required Map<String, String> models,
     required Map<String, String> prompts,
+    Map<String, String> thinkingLevels = const <String, String>{},
     InstitutionalAccessSettings? institutional,
   }) async {
     final user = currentUser;
@@ -844,24 +1507,48 @@ class SkimRepository {
         cleanPrompts[k] = v;
       }
     });
+    final cleanThinkingLevels = <String, String>{};
+    thinkingLevels.forEach((String key, String value) {
+      final k = key.trim();
+      final v = value.trim().toLowerCase();
+      if (k.isNotEmpty && v.isNotEmpty) {
+        cleanThinkingLevels[k] = v;
+      }
+    });
 
     final payload = <String, dynamic>{
       'user_id': user.id,
       'models': cleanModels,
       'prompts': cleanPrompts,
+      'thinking_levels': cleanThinkingLevels,
       if (institutional != null) 'institutional': institutional.toJson(),
       'updated_at': DateTime.now().toUtc().toIso8601String(),
     };
 
-    final row = await _client
-        .from('user_llm_settings')
-        .upsert(
-          payload,
-          onConflict: 'user_id',
-        )
-        .select()
-        .single();
-    return UserLlmSettings.fromJson(row);
+    try {
+      final row = await _client
+          .from('user_llm_settings')
+          .upsert(
+            payload,
+            onConflict: 'user_id',
+          )
+          .select()
+          .single();
+      return UserLlmSettings.fromJson(row);
+    } catch (e) {
+      if (!_isMissingSchemaError(e)) rethrow;
+      final legacyPayload = Map<String, dynamic>.from(payload)
+        ..remove('thinking_levels');
+      final row = await _client
+          .from('user_llm_settings')
+          .upsert(
+            legacyPayload,
+            onConflict: 'user_id',
+          )
+          .select()
+          .single();
+      return UserLlmSettings.fromJson(row);
+    }
   }
 
   // --- Pipeline Triggers (Edge Function -> GitHub Actions) ---
@@ -877,10 +1564,12 @@ class SkimRepository {
     double? autoDeclineThreshold,
     String? synthesisTarget,
     String? modelOverride,
+    String? thinkingLevel,
   }) async {
     final trimmedWorkId = workId?.trim();
     final trimmedTarget = synthesisTarget?.trim();
     final trimmedModelOverride = modelOverride?.trim();
+    final trimmedThinkingLevel = thinkingLevel?.trim().toLowerCase();
     final body = <String, dynamic>{
       'mode': mode,
       if (areaId != null && areaId.trim().isNotEmpty) 'area_id': areaId.trim(),
@@ -894,6 +1583,8 @@ class SkimRepository {
         'synthesis_target': trimmedTarget,
       if (trimmedModelOverride != null && trimmedModelOverride.isNotEmpty)
         'model_override': trimmedModelOverride,
+      if (trimmedThinkingLevel != null && trimmedThinkingLevel.isNotEmpty)
+        'thinking_level': trimmedThinkingLevel,
     };
 
     final response = await _client.functions.invoke(

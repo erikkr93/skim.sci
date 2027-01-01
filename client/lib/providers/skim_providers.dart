@@ -155,6 +155,8 @@ final questionsProvider =
   },
 );
 
+final areaQuestionsProvider = questionsProvider;
+
 final scanRunsProvider = FutureProvider.family<List<AreaScanRun>, String>(
   (ref, String areaId) async {
     return ref.watch(skimRepositoryProvider).listScanRuns(areaId);

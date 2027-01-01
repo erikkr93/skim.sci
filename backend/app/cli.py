@@ -125,6 +125,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional Gemini model override for synthesis.",
     )
+    synthesize_parser.add_argument(
+        "--thinking-level",
+        choices=["minimal", "low", "medium", "high", "xhigh"],
+        default=None,
+        help="Optional reasoning effort level for synthesis runs.",
+    )
 
     refinements_parser = subparsers.add_parser(
         "suggest-refinements",
@@ -322,6 +328,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 area_id=args.area_id,
                 target=args.target,
                 model_override=args.model,
+                thinking_level_override=args.thinking_level,
             )
             output = {
                 "command": "synthesize",

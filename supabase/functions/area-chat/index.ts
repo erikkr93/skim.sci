@@ -77,6 +77,12 @@ interface FrontierQuestionRow {
   rationale: string | null;
 }
 
+interface BridgeRecipe {
+  t1_chassis?: string | null;
+  t2_intrusion?: string | null;
+  dropped_leap?: string | null;
+}
+
 interface FrontierEvolutionQuestionRow {
   id: string;
   question_text: string;
@@ -84,6 +90,37 @@ interface FrontierEvolutionQuestionRow {
   momentum_score: number | null;
   rationale: string | null;
   updated_at: string | null;
+  archetype?: string | null;
+  tier_profile?: string | null;
+  impact_score?: number | null;
+  impact_rationale?: string | null;
+  feasibility_score?: number | null;
+  feasibility_rationale?: string | null;
+  unlock_summary?: string | null;
+  first_wedge?: string | null;
+  bridge_recipe?: BridgeRecipe | null;
+  is_pinned?: boolean | null;
+  researcher_note?: string | null;
+  boundary_reason?: string | null;
+}
+
+interface QuestionEvidenceRow {
+  question_id: string;
+  work_id: string;
+  evidence_role: string;
+  polarity: string;
+  confidence: number | null;
+  finding_note: string;
+  created_at: string;
+  updated_at: string;
+  works: WorkSummary | WorkSummary[] | null;
+}
+
+interface QuestionLineageRow {
+  parent_question_id: string;
+  child_question_id: string;
+  relation_type: string;
+  rationale: string | null;
 }
 
 interface QuestionEventRow {
@@ -92,6 +129,77 @@ interface QuestionEventRow {
   summary: string;
   new_text: string | null;
   created_at: string;
+}
+
+function isSchemaMismatchError(
+  err: { code?: string | null; message?: string | null } | null | undefined,
+): boolean {
+  if (!err) return false;
+  const code = (err.code ?? "").toUpperCase();
+  if (
+    code === "PGRST204" ||
+    code === "PGRST205" ||
+    code === "PGRST200" ||
+    code === "42703" ||
+    code === "42P01"
+  ) {
+    return true;
+  }
+  const msg = err.message ?? "";
+  return /column .* does not exist|relation .* does not exist|schema cache/i.test(
+    msg,
+  );
+}
+
+function formatBridgeRecipe(raw: unknown): string | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const parts: string[] = [];
+  if (typeof rec.t1_chassis === "string" && rec.t1_chassis.trim()) {
+    parts.push(`T1 chassis: ${truncateText(rec.t1_chassis, 200)}`);
+  }
+  if (typeof rec.t2_intrusion === "string" && rec.t2_intrusion.trim()) {
+    parts.push(`T2 intrusion: ${truncateText(rec.t2_intrusion, 200)}`);
+  }
+  if (typeof rec.dropped_leap === "string" && rec.dropped_leap.trim()) {
+    parts.push(`Dropped leap: ${truncateText(rec.dropped_leap, 200)}`);
+  }
+  return parts.length > 0 ? parts.join(" | ") : null;
+}
+
+function extractFrontierConfigLines(rawQueryConfig: unknown): string[] {
+  if (
+    !rawQueryConfig ||
+    typeof rawQueryConfig !== "object" ||
+    Array.isArray(rawQueryConfig)
+  ) {
+    return [];
+  }
+  const cfg = rawQueryConfig as Record<string, unknown>;
+  const lines: string[] = [];
+  if (typeof cfg.question_horizon === "string" && cfg.question_horizon.trim()) {
+    lines.push(`Question horizon: ${cfg.question_horizon.trim()}`);
+  }
+  if (Array.isArray(cfg.frontier_constraints)) {
+    const constraints = cfg.frontier_constraints
+      .filter((item): item is string => typeof item === "string")
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+    if (constraints.length > 0) {
+      lines.push("Frontier constraints:");
+      for (const c of constraints) {
+        lines.push(`  - ${truncateText(c, 220)}`);
+      }
+    }
+  } else if (
+    typeof cfg.frontier_constraints === "string" &&
+    cfg.frontier_constraints.trim()
+  ) {
+    lines.push(
+      `Frontier constraints: ${truncateText(cfg.frontier_constraints, 300)}`,
+    );
+  }
+  return lines;
 }
 
 interface MatchedWorkRow {
@@ -559,7 +667,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
   // Verify caller owns this area via RLS.
   const { data: areaRow, error: areaError } = await userClient
     .from("scientific_areas")
-    .select("id, name, description")
+    .select("id, name, description, query_config")
     .eq("id", areaId)
     .maybeSingle();
 
@@ -822,22 +930,189 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   let frontierLines: string[] = [];
   let frontierEvolutionSection = "";
+  let frontierConfigSection = "";
 
   if (chatKind === "frontier") {
-    const [frontierFullQRes, questionEventsRes] = await Promise.all([
-      userClient
-        .from("scientific_questions")
-        .select("id, question_text, status, momentum_score, rationale, updated_at")
+    const frontierConfigLines = extractFrontierConfigLines(areaRow.query_config);
+    if (frontierConfigLines.length > 0) {
+      frontierConfigSection = `FRONTIER CONFIGURATION:\n${frontierConfigLines.join("\n")}`;
+    }
+
+    const [frontierV2QRes, evidenceRes, lineageRes, questionEventsRes] =
+      await Promise.all([
+        userClient
+          .from("scientific_questions")
+          .select(
+            "id, question_text, status, momentum_score, rationale, updated_at, archetype, tier_profile, impact_score, impact_rationale, feasibility_score, feasibility_rationale, unlock_summary, first_wedge, bridge_recipe, is_pinned, researcher_note, boundary_reason",
+          )
+          .eq("area_id", areaId)
+          .order("momentum_score", { ascending: false })
+          .limit(80),
+        userClient
+          .from("question_evidence")
+          .select(
+            "question_id, work_id, evidence_role, polarity, confidence, finding_note, created_at, updated_at, works(id, title, abstract, published_at, venue, doi, arxiv_id)",
+          )
+          .eq("area_id", areaId)
+          .limit(200),
+        userClient
+          .from("question_lineage")
+          .select("parent_question_id, child_question_id, relation_type, rationale")
+          .eq("area_id", areaId)
+          .limit(150),
+        userClient
+          .from("question_events")
+          .select("question_id, event_type, summary, new_text, created_at")
+          .eq("area_id", areaId)
+          .order("created_at", { ascending: false })
+          .limit(60),
+      ]);
+
+    let frontierQuestions: FrontierEvolutionQuestionRow[] = [];
+    if (frontierV2QRes.error) {
+      if (isSchemaMismatchError(frontierV2QRes.error)) {
+        console.warn(
+          `scientific_questions v2 columns unavailable, falling back to v1: ${frontierV2QRes.error.message}`,
+        );
+        const fallbackQRes = await userClient
+          .from("scientific_questions")
+          .select(
+            "id, question_text, status, momentum_score, rationale, updated_at",
+          )
+          .eq("area_id", areaId)
+          .order("momentum_score", { ascending: false })
+          .limit(50);
+        if (fallbackQRes.error) {
+          console.warn(
+            `scientific_questions v1 fallback failed: ${fallbackQRes.error.message}`,
+          );
+        } else {
+          frontierQuestions = (fallbackQRes.data ?? []) as FrontierEvolutionQuestionRow[];
+        }
+      } else {
+        console.warn(
+          `Failed to load scientific_questions for frontier chat: ${frontierV2QRes.error.message}`,
+        );
+      }
+    } else {
+      frontierQuestions = (frontierV2QRes.data ?? []) as FrontierEvolutionQuestionRow[];
+    }
+
+    let evidenceRows: QuestionEvidenceRow[] = [];
+    if (evidenceRes.error) {
+      if (isSchemaMismatchError(evidenceRes.error)) {
+        console.warn(
+          `question_evidence unavailable during rolling deploy, skipping: ${evidenceRes.error.message}`,
+        );
+      } else {
+        console.warn(
+          `Failed to load question_evidence: ${evidenceRes.error.message}`,
+        );
+      }
+    } else {
+      evidenceRows = (evidenceRes.data ?? []) as unknown as QuestionEvidenceRow[];
+    }
+
+    let lineageRows: QuestionLineageRow[] = [];
+    if (lineageRes.error) {
+      if (isSchemaMismatchError(lineageRes.error)) {
+        console.warn(
+          `question_lineage unavailable during rolling deploy, skipping: ${lineageRes.error.message}`,
+        );
+      } else {
+        console.warn(
+          `Failed to load question_lineage: ${lineageRes.error.message}`,
+        );
+      }
+    } else {
+      lineageRows = (lineageRes.data ?? []) as QuestionLineageRow[];
+    }
+
+    // Register evidence works in contextWorksById so citations to evidence papers validate.
+    const missingEvidenceWorkIds: string[] = [];
+    const missingEvidenceWorks = new Map<string, WorkSummary>();
+    for (const ev of evidenceRows) {
+      const w = unwrapWork(ev.works);
+      if (!w) continue;
+      if (!contextWorksById.has(w.id) && !missingEvidenceWorks.has(w.id)) {
+        missingEvidenceWorks.set(w.id, w);
+        missingEvidenceWorkIds.push(w.id);
+      }
+    }
+    if (missingEvidenceWorkIds.length > 0) {
+      const priorityByWorkId = new Map<string, number>();
+      const { data: candPriorities, error: candPrioErr } = await userClient
+        .from("area_candidates")
+        .select("work_id, priority, is_seed")
         .eq("area_id", areaId)
-        .order("momentum_score", { ascending: false })
-        .limit(50),
-      userClient
-        .from("question_events")
-        .select("question_id, event_type, summary, new_text, created_at")
-        .eq("area_id", areaId)
-        .order("created_at", { ascending: false })
-        .limit(60),
-    ]);
+        .in("work_id", missingEvidenceWorkIds);
+      if (candPrioErr) {
+        console.warn(
+          `Failed to load candidate priorities for evidence works: ${candPrioErr.message}`,
+        );
+      } else {
+        for (const cp of (candPriorities ?? []) as Array<{
+          work_id: string;
+          priority: number | null;
+          is_seed: boolean | null;
+        }>) {
+          priorityByWorkId.set(
+            cp.work_id,
+            cp.is_seed || cp.priority === 1 ? 1 : 2,
+          );
+        }
+      }
+      for (const [wId, w] of missingEvidenceWorks.entries()) {
+        contextWorksById.set(wId, {
+          work_id: w.id,
+          title: w.title,
+          priority: priorityByWorkId.get(wId) ?? 2,
+          published_at: w.published_at,
+          venue: w.venue,
+          doi: w.doi,
+          arxiv_id: w.arxiv_id,
+        });
+      }
+    }
+
+    // Group and sort evidence by works.published_at ascending (immutable scientific chronology).
+    const evidenceByQuestionId = new Map<string, QuestionEvidenceRow[]>();
+    for (const ev of evidenceRows) {
+      const list = evidenceByQuestionId.get(ev.question_id) ?? [];
+      list.push(ev);
+      evidenceByQuestionId.set(ev.question_id, list);
+    }
+    for (const [qId, list] of evidenceByQuestionId.entries()) {
+      list.sort((a, b) => {
+        const wa = unwrapWork(a.works);
+        const wb = unwrapWork(b.works);
+        const da = wa?.published_at ?? "9999-12-31";
+        const db = wb?.published_at ?? "9999-12-31";
+        if (da !== db) return da < db ? -1 : 1;
+        if (a.created_at !== b.created_at) {
+          return a.created_at < b.created_at ? -1 : 1;
+        }
+        return 0;
+      });
+      evidenceByQuestionId.set(qId, list);
+    }
+
+    // Build lineage adjacency maps.
+    const questionTextById = new Map<string, string>();
+    for (const fq of frontierQuestions) {
+      questionTextById.set(fq.id, fq.question_text);
+    }
+    const parentEdgesByChildId = new Map<string, QuestionLineageRow[]>();
+    const childEdgesByParentId = new Map<string, QuestionLineageRow[]>();
+    for (const edge of lineageRows) {
+      const pList = parentEdgesByChildId.get(edge.child_question_id) ?? [];
+      pList.push(edge);
+      parentEdgesByChildId.set(edge.child_question_id, pList);
+
+      const cList = childEdgesByParentId.get(edge.parent_question_id) ?? [];
+      cList.push(edge);
+      childEdgesByParentId.set(edge.parent_question_id, cList);
+    }
 
     const eventsByQuestionId = new Map<string, QuestionEventRow[]>();
     for (const ev of (questionEventsRes.data ?? []) as QuestionEventRow[]) {
@@ -848,39 +1123,155 @@ Deno.serve(async (req: Request): Promise<Response> => {
       }
     }
 
+    const dismissedQuestions = frontierQuestions.filter(
+      (fq) => fq.status === "dismissed",
+    );
+    const nonDismissedQuestions = frontierQuestions.filter(
+      (fq) => fq.status !== "dismissed",
+    );
+
     const evolutionBlocks: string[] = [];
-    for (const fq of (frontierFullQRes.data ?? []) as FrontierEvolutionQuestionRow[]) {
+    for (const fq of nonDismissedQuestions) {
       const momentum =
-        typeof fq.momentum_score === "number" && Number.isFinite(fq.momentum_score)
+        typeof fq.momentum_score === "number" &&
+          Number.isFinite(fq.momentum_score)
           ? fq.momentum_score.toFixed(2)
           : "0.00";
-      const lines: string[] = [
-        `[${fq.status} | momentum: ${momentum}] ${fq.question_text}`,
-      ];
+      const tags: string[] = [fq.status, `momentum: ${momentum}`];
+      if (fq.is_pinned) tags.push("PINNED");
+      if (fq.archetype) tags.push(`archetype: ${fq.archetype}`);
+      if (fq.tier_profile) tags.push(`tier: ${fq.tier_profile}`);
+      if (typeof fq.impact_score === "number") {
+        tags.push(`impact: ${fq.impact_score}/5`);
+      }
+      if (typeof fq.feasibility_score === "number") {
+        tags.push(`feasibility: ${fq.feasibility_score}/5`);
+      }
+      const lines: string[] = [`[${tags.join(" | ")}] ${fq.question_text}`];
+
       if (fq.rationale) {
         lines.push(`Rationale: ${truncateText(fq.rationale, 350)}`);
       }
+      if (fq.impact_rationale) {
+        lines.push(`Impact rationale: ${truncateText(fq.impact_rationale, 240)}`);
+      }
+      if (fq.feasibility_rationale) {
+        lines.push(
+          `Feasibility rationale: ${truncateText(fq.feasibility_rationale, 240)}`,
+        );
+      }
+      if (fq.unlock_summary) {
+        lines.push(`Why now / unlocks: ${truncateText(fq.unlock_summary, 280)}`);
+      }
+      if (fq.first_wedge) {
+        lines.push(`First wedge: ${truncateText(fq.first_wedge, 280)}`);
+      }
+      const bridgeSummary = formatBridgeRecipe(fq.bridge_recipe);
+      if (bridgeSummary) {
+        lines.push(`Bridge recipe: ${bridgeSummary}`);
+      }
+      if (fq.researcher_note) {
+        lines.push(`Researcher note: ${truncateText(fq.researcher_note, 280)}`);
+      }
+      if (fq.boundary_reason) {
+        lines.push(`Boundary note: ${truncateText(fq.boundary_reason, 240)}`);
+      }
+
+      const parentEdges = parentEdgesByChildId.get(fq.id) ?? [];
+      if (parentEdges.length > 0) {
+        lines.push("Lineage (parents):");
+        for (const edge of parentEdges) {
+          const pText = questionTextById.get(edge.parent_question_id);
+          const label = pText
+            ? `"${truncateText(pText, 120)}"`
+            : edge.parent_question_id;
+          const rat = edge.rationale
+            ? ` — ${truncateText(edge.rationale, 160)}`
+            : "";
+          lines.push(`  - ${edge.relation_type} from ${label}${rat}`);
+        }
+      }
+      const childEdges = childEdgesByParentId.get(fq.id) ?? [];
+      if (childEdges.length > 0) {
+        lines.push("Lineage (children):");
+        for (const edge of childEdges) {
+          const cText = questionTextById.get(edge.child_question_id);
+          const label = cText
+            ? `"${truncateText(cText, 120)}"`
+            : edge.child_question_id;
+          const rat = edge.rationale
+            ? ` — ${truncateText(edge.rationale, 160)}`
+            : "";
+          lines.push(`  - ${edge.relation_type} to ${label}${rat}`);
+        }
+      }
+
+      const qEvidence = evidenceByQuestionId.get(fq.id) ?? [];
+      if (qEvidence.length > 0) {
+        const capped = qEvidence.slice(0, 12);
+        lines.push("Evidence timeline (published_at ascending):");
+        for (const ev of capped) {
+          const w = unwrapWork(ev.works);
+          const pubDate = w?.published_at ?? "n.d.";
+          const title = w?.title
+            ? truncateText(w.title, 100)
+            : ev.work_id;
+          const conf =
+            typeof ev.confidence === "number" && Number.isFinite(ev.confidence)
+              ? `, conf ${ev.confidence.toFixed(2)}`
+              : "";
+          lines.push(
+            `  - [${pubDate} | work_id: ${ev.work_id}] ${title} — ${ev.evidence_role} (${ev.polarity}${conf}): ${truncateText(ev.finding_note, 260)}`,
+          );
+        }
+      }
+
       const events = eventsByQuestionId.get(fq.id) ?? [];
       if (events.length > 0) {
         lines.push("Recent evolution:");
         for (const ev of events) {
-          const dateLabel = ev.created_at ? ev.created_at.slice(0, 10) : "unknown";
+          const dateLabel = ev.created_at
+            ? ev.created_at.slice(0, 10)
+            : "unknown";
           const summaryText = truncateText(ev.summary, 240);
           const newTextSuffix = ev.new_text
             ? ` (new text: ${truncateText(ev.new_text, 160)})`
             : "";
-          lines.push(`  - [${dateLabel}] ${ev.event_type}: ${summaryText}${newTextSuffix}`);
+          lines.push(
+            `  - [${dateLabel}] ${ev.event_type}: ${summaryText}${newTextSuffix}`,
+          );
         }
       }
       evolutionBlocks.push(lines.join("\n"));
     }
 
+    const sectionParts: string[] = [];
     if (evolutionBlocks.length > 0) {
-      frontierEvolutionSection = `LIVING FRONTIER QUESTIONS & EVOLUTION LOG (${evolutionBlocks.length}):\n\n${evolutionBlocks.join("\n\n")}`;
+      sectionParts.push(
+        `LIVING FRONTIER QUESTIONS & EVOLUTION LOG (${evolutionBlocks.length}):\n\n${evolutionBlocks.join("\n\n")}`,
+      );
     } else {
-      frontierEvolutionSection =
-        "LIVING FRONTIER QUESTIONS & EVOLUTION LOG (0): No frontier questions recorded for this area yet.";
+      sectionParts.push(
+        "LIVING FRONTIER QUESTIONS & EVOLUTION LOG (0): No active or historical frontier questions recorded for this area yet.",
+      );
     }
+
+    if (dismissedQuestions.length > 0) {
+      const dismissedLines = dismissedQuestions.map((dq) => {
+        const reason = dq.boundary_reason
+          ? ` — Boundary reason: ${truncateText(dq.boundary_reason, 260)}`
+          : "";
+        const note = dq.researcher_note
+          ? ` (Note: ${truncateText(dq.researcher_note, 200)})`
+          : "";
+        return `- ${dq.question_text}${reason}${note}`;
+      });
+      sectionParts.push(
+        `DISMISSED BOUNDARY MEMORY (${dismissedQuestions.length} — DO NOT RE-PROPOSE THESE):\n${dismissedLines.join("\n")}`,
+      );
+    }
+
+    frontierEvolutionSection = sectionParts.join("\n\n---\n\n");
   } else {
     const frontierQRes = await userClient
       .from("scientific_questions")
@@ -926,6 +1317,10 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const contextSections: string[] = [
     `SCIENTIFIC AREA: ${areaRow.name as string}\nDESCRIPTION: ${areaRow.description as string}\nSCOPE: ${scope}`,
   ];
+
+  if (chatKind === "frontier" && frontierConfigSection) {
+    contextSections.push(frontierConfigSection);
+  }
 
   if (chatKind === "frontier" && frontierEvolutionSection) {
     contextSections.push(frontierEvolutionSection);

@@ -75,6 +75,55 @@ class PaperRelationOutput(BaseModel):
     explanation: str
 
 
+QuestionArchetype = Literal[
+    "foundational_gap",
+    "contradiction_resolution",
+    "method_transfer",
+    "scaling_hypothesis",
+    "assay_benchmark",
+    "pareto_bridge",
+]
+QuestionTierProfile = Literal["t1_core", "t1_t2_bridge", "t2_outward"]
+EvidenceRole = Literal[
+    "motivates",
+    "supports",
+    "complicates",
+    "contradicts",
+    "method_enabler",
+    "partially_addresses",
+    "resolves",
+]
+EvidencePolarity = Literal["supporting", "complicating", "contradicting", "neutral"]
+
+
+class EvidenceLinkOutput(BaseModel):
+    work_id: str
+    evidence_role: EvidenceRole = "supports"
+    polarity: EvidencePolarity = "supporting"
+    confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+    finding_note: str
+
+
+class BridgeRecipeOutput(BaseModel):
+    t1_chassis: str
+    t2_intrusion: str
+    dropped_leap: str
+
+
+class ChildQuestionSpec(BaseModel):
+    question_text: str
+    rationale: str | None = None
+    archetype: QuestionArchetype | None = None
+    tier_profile: QuestionTierProfile | None = None
+    impact_score: int | None = Field(default=None, ge=1, le=5)
+    impact_rationale: str | None = None
+    feasibility_score: int | None = Field(default=None, ge=1, le=5)
+    feasibility_rationale: str | None = None
+    unlock_summary: str | None = None
+    first_wedge: str | None = None
+    evidence_links: list[EvidenceLinkOutput] = Field(default_factory=list)
+
+
 class QuestionMutation(BaseModel):
     action: Literal[
         "create",
@@ -83,12 +132,30 @@ class QuestionMutation(BaseModel):
         "partially_address",
         "resolve",
         "branch",
+        "split",
+        "merge",
+        "bridge",
+        "archive",
     ]
     question_id: str | None = None
-    question_text: str
+    question_text: str = ""
     rationale: str | None = None
-    summary: str
+    summary: str = ""
     supporting_work_id: str | None = None
+    parent_question_ids: list[str] = Field(default_factory=list)
+    source_question_ids: list[str] = Field(default_factory=list)
+    survivor_question_id: str | None = None
+    archetype: QuestionArchetype | None = None
+    tier_profile: QuestionTierProfile | None = None
+    impact_score: int | None = Field(default=None, ge=1, le=5)
+    impact_rationale: str | None = None
+    feasibility_score: int | None = Field(default=None, ge=1, le=5)
+    feasibility_rationale: str | None = None
+    unlock_summary: str | None = None
+    first_wedge: str | None = None
+    bridge_recipe: BridgeRecipeOutput | None = None
+    evidence_links: list[EvidenceLinkOutput] = Field(default_factory=list)
+    children: list[ChildQuestionSpec] = Field(default_factory=list)
 
 
 class PaperQuestionAnswerOutput(BaseModel):

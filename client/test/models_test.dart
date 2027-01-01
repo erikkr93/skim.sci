@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:skim_sci/models/llm_defaults.dart';
 import 'package:skim_sci/models/skim_models.dart';
 import 'package:skim_sci/utils/csv_export.dart';
 
@@ -697,6 +698,418 @@ void main() {
         ),
       );
       expect(csv, isNot(contains('Hidden')));
+    });
+  });
+
+  group('v2 LLM defaults & monograph sections', () {
+    test('defines thinking level options, slot defaults, and monograph sections', () {
+      expect(kDefaultSynthesisModel, 'gemini-3.1-pro-preview');
+      expect(kDefaultSynthesisThinkingLevel, 'xhigh');
+      expect(
+        kThinkingLevelOptions.map((ThinkingLevelOption o) => o.id).toList(),
+        <String>['minimal', 'low', 'medium', 'high', 'xhigh'],
+      );
+      for (final slot in kLlmModelSlots) {
+        if (slot.key == 'synthesis' || slot.key == 'frontier') {
+          expect(slot.defaultModel, kDefaultSynthesisModel);
+          expect(slot.supportsThinkingLevel, isTrue);
+          expect(slot.defaultThinkingLevel, 'xhigh');
+        } else {
+          expect(slot.defaultModel, kDefaultFastModel);
+          expect(slot.supportsThinkingLevel, isFalse);
+          expect(slot.defaultThinkingLevel, isNull);
+        }
+      }
+      expect(kLlmPromptTemplates, hasLength(16));
+      final byKey = <String, String>{
+        for (final t in kLlmPromptTemplates) t.key: t.defaultText,
+      };
+      expect(byKey['synthesize_area_system'], contains('PROHIBIT paper-by-paper summaries'));
+      expect(byKey['synthesize_area_system'], contains('[<work_id>]'));
+      expect(byKey['synthesize_area_task'], contains('[<work_id>]'));
+      expect(byKey['synthesize_frontier_system'], contains("'study' (3-6 mo decisive test/calculation)"));
+      expect(byKey['synthesize_frontier_system'], contains('fewer than 2 included papers'));
+      expect(byKey['synthesize_frontier_system'], contains('frontier_constraints'));
+      expect(byKey['synthesize_frontier_system'], contains('cos >= 0.80'));
+      expect(byKey['synthesize_frontier_system'], contains("archetype='pareto_bridge'"));
+      expect(byKey['synthesize_frontier_system'], contains("tier_profile='t1_t2_bridge'"));
+      expect(byKey['synthesize_frontier_task'], contains('duplicate_pairs'));
+      expect(byKey['synthesize_frontier_task'], contains('bridge_recipe'));
+      expect(kCanonicalMonographSections.keys, <String>[
+        'area_regimes_core',
+        'mechanisms_consensus_arc',
+        'structural_bottlenecks_contradictions',
+        'capability_envelope_whitespace',
+      ]);
+      expect(kCanonicalMonographSections['area_regimes_core']!.sectionNumber, 1);
+      expect(
+        kCanonicalMonographSections['capability_envelope_whitespace']!
+            .sectionNumber,
+        4,
+      );
+    });
+  });
+
+  group('v2 Work author citation helpers', () {
+    test('formats firstAuthorLastName and shortAuthorYearLabel with tiers', () {
+      final now = DateTime.utc(2026, 12, 19);
+      final multiAuthor = Work(
+        id: 'w-multi',
+        title: 'Multi Author Paper',
+        authors: const <Author>[
+          Author(name: 'Ada Lovelace'),
+          Author(name: 'Alan Turing'),
+        ],
+        publishedAt: DateTime.utc(2026, 4, 15),
+        createdAt: now,
+        updatedAt: now,
+      );
+      expect(multiAuthor.firstAuthorLastName, 'Lovelace');
+      expect(
+        multiAuthor.shortAuthorYearLabel(tier: CorpusTier.coreAnchor),
+        'Lovelace et al., 2026 · T1',
+      );
+
+      final singleAuthorComma = Work(
+        id: 'w-single',
+        title: 'Single Author Paper',
+        authors: const <Author>[Author(name: 'Turing, Alan')],
+        publishedAt: DateTime.utc(2025, 9, 1),
+        createdAt: now,
+        updatedAt: now,
+      );
+      expect(singleAuthorComma.firstAuthorLastName, 'Turing');
+      expect(
+        singleAuthorComma.shortAuthorYearLabel(
+          tier: CorpusTier.peripheralBridging,
+        ),
+        'Turing, 2025 · T2',
+      );
+
+      final emptyAuthors = Work(
+        id: 'w-empty',
+        title: 'Anonymous Note',
+        createdAt: now,
+        updatedAt: now,
+      );
+      expect(emptyAuthors.firstAuthorLastName, 'Unknown');
+      expect(emptyAuthors.shortAuthorYearLabel(), 'Unknown');
+    });
+  });
+
+  group('v2 ScientificArea watermark, horizon & constraints', () {
+    test('round-trips lastSynthesizedAt and reads horizon/constraints', () {
+      final area = ScientificArea.fromJson(<String, dynamic>{
+        'id': 'area-v2',
+        'user_id': 'user-1',
+        'name': 'Quantum Error Mitigation',
+        'description': 'Noise resilience in NISQ circuits.',
+        'query_config': <String, dynamic>{
+          'question_horizon': 'program',
+          'frontier_constraints': <String>[
+            'Avoid hardware vendor benchmarks',
+            'Prioritize fault-tolerant overhead',
+          ],
+        },
+        'last_synthesized_at': '2026-12-10T12:00:00Z',
+        'created_at': '2026-12-01T00:00:00Z',
+        'updated_at': '2026-12-10T12:00:00Z',
+      });
+
+      expect(area.lastSynthesizedAt, DateTime.utc(2026, 12, 10, 12));
+      expect(area.questionHorizon, QuestionHorizon.program);
+      expect(area.frontierConstraints, hasLength(2));
+      expect(area.toJson()['last_synthesized_at'], '2026-12-10T12:00:00.000Z');
+      expect(
+        QuestionHorizon.fromString('unknown_value'),
+        QuestionHorizon.project,
+      );
+    });
+
+    test('counts only completed analyses updated after lastSynthesizedAt', () {
+      final base = DateTime.utc(2026, 12, 10, 12);
+      IncludedPaperItem makePaper(
+        String id,
+        AnalysisStatus status,
+        DateTime updatedAt,
+      ) {
+        return IncludedPaperItem(
+          candidate: AreaCandidate(
+            id: 'c-$id',
+            areaId: 'area-1',
+            workId: id,
+            decision: CandidateDecision.included,
+            discoveredAt: base,
+          ),
+          analysis: PaperAnalysis(
+            id: 'a-$id',
+            areaId: 'area-1',
+            workId: id,
+            status: status,
+            createdAt: base,
+            updatedAt: updatedAt,
+          ),
+        );
+      }
+
+      final papers = <IncludedPaperItem>[
+        makePaper('w1', AnalysisStatus.completed, base.subtract(const Duration(hours: 1))),
+        makePaper('w2', AnalysisStatus.completed, base.add(const Duration(hours: 1))),
+        makePaper('w3', AnalysisStatus.completed, base.add(const Duration(days: 2))),
+        makePaper('w4', AnalysisStatus.processing, base.add(const Duration(days: 3))),
+        makePaper('w5', AnalysisStatus.queued, base.add(const Duration(days: 4))),
+        makePaper('w6', AnalysisStatus.failed, base.add(const Duration(days: 5))),
+      ];
+
+      final syncedArea = ScientificArea(
+        id: 'area-1',
+        userId: 'u1',
+        name: 'Area',
+        description: 'Desc',
+        lastSynthesizedAt: base,
+        createdAt: base,
+        updatedAt: base,
+      );
+      expect(syncedArea.countAnalysesSinceLastSynthesis(papers), 2);
+
+      final neverSynthesized = ScientificArea(
+        id: 'area-2',
+        userId: 'u1',
+        name: 'Area',
+        description: 'Desc',
+        lastSynthesizedAt: null,
+        createdAt: base,
+        updatedAt: base,
+      );
+      expect(neverSynthesized.countAnalysesSinceLastSynthesis(papers), 3);
+    });
+  });
+
+  group('v2 UserLlmSettings thinkingLevels', () {
+    test('round-trips thinking_levels and falls back cleanly', () {
+      final settings = UserLlmSettings.fromJson(<String, dynamic>{
+        'user_id': 'u1',
+        'models': <String, dynamic>{'synthesis': 'gemini-4-carbon'},
+        'prompts': <String, dynamic>{},
+        'thinking_levels': <String, dynamic>{
+          'synthesis': 'high',
+          'frontier': '  ',
+        },
+        'updated_at': '2026-12-19T10:00:00Z',
+      });
+      expect(settings.thinkingLevels, <String, String>{'synthesis': 'high'});
+      expect(settings.thinkingLevelForSlot('synthesis'), 'high');
+      expect(settings.thinkingLevelForSlot('frontier'), 'xhigh');
+      expect(
+        settings.thinkingLevelForSlot('frontier', fallback: 'medium'),
+        'medium',
+      );
+      expect(
+        UserLlmSettings.fromJson(settings.toJson()).thinkingLevels['synthesis'],
+        'high',
+      );
+    });
+  });
+
+  group('v2 Frontier DAG enums, evidence, lineage & Pareto hull', () {
+    test('parses expanded statuses, event types, and v2 enums', () {
+      expect(QuestionStatus.split.value, 'split');
+      expect(QuestionStatus.merged.value, 'merged');
+      expect(QuestionStatus.dismissed.value, 'dismissed');
+      expect(QuestionStatus.open.isActiveFrontier, isTrue);
+      expect(QuestionStatus.active.isActiveFrontier, isTrue);
+      expect(QuestionStatus.partiallyAddressed.isActiveFrontier, isTrue);
+      expect(QuestionStatus.resolved.isActiveFrontier, isFalse);
+      expect(QuestionStatus.split.isActiveFrontier, isFalse);
+      expect(QuestionStatus.merged.isActiveFrontier, isFalse);
+      expect(QuestionStatus.dismissed.isActiveFrontier, isFalse);
+      expect(QuestionStatus.archived.isActiveFrontier, isFalse);
+
+      for (final type in <QuestionEventType>[
+        QuestionEventType.split,
+        QuestionEventType.bridged,
+        QuestionEventType.pinned,
+        QuestionEventType.unpinned,
+        QuestionEventType.dismissed,
+        QuestionEventType.noteUpdated,
+      ]) {
+        expect(QuestionEventType.fromString(type.value), type);
+      }
+
+      expect(
+        QuestionArchetype.tryFromString('pareto_bridge'),
+        QuestionArchetype.paretoBridge,
+      );
+      expect(QuestionArchetype.tryFromString('invalid'), isNull);
+      expect(
+        QuestionTierProfile.tryFromString('t1_t2_bridge'),
+        QuestionTierProfile.t1T2Bridge,
+      );
+      expect(QuestionTierProfile.tryFromString(null), isNull);
+      expect(
+        LineageRelationType.fromString('bridged_into'),
+        LineageRelationType.bridgedInto,
+      );
+      expect(
+        EvidenceRole.fromString('method_enabler'),
+        EvidenceRole.methodEnabler,
+      );
+      expect(
+        EvidencePolarity.fromString('contradicting'),
+        EvidencePolarity.contradicting,
+      );
+    });
+
+    test('round-trips BridgeRecipe, QuestionLineageEdge, QuestionEvidenceItem, and v2 ScientificQuestion', () {
+      final now = DateTime.utc(2026, 12, 19);
+      final recipe = BridgeRecipe.fromJson(<String, dynamic>{
+        't1_chassis': 'Fixed-scaffold diffusion',
+        't2_intrusion': 'Optimal transport flow coupling',
+        'dropped_leap': 'Skip unvalidated multi-chain dynamics',
+      });
+      expect(recipe.isNotEmpty, isTrue);
+      expect(const BridgeRecipe().isNotEmpty, isFalse);
+      expect(BridgeRecipe.fromJson(recipe.toJson()).t2Intrusion,
+          'Optimal transport flow coupling');
+
+      final edge = QuestionLineageEdge.fromJson(<String, dynamic>{
+        'id': 'edge-1',
+        'area_id': 'area-1',
+        'parent_question_id': 'q-p1',
+        'child_question_id': 'q-child',
+        'relation_type': 'bridged_into',
+        'rationale': 'Combines T1 chassis with T2 flow coupling.',
+        'created_at': '2026-12-19T08:00:00Z',
+      });
+      expect(edge.relationType, LineageRelationType.bridgedInto);
+      expect(
+        QuestionLineageEdge.fromJson(edge.toJson()).parentQuestionId,
+        'q-p1',
+      );
+
+      final evidence = QuestionEvidenceItem.fromJson(<String, dynamic>{
+        'id': 'ev-1',
+        'question_id': 'q-child',
+        'area_id': 'area-1',
+        'work_id': 'w-1',
+        'evidence_role': 'method_enabler',
+        'polarity': 'supporting',
+        'confidence': 0.9,
+        'finding_note': 'Enables zero-shot bridge initialization.',
+        'created_at': '2026-12-19T08:00:00Z',
+        'updated_at': '2026-12-19T09:00:00Z',
+        'works': <String, dynamic>{
+          'id': 'w-1',
+          'title': 'OT Flow Coupling',
+          'published_at': '2025-11-01',
+          'created_at': '2026-12-19T08:00:00Z',
+          'updated_at': '2026-12-19T08:00:00Z',
+        },
+        'corpus_tier': 't2',
+      }).copyWith(candidateDecidedAt: now);
+
+      expect(evidence.evidenceRole, EvidenceRole.methodEnabler);
+      expect(evidence.workPublishedAt, DateTime(2025, 11, 1));
+      expect(evidence.corpusTier, CorpusTier.peripheralBridging);
+      expect(evidence.candidateDecidedAt, now);
+
+      final q = ScientificQuestion.fromJson(<String, dynamic>{
+        'id': 'q-child',
+        'area_id': 'area-1',
+        'question_text': 'Can OT-coupled diffusion bridge single- to dual-chain binders?',
+        'status': 'active',
+        'momentum_score': 0.84,
+        'archetype': 'pareto_bridge',
+        'tier_profile': 't1_t2_bridge',
+        'impact_score': 5,
+        'impact_rationale': 'Unlocks multi-chain design.',
+        'feasibility_score': 4,
+        'feasibility_rationale': 'Existing codebases compose cleanly.',
+        'unlock_summary': 'Drops expensive RL fine-tuning.',
+        'first_wedge': 'Benchmark 20 heterodimers in silico.',
+        'bridge_recipe': recipe.toJson(),
+        'is_pinned': true,
+        'researcher_note': 'Top Q1 grant priority.',
+        'boundary_reason': null,
+        'created_at': '2026-12-19T08:00:00Z',
+        'updated_at': '2026-12-19T09:00:00Z',
+        'question_evidence': <Map<String, dynamic>>[evidence.toJson()],
+      });
+
+      expect(q.archetype, QuestionArchetype.paretoBridge);
+      expect(q.tierProfile, QuestionTierProfile.t1T2Bridge);
+      expect(q.impactScore, 5);
+      expect(q.feasibilityScore, 4);
+      expect(q.isPinned, isTrue);
+      expect(q.hasParetoCoordinates, isTrue);
+      expect(q.isActiveFrontier, isTrue);
+      expect(q.bridgeRecipe?.droppedLeap, contains('multi-chain'));
+      expect(q.evidence, hasLength(1));
+
+      final rt = ScientificQuestion.fromJson(q.toJson());
+      expect(rt.archetype, QuestionArchetype.paretoBridge);
+      expect(rt.researcherNote, 'Top Q1 grant priority.');
+      expect(rt.isPinned, isTrue);
+    });
+
+    test('computes Pareto hull flags and sorts non-dominated active questions', () {
+      final now = DateTime.utc(2026, 12, 19);
+      ScientificQuestion makeQ({
+        required String id,
+        QuestionStatus status = QuestionStatus.active,
+        int? impact,
+        int? feasibility,
+        double momentum = 0.5,
+      }) {
+        return ScientificQuestion(
+          id: id,
+          areaId: 'area-1',
+          questionText: 'Question $id',
+          status: status,
+          impactScore: impact,
+          feasibilityScore: feasibility,
+          momentumScore: momentum,
+          createdAt: now,
+          updatedAt: now,
+        );
+      }
+
+      final questions = <ScientificQuestion>[
+        // Non-dominated frontier points (including a tie at (4, 4))
+        makeQ(id: 'moonshot', impact: 5, feasibility: 2, momentum: 0.7),
+        makeQ(id: 'bridge_a', impact: 4, feasibility: 4, momentum: 0.6),
+        makeQ(id: 'bridge_b', impact: 4, feasibility: 4, momentum: 0.9),
+        makeQ(id: 'quick_win', impact: 2, feasibility: 5, momentum: 0.5),
+        // Dominated by (4, 4)
+        makeQ(id: 'dominated', impact: 3, feasibility: 3, momentum: 0.8),
+        // Inactive high scorer must not dominate active questions
+        makeQ(
+          id: 'resolved_super',
+          status: QuestionStatus.resolved,
+          impact: 5,
+          feasibility: 5,
+        ),
+        // Unscored active question
+        makeQ(id: 'unscored', impact: null, feasibility: null),
+      ];
+
+      final flagged = ScientificQuestion.computeParetoHullFlags(questions);
+      final byId = <String, ScientificQuestion>{
+        for (final q in flagged) q.id: q,
+      };
+      expect(byId['moonshot']!.isParetoNonDominated, isTrue);
+      expect(byId['bridge_a']!.isParetoNonDominated, isTrue);
+      expect(byId['bridge_b']!.isParetoNonDominated, isTrue);
+      expect(byId['quick_win']!.isParetoNonDominated, isTrue);
+      expect(byId['dominated']!.isParetoNonDominated, isFalse);
+      expect(byId['resolved_super']!.isParetoNonDominated, isFalse);
+      expect(byId['unscored']!.isParetoNonDominated, isFalse);
+
+      final sortedHull = ScientificQuestion.extractSortedParetoHull(questions);
+      expect(
+        sortedHull.map((ScientificQuestion q) => q.id).toList(),
+        <String>['moonshot', 'bridge_b', 'bridge_a', 'quick_win'],
+      );
     });
   });
 }

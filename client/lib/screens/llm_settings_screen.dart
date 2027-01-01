@@ -57,9 +57,11 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
   final Map<String, TextEditingController> _promptControllers =
       <String, TextEditingController>{};
   final Map<String, String> _slotSelection = <String, String>{};
+  final Map<String, String> _thinkingLevelSelection = <String, String>{};
   final Set<String> _expandedPromptKeys = <String>{};
 
   Map<String, String> _baselineModels = const <String, String>{};
+  Map<String, String> _baselineThinkingLevels = const <String, String>{};
   Map<String, String> _baselinePrompts = const <String, String>{};
   InstitutionalAccessSettings _baselineInstitutional =
       const InstitutionalAccessSettings();
@@ -95,6 +97,9 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
     for (final slot in kLlmModelSlots) {
       _slotSelection[slot.key] = slot.defaultModel;
       _customModelControllers[slot.key] = TextEditingController();
+      if (slot.supportsThinkingLevel) {
+        _thinkingLevelSelection[slot.key] = slot.defaultThinkingLevel!;
+      }
     }
     for (final template in kLlmPromptTemplates) {
       _promptControllers[template.key] =
@@ -136,6 +141,7 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
 
   void _hydrateFromSettings(UserLlmSettings settings) {
     final nextBaselineModels = <String, String>{};
+    final nextBaselineThinking = <String, String>{};
     for (final slot in kLlmModelSlots) {
       final raw = settings.models[slot.key]?.trim() ?? '';
       if (raw.isNotEmpty) {
@@ -148,6 +154,16 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
       } else {
         _slotSelection[slot.key] = _kCustomModelSentinel;
         _customModelControllers[slot.key]?.text = effective;
+      }
+      if (slot.supportsThinkingLevel) {
+        final rawThinking =
+            settings.thinkingLevels[slot.key]?.trim().toLowerCase() ?? '';
+        if (rawThinking.isNotEmpty) {
+          nextBaselineThinking[slot.key] = rawThinking;
+        }
+        _thinkingLevelSelection[slot.key] = rawThinking.isNotEmpty
+            ? rawThinking
+            : slot.defaultThinkingLevel!;
       }
     }
 
@@ -168,6 +184,7 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
     }
 
     _baselineModels = nextBaselineModels;
+    _baselineThinkingLevels = nextBaselineThinking;
     _baselinePrompts = nextBaselinePrompts;
 
     final inst = settings.institutional;
@@ -214,6 +231,20 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
       final model = _resolvedModelForSlot(slot);
       if (model.isNotEmpty && model != slot.defaultModel) {
         out[slot.key] = model;
+      }
+    }
+    return out;
+  }
+
+  Map<String, String> _buildThinkingLevelsPayload() {
+    final out = <String, String>{};
+    for (final slot in kLlmModelSlots) {
+      if (!slot.supportsThinkingLevel) continue;
+      final selected =
+          _thinkingLevelSelection[slot.key]?.trim().toLowerCase() ??
+              slot.defaultThinkingLevel!;
+      if (selected.isNotEmpty && selected != slot.defaultThinkingLevel) {
+        out[slot.key] = selected;
       }
     }
     return out;
@@ -272,6 +303,16 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
       if (normalizedBefore != after) count++;
     }
 
+    final draftThinking = _buildThinkingLevelsPayload();
+    for (final slot in kLlmModelSlots) {
+      if (!slot.supportsThinkingLevel) continue;
+      final before = _baselineThinkingLevels[slot.key] ?? '';
+      final normalizedBefore =
+          before == slot.defaultThinkingLevel ? '' : before;
+      final after = draftThinking[slot.key] ?? '';
+      if (normalizedBefore != after) count++;
+    }
+
     final draftPrompts = _buildPromptsPayload();
     for (final template in kLlmPromptTemplates) {
       final before = _baselinePrompts[template.key] ?? '';
@@ -311,12 +352,16 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
     setState(() {
       _slotSelection[slot.key] = slot.defaultModel;
       _customModelControllers[slot.key]?.text = '';
+      if (slot.supportsThinkingLevel) {
+        _thinkingLevelSelection[slot.key] = slot.defaultThinkingLevel!;
+      }
     });
   }
 
   Future<void> _saveSettings() async {
     if (_saving || _hasValidationErrors()) return;
     final modelsPayload = _buildModelsPayload();
+    final thinkingLevelsPayload = _buildThinkingLevelsPayload();
     final promptsPayload = _buildPromptsPayload();
     final institutionalPayload = _buildInstitutionalPayload();
 
@@ -326,6 +371,7 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
           await ref.read(skimRepositoryProvider).saveUserLlmSettings(
                 models: modelsPayload,
                 prompts: promptsPayload,
+                thinkingLevels: thinkingLevelsPayload,
                 institutional: institutionalPayload,
               );
       if (!mounted) return;
@@ -610,9 +656,9 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
                       const SizedBox(width: 10),
                       Expanded(
                         child: Text(
-                          'All stages default to $kDefaultFastModel for low cost and speed. '
-                          'For deeper cross-paper synthesis and Frontier questions, '
-                          '$kRecommendedAdvancedModel is recommended.',
+                          'Fast daily and interactive stages default to $kDefaultFastModel for low cost and speed. '
+                          'On-demand Area synthesis and Frontier questions default to $kDefaultSynthesisModel '
+                          'at $kDefaultSynthesisThinkingLevel reasoning effort (or switch to $kRecommendedAdvancedModel).',
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: scheme.onSurface,
                           ),
@@ -648,8 +694,14 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
     final selected = _slotSelection[slot.key] ?? slot.defaultModel;
     final isCustom = selected == _kCustomModelSentinel;
     final resolvedModel = _resolvedModelForSlot(slot);
+    final selectedThinking = slot.supportsThinkingLevel
+        ? (_thinkingLevelSelection[slot.key] ?? slot.defaultThinkingLevel!)
+        : null;
+    final isThinkingNonDefault = slot.supportsThinkingLevel &&
+        selectedThinking != slot.defaultThinkingLevel;
     final isNonDefault =
-        resolvedModel.isNotEmpty && resolvedModel != slot.defaultModel;
+        (resolvedModel.isNotEmpty && resolvedModel != slot.defaultModel) ||
+            isThinkingNonDefault;
     final customError = _modelErrorForSlot(slot);
     final customController = _customModelControllers[slot.key]!;
 
@@ -804,10 +856,51 @@ class _LlmSettingsScreenState extends ConsumerState<LlmSettingsScreen>
                 ],
               ),
             ],
+            if (slot.supportsThinkingLevel && selectedThinking != null) ...<Widget>[
+              const SizedBox(height: 14),
+              Text(
+                'Reasoning effort (thinking_level)',
+                style: theme.textTheme.labelMedium?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: <Widget>[
+                  for (final option in kThinkingLevelOptions)
+                    ChoiceChip(
+                      label: Text(option.label),
+                      selected: selectedThinking == option.id,
+                      onSelected: (bool isSelected) {
+                        if (!isSelected) return;
+                        setState(() {
+                          _thinkingLevelSelection[slot.key] = option.id;
+                        });
+                      },
+                    ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Text(
+                _descriptionForThinkingLevel(selectedThinking),
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: skimColors.subtleText,
+                ),
+              ),
+            ],
           ],
         ),
       ),
     );
+  }
+
+  String _descriptionForThinkingLevel(String id) {
+    for (final option in kThinkingLevelOptions) {
+      if (option.id == id) return option.description;
+    }
+    return '';
   }
 
   String _descriptionForPreset(String modelId) {

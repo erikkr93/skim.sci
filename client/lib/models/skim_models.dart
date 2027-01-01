@@ -208,11 +208,19 @@ enum QuestionStatus {
   active('active', 'Active'),
   partiallyAddressed('partially_addressed', 'Partially addressed'),
   resolved('resolved', 'Resolved'),
+  split('split', 'Split'),
+  merged('merged', 'Merged'),
+  dismissed('dismissed', 'Dismissed'),
   archived('archived', 'Archived');
 
   const QuestionStatus(this.value, this.label);
   final String value;
   final String label;
+
+  bool get isActiveFrontier =>
+      this == QuestionStatus.open ||
+      this == QuestionStatus.active ||
+      this == QuestionStatus.partiallyAddressed;
 
   static QuestionStatus fromString(String? raw) {
     for (final item in QuestionStatus.values) {
@@ -229,7 +237,13 @@ enum QuestionEventType {
   partiallyAddressed('partially_addressed', 'Partially addressed'),
   resolved('resolved', 'Resolved'),
   branched('branched', 'Branched'),
+  split('split', 'Split'),
   merged('merged', 'Merged'),
+  bridged('bridged', 'Bridged'),
+  pinned('pinned', 'Pinned'),
+  unpinned('unpinned', 'Unpinned'),
+  dismissed('dismissed', 'Dismissed'),
+  noteUpdated('note_updated', 'Note updated'),
   archived('archived', 'Archived');
 
   const QuestionEventType(this.value, this.label);
@@ -241,6 +255,149 @@ enum QuestionEventType {
       if (item.value == raw) return item;
     }
     return QuestionEventType.evidenceAdded;
+  }
+}
+
+enum QuestionHorizon {
+  study(
+    'study',
+    'Study',
+    '3–6 months · single decisive test or calculation',
+  ),
+  project(
+    'project',
+    'Project',
+    '6–18 months · flagship paper arc',
+  ),
+  program(
+    'program',
+    'Program',
+    '2–4 years · multi-milestone research program',
+  );
+
+  const QuestionHorizon(this.value, this.label, this.subtitle);
+  final String value;
+  final String label;
+  final String subtitle;
+
+  static QuestionHorizon fromString(String? raw) {
+    final normalized = raw?.trim().toLowerCase();
+    for (final item in QuestionHorizon.values) {
+      if (item.value == normalized) return item;
+    }
+    return QuestionHorizon.project;
+  }
+}
+
+enum QuestionArchetype {
+  foundationalGap('foundational_gap', 'Foundational gap'),
+  contradictionResolution(
+    'contradiction_resolution',
+    'Contradiction resolution',
+  ),
+  methodTransfer('method_transfer', 'Method transfer'),
+  scalingHypothesis('scaling_hypothesis', 'Scaling hypothesis'),
+  assayBenchmark('assay_benchmark', 'Assay / benchmark'),
+  paretoBridge('pareto_bridge', 'Pareto bridge');
+
+  const QuestionArchetype(this.value, this.label);
+  final String value;
+  final String label;
+
+  static QuestionArchetype? tryFromString(String? raw) {
+    final normalized = raw?.trim().toLowerCase();
+    if (normalized == null || normalized.isEmpty) return null;
+    for (final item in QuestionArchetype.values) {
+      if (item.value == normalized) return item;
+    }
+    return null;
+  }
+
+  static QuestionArchetype fromString(String? raw) {
+    return tryFromString(raw) ?? QuestionArchetype.foundationalGap;
+  }
+}
+
+enum QuestionTierProfile {
+  t1Core('t1_core', 'T1 Core'),
+  t1T2Bridge('t1_t2_bridge', 'T1 × T2 Bridge'),
+  t2Outward('t2_outward', 'T2 Outward');
+
+  const QuestionTierProfile(this.value, this.label);
+  final String value;
+  final String label;
+
+  static QuestionTierProfile? tryFromString(String? raw) {
+    final normalized = raw?.trim().toLowerCase();
+    if (normalized == null || normalized.isEmpty) return null;
+    for (final item in QuestionTierProfile.values) {
+      if (item.value == normalized) return item;
+    }
+    return null;
+  }
+
+  static QuestionTierProfile fromString(String? raw) {
+    return tryFromString(raw) ?? QuestionTierProfile.t1Core;
+  }
+}
+
+enum LineageRelationType {
+  splitInto('split_into', 'Split into'),
+  branchedInto('branched_into', 'Branched into'),
+  mergedInto('merged_into', 'Merged into'),
+  bridgedInto('bridged_into', 'Bridged into');
+
+  const LineageRelationType(this.value, this.label);
+  final String value;
+  final String label;
+
+  static LineageRelationType fromString(String? raw) {
+    final normalized = raw?.trim().toLowerCase();
+    for (final item in LineageRelationType.values) {
+      if (item.value == normalized) return item;
+    }
+    return LineageRelationType.branchedInto;
+  }
+}
+
+enum EvidenceRole {
+  motivates('motivates', 'Motivates'),
+  supports('supports', 'Supports'),
+  complicates('complicates', 'Complicates'),
+  contradicts('contradicts', 'Contradicts'),
+  methodEnabler('method_enabler', 'Method enabler'),
+  partiallyAddresses('partially_addresses', 'Partially addresses'),
+  resolves('resolves', 'Resolves');
+
+  const EvidenceRole(this.value, this.label);
+  final String value;
+  final String label;
+
+  static EvidenceRole fromString(String? raw) {
+    final normalized = raw?.trim().toLowerCase();
+    for (final item in EvidenceRole.values) {
+      if (item.value == normalized) return item;
+    }
+    return EvidenceRole.supports;
+  }
+}
+
+enum EvidencePolarity {
+  supporting('supporting', 'Supporting'),
+  complicating('complicating', 'Complicating'),
+  contradicting('contradicting', 'Contradicting'),
+  neutral('neutral', 'Neutral');
+
+  const EvidencePolarity(this.value, this.label);
+  final String value;
+  final String label;
+
+  static EvidencePolarity fromString(String? raw) {
+    final normalized = raw?.trim().toLowerCase();
+    for (final item in EvidencePolarity.values) {
+      if (item.value == normalized) return item;
+    }
+    return EvidencePolarity.supporting;
   }
 }
 
@@ -275,6 +432,14 @@ int _parseInt(Object? raw, [int fallback = 0]) {
   if (raw is num) return raw.toInt();
   if (raw is String) return int.tryParse(raw) ?? fallback;
   return fallback;
+}
+
+int? _parseNullableInt(Object? raw) {
+  if (raw == null) return null;
+  if (raw is int) return raw;
+  if (raw is num) return raw.toInt();
+  if (raw is String) return int.tryParse(raw.trim());
+  return null;
 }
 
 List<String> _parseStringList(Object? raw) {
@@ -418,6 +583,7 @@ class ScientificArea {
     this.queryConfig = const <String, dynamic>{},
     this.scanEnabled = true,
     this.lastScannedAt,
+    this.lastSynthesizedAt,
     required this.createdAt,
     required this.updatedAt,
   });
@@ -429,6 +595,7 @@ class ScientificArea {
   final Map<String, dynamic> queryConfig;
   final bool scanEnabled;
   final DateTime? lastScannedAt;
+  final DateTime? lastSynthesizedAt;
   final DateTime createdAt;
   final DateTime updatedAt;
 
@@ -441,10 +608,32 @@ class ScientificArea {
       _parseStringList(queryConfig['biorxiv_categories']);
   List<String> get searchQueries =>
       _parseStringList(queryConfig['search_queries']);
+  QuestionHorizon get questionHorizon => QuestionHorizon.fromString(
+        _parseNullableString(queryConfig['question_horizon']),
+      );
+  List<String> get frontierConstraints =>
+      _parseStringList(queryConfig['frontier_constraints']);
   double? get autoDeclineThreshold {
     final parsed = _parseDouble(queryConfig['auto_decline_threshold']);
     if (parsed == null || parsed.isNaN || parsed <= 0.0) return null;
     return parsed.clamp(0.0, 1.0);
+  }
+
+  /// Counts completed paper analyses updated after [lastSynthesizedAt].
+  /// When [lastSynthesizedAt] is null, counts all completed analyses.
+  int countAnalysesSinceLastSynthesis(List<IncludedPaperItem> papers) {
+    final watermark = lastSynthesizedAt?.toUtc();
+    var count = 0;
+    for (final item in papers) {
+      final analysis = item.analysis;
+      if (analysis == null || analysis.status != AnalysisStatus.completed) {
+        continue;
+      }
+      if (watermark == null || analysis.updatedAt.toUtc().isAfter(watermark)) {
+        count += 1;
+      }
+    }
+    return count;
   }
 
   AreaRefinementSuggestion? get pendingSuggestions {
@@ -472,6 +661,7 @@ class ScientificArea {
           ? json['scan_enabled'] as bool
           : true,
       lastScannedAt: _parseDateTime(json['last_scanned_at']),
+      lastSynthesizedAt: _parseDateTime(json['last_synthesized_at']),
       createdAt: _parseDateTime(json['created_at']) ?? now,
       updatedAt: _parseDateTime(json['updated_at']) ?? now,
     );
@@ -485,6 +675,7 @@ class ScientificArea {
         'query_config': queryConfig,
         'scan_enabled': scanEnabled,
         'last_scanned_at': lastScannedAt?.toUtc().toIso8601String(),
+        'last_synthesized_at': lastSynthesizedAt?.toUtc().toIso8601String(),
         'created_at': createdAt.toUtc().toIso8601String(),
         'updated_at': updatedAt.toUtc().toIso8601String(),
       };
@@ -495,6 +686,7 @@ class ScientificArea {
     Map<String, dynamic>? queryConfig,
     bool? scanEnabled,
     DateTime? lastScannedAt,
+    DateTime? lastSynthesizedAt,
     DateTime? updatedAt,
   }) {
     return ScientificArea(
@@ -505,6 +697,7 @@ class ScientificArea {
       queryConfig: queryConfig ?? this.queryConfig,
       scanEnabled: scanEnabled ?? this.scanEnabled,
       lastScannedAt: lastScannedAt ?? this.lastScannedAt,
+      lastSynthesizedAt: lastSynthesizedAt ?? this.lastSynthesizedAt,
       createdAt: createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
     );
@@ -672,6 +865,39 @@ class Work {
     if (names.isEmpty) return 'Unknown authors';
     if (names.length <= 3) return names.join(', ');
     return '${names.take(3).join(', ')} et al.';
+  }
+
+  /// First author's last name for inline citations (e.g. `"Lovelace"`).
+  String get firstAuthorLastName {
+    final first = authors
+        .map((Author a) => a.name.trim())
+        .firstWhere((String n) => n.isNotEmpty, orElse: () => '');
+    if (first.isEmpty) return 'Unknown';
+    if (first.contains(',')) {
+      final beforeComma = first.split(',').first.trim();
+      if (beforeComma.isNotEmpty) return beforeComma;
+    }
+    final parts = first.split(RegExp(r'\s+'));
+    return parts.isNotEmpty ? parts.last : first;
+  }
+
+  /// Compact inline citation label (e.g. `"Lovelace et al., 2026 · T1"`).
+  String shortAuthorYearLabel({CorpusTier? tier}) {
+    final nonEmptyCount = authors
+        .map((Author a) => a.name.trim())
+        .where((String n) => n.isNotEmpty)
+        .length;
+    final authorPart = nonEmptyCount > 1
+        ? '$firstAuthorLastName et al.'
+        : firstAuthorLastName;
+    final yearPart = publishedAt != null ? ', ${publishedAt!.year}' : '';
+    final tierPart = switch (tier) {
+      CorpusTier.coreAnchor => ' · T1',
+      CorpusTier.peripheralBridging => ' · T2',
+      CorpusTier.negativeBoundary => ' · NB',
+      null => '',
+    };
+    return '$authorPart$yearPart$tierPart';
   }
 
   factory Work.fromJson(Map<String, dynamic> json) {
@@ -1066,6 +1292,199 @@ class PaperRelation {
   }
 }
 
+class BridgeRecipe {
+  const BridgeRecipe({
+    this.t1Chassis = '',
+    this.t2Intrusion = '',
+    this.droppedLeap = '',
+  });
+
+  final String t1Chassis;
+  final String t2Intrusion;
+  final String droppedLeap;
+
+  bool get isNotEmpty =>
+      t1Chassis.trim().isNotEmpty ||
+      t2Intrusion.trim().isNotEmpty ||
+      droppedLeap.trim().isNotEmpty;
+
+  factory BridgeRecipe.fromJson(Map<String, dynamic> json) {
+    return BridgeRecipe(
+      t1Chassis: _parseString(json['t1_chassis']).trim(),
+      t2Intrusion: _parseString(json['t2_intrusion']).trim(),
+      droppedLeap: _parseString(json['dropped_leap']).trim(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        't1_chassis': t1Chassis,
+        't2_intrusion': t2Intrusion,
+        'dropped_leap': droppedLeap,
+      };
+}
+
+class QuestionLineageEdge {
+  const QuestionLineageEdge({
+    required this.id,
+    required this.areaId,
+    required this.parentQuestionId,
+    required this.childQuestionId,
+    required this.relationType,
+    this.rationale,
+    required this.createdAt,
+  });
+
+  final String id;
+  final String areaId;
+  final String parentQuestionId;
+  final String childQuestionId;
+  final LineageRelationType relationType;
+  final String? rationale;
+  final DateTime createdAt;
+
+  factory QuestionLineageEdge.fromJson(Map<String, dynamic> json) {
+    return QuestionLineageEdge(
+      id: _parseString(json['id']),
+      areaId: _parseString(json['area_id']),
+      parentQuestionId: _parseString(json['parent_question_id']),
+      childQuestionId: _parseString(json['child_question_id']),
+      relationType: LineageRelationType.fromString(
+        _parseNullableString(json['relation_type']),
+      ),
+      rationale: _parseNullableString(json['rationale']),
+      createdAt: _parseDateTime(json['created_at']) ?? DateTime.now().toUtc(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'id': id,
+        'area_id': areaId,
+        'parent_question_id': parentQuestionId,
+        'child_question_id': childQuestionId,
+        'relation_type': relationType.value,
+        'rationale': rationale,
+        'created_at': createdAt.toUtc().toIso8601String(),
+      };
+}
+
+class QuestionEvidenceItem {
+  const QuestionEvidenceItem({
+    required this.id,
+    required this.questionId,
+    required this.areaId,
+    required this.workId,
+    required this.evidenceRole,
+    this.polarity = EvidencePolarity.supporting,
+    this.confidence = 0.8,
+    required this.findingNote,
+    required this.createdAt,
+    required this.updatedAt,
+    this.work,
+    this.candidateDecidedAt,
+    this.corpusTier,
+  });
+
+  final String id;
+  final String questionId;
+  final String areaId;
+  final String workId;
+  final EvidenceRole evidenceRole;
+  final EvidencePolarity polarity;
+  final double confidence;
+  final String findingNote;
+  final DateTime createdAt;
+  final DateTime updatedAt;
+  final Work? work;
+  final DateTime? candidateDecidedAt;
+  final CorpusTier? corpusTier;
+
+  DateTime? get workPublishedAt => work?.publishedAt;
+
+  factory QuestionEvidenceItem.fromJson(Map<String, dynamic> json) {
+    final now = DateTime.now().toUtc();
+    final workRaw = json['works'];
+    final rawTier = _parseNullableString(json['corpus_tier']);
+    CorpusTier? parsedTier;
+    if (rawTier == 't1' || rawTier == 'core_anchor') {
+      parsedTier = CorpusTier.coreAnchor;
+    } else if (rawTier == 't2' || rawTier == 'peripheral_bridging') {
+      parsedTier = CorpusTier.peripheralBridging;
+    } else if (rawTier == 'nb' || rawTier == 'negative_boundary') {
+      parsedTier = CorpusTier.negativeBoundary;
+    }
+    return QuestionEvidenceItem(
+      id: _parseString(json['id']),
+      questionId: _parseString(json['question_id']),
+      areaId: _parseString(json['area_id']),
+      workId: _parseString(json['work_id']),
+      evidenceRole: EvidenceRole.fromString(
+        _parseNullableString(json['evidence_role']),
+      ),
+      polarity: EvidencePolarity.fromString(
+        _parseNullableString(json['polarity']),
+      ),
+      confidence: (_parseDouble(json['confidence']) ?? 0.8).clamp(0.0, 1.0),
+      findingNote: _parseString(json['finding_note']),
+      createdAt: _parseDateTime(json['created_at']) ?? now,
+      updatedAt: _parseDateTime(json['updated_at']) ?? now,
+      work: workRaw is Map<Object?, Object?>
+          ? Work.fromJson(_parseMap(workRaw))
+          : null,
+      candidateDecidedAt: _parseDateTime(json['candidate_decided_at']),
+      corpusTier: parsedTier,
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'id': id,
+        'question_id': questionId,
+        'area_id': areaId,
+        'work_id': workId,
+        'evidence_role': evidenceRole.value,
+        'polarity': polarity.value,
+        'confidence': confidence,
+        'finding_note': findingNote,
+        'created_at': createdAt.toUtc().toIso8601String(),
+        'updated_at': updatedAt.toUtc().toIso8601String(),
+        if (work != null) 'works': work!.toJson(),
+        if (candidateDecidedAt != null)
+          'candidate_decided_at': candidateDecidedAt!.toUtc().toIso8601String(),
+        if (corpusTier != null)
+          'corpus_tier': switch (corpusTier!) {
+            CorpusTier.coreAnchor => 't1',
+            CorpusTier.peripheralBridging => 't2',
+            CorpusTier.negativeBoundary => 'nb',
+          },
+      };
+
+  QuestionEvidenceItem copyWith({
+    EvidenceRole? evidenceRole,
+    EvidencePolarity? polarity,
+    double? confidence,
+    String? findingNote,
+    DateTime? updatedAt,
+    Work? work,
+    DateTime? candidateDecidedAt,
+    CorpusTier? corpusTier,
+  }) {
+    return QuestionEvidenceItem(
+      id: id,
+      questionId: questionId,
+      areaId: areaId,
+      workId: workId,
+      evidenceRole: evidenceRole ?? this.evidenceRole,
+      polarity: polarity ?? this.polarity,
+      confidence: confidence ?? this.confidence,
+      findingNote: findingNote ?? this.findingNote,
+      createdAt: createdAt,
+      updatedAt: updatedAt ?? this.updatedAt,
+      work: work ?? this.work,
+      candidateDecidedAt: candidateDecidedAt ?? this.candidateDecidedAt,
+      corpusTier: corpusTier ?? this.corpusTier,
+    );
+  }
+}
+
 class ScientificQuestion {
   const ScientificQuestion({
     required this.id,
@@ -1076,6 +1495,22 @@ class ScientificQuestion {
     this.momentumScore = 0,
     required this.createdAt,
     required this.updatedAt,
+    this.archetype,
+    this.tierProfile,
+    this.impactScore,
+    this.impactRationale,
+    this.feasibilityScore,
+    this.feasibilityRationale,
+    this.unlockSummary,
+    this.firstWedge,
+    this.bridgeRecipe,
+    this.isPinned = false,
+    this.researcherNote,
+    this.boundaryReason,
+    this.isParetoNonDominated = false,
+    this.evidence = const <QuestionEvidenceItem>[],
+    this.parentEdges = const <QuestionLineageEdge>[],
+    this.childEdges = const <QuestionLineageEdge>[],
     this.events = const <QuestionEvent>[],
   });
 
@@ -1087,7 +1522,86 @@ class ScientificQuestion {
   final double momentumScore;
   final DateTime createdAt;
   final DateTime updatedAt;
+  final QuestionArchetype? archetype;
+  final QuestionTierProfile? tierProfile;
+  final int? impactScore;
+  final String? impactRationale;
+  final int? feasibilityScore;
+  final String? feasibilityRationale;
+  final String? unlockSummary;
+  final String? firstWedge;
+  final BridgeRecipe? bridgeRecipe;
+  final bool isPinned;
+  final String? researcherNote;
+  final String? boundaryReason;
+  final bool isParetoNonDominated;
+  final List<QuestionEvidenceItem> evidence;
+  final List<QuestionLineageEdge> parentEdges;
+  final List<QuestionLineageEdge> childEdges;
   final List<QuestionEvent> events;
+
+  bool get isActiveFrontier => status.isActiveFrontier;
+  bool get hasParetoCoordinates =>
+      impactScore != null && feasibilityScore != null;
+
+  /// Marks every active question with `(feasibilityScore, impactScore)` that is
+  /// not strictly dominated by another active question on both axes.
+  static List<ScientificQuestion> computeParetoHullFlags(
+    List<ScientificQuestion> questions,
+  ) {
+    final candidates = <ScientificQuestion>[
+      for (final q in questions)
+        if (q.isActiveFrontier && q.hasParetoCoordinates) q,
+    ];
+    final nonDominatedIds = <String>{};
+    for (final a in candidates) {
+      var dominated = false;
+      for (final b in candidates) {
+        if (identical(a, b) || a.id == b.id) continue;
+        final bFeas = b.feasibilityScore!;
+        final aFeas = a.feasibilityScore!;
+        final bImp = b.impactScore!;
+        final aImp = a.impactScore!;
+        if (bFeas >= aFeas &&
+            bImp >= aImp &&
+            (bFeas > aFeas || bImp > aImp)) {
+          dominated = true;
+          break;
+        }
+      }
+      if (!dominated) {
+        nonDominatedIds.add(a.id);
+      }
+    }
+    return <ScientificQuestion>[
+      for (final q in questions)
+        q.copyWith(isParetoNonDominated: nonDominatedIds.contains(q.id)),
+    ];
+  }
+
+  /// Extracts non-dominated active questions sorted by `feasibilityScore ASC`,
+  /// then `impactScore DESC`, then `momentumScore DESC`.
+  static List<ScientificQuestion> extractSortedParetoHull(
+    List<ScientificQuestion> questions,
+  ) {
+    final flagged = computeParetoHullFlags(questions);
+    final hull = flagged
+        .where(
+          (ScientificQuestion q) =>
+              q.isActiveFrontier &&
+              q.hasParetoCoordinates &&
+              q.isParetoNonDominated,
+        )
+        .toList();
+    hull.sort((ScientificQuestion a, ScientificQuestion b) {
+      final byFeas = a.feasibilityScore!.compareTo(b.feasibilityScore!);
+      if (byFeas != 0) return byFeas;
+      final byImp = b.impactScore!.compareTo(a.impactScore!);
+      if (byImp != 0) return byImp;
+      return b.momentumScore.compareTo(a.momentumScore);
+    });
+    return hull;
+  }
 
   factory ScientificQuestion.fromJson(Map<String, dynamic> json) {
     final now = DateTime.now().toUtc();
@@ -1100,6 +1614,21 @@ class ScientificQuestion {
         }
       }
     }
+    final evidenceRaw = json['question_evidence'];
+    final evidence = <QuestionEvidenceItem>[];
+    if (evidenceRaw is List<Object?>) {
+      for (final item in evidenceRaw) {
+        if (item is Map<Object?, Object?>) {
+          evidence.add(QuestionEvidenceItem.fromJson(_parseMap(item)));
+        }
+      }
+    }
+    final rawBridge = json['bridge_recipe'];
+    BridgeRecipe? bridgeRecipe;
+    if (rawBridge is Map<Object?, Object?> && rawBridge.isNotEmpty) {
+      final parsed = BridgeRecipe.fromJson(_parseMap(rawBridge));
+      if (parsed.isNotEmpty) bridgeRecipe = parsed;
+    }
     return ScientificQuestion(
       id: _parseString(json['id']),
       areaId: _parseString(json['area_id']),
@@ -1109,6 +1638,26 @@ class ScientificQuestion {
       momentumScore: _parseDouble(json['momentum_score']) ?? 0,
       createdAt: _parseDateTime(json['created_at']) ?? now,
       updatedAt: _parseDateTime(json['updated_at']) ?? now,
+      archetype: QuestionArchetype.tryFromString(
+        _parseNullableString(json['archetype']),
+      ),
+      tierProfile: QuestionTierProfile.tryFromString(
+        _parseNullableString(json['tier_profile']),
+      ),
+      impactScore: _parseNullableInt(json['impact_score']),
+      impactRationale: _parseNullableString(json['impact_rationale']),
+      feasibilityScore: _parseNullableInt(json['feasibility_score']),
+      feasibilityRationale: _parseNullableString(json['feasibility_rationale']),
+      unlockSummary: _parseNullableString(json['unlock_summary']),
+      firstWedge: _parseNullableString(json['first_wedge']),
+      bridgeRecipe: bridgeRecipe,
+      isPinned: json['is_pinned'] is bool ? json['is_pinned'] as bool : false,
+      researcherNote: _parseNullableString(json['researcher_note']),
+      boundaryReason: _parseNullableString(json['boundary_reason']),
+      isParetoNonDominated: json['is_pareto_non_dominated'] is bool
+          ? json['is_pareto_non_dominated'] as bool
+          : false,
+      evidence: evidence,
       events: events,
     );
   }
@@ -1122,21 +1671,78 @@ class ScientificQuestion {
         'momentum_score': momentumScore,
         'created_at': createdAt.toUtc().toIso8601String(),
         'updated_at': updatedAt.toUtc().toIso8601String(),
+        if (archetype != null) 'archetype': archetype!.value,
+        if (tierProfile != null) 'tier_profile': tierProfile!.value,
+        if (impactScore != null) 'impact_score': impactScore,
+        if (impactRationale != null) 'impact_rationale': impactRationale,
+        if (feasibilityScore != null) 'feasibility_score': feasibilityScore,
+        if (feasibilityRationale != null)
+          'feasibility_rationale': feasibilityRationale,
+        if (unlockSummary != null) 'unlock_summary': unlockSummary,
+        if (firstWedge != null) 'first_wedge': firstWedge,
+        if (bridgeRecipe != null) 'bridge_recipe': bridgeRecipe!.toJson(),
+        'is_pinned': isPinned,
+        if (researcherNote != null) 'researcher_note': researcherNote,
+        if (boundaryReason != null) 'boundary_reason': boundaryReason,
+        if (evidence.isNotEmpty)
+          'question_evidence':
+              evidence.map((QuestionEvidenceItem e) => e.toJson()).toList(),
         if (events.isNotEmpty)
           'question_events':
               events.map((QuestionEvent e) => e.toJson()).toList(),
       };
 
-  ScientificQuestion copyWith({List<QuestionEvent>? events}) {
+  ScientificQuestion copyWith({
+    String? questionText,
+    String? rationale,
+    QuestionStatus? status,
+    double? momentumScore,
+    DateTime? updatedAt,
+    QuestionArchetype? archetype,
+    QuestionTierProfile? tierProfile,
+    int? impactScore,
+    String? impactRationale,
+    int? feasibilityScore,
+    String? feasibilityRationale,
+    String? unlockSummary,
+    String? firstWedge,
+    BridgeRecipe? bridgeRecipe,
+    bool? isPinned,
+    String? researcherNote,
+    bool clearResearcherNote = false,
+    String? boundaryReason,
+    bool? isParetoNonDominated,
+    List<QuestionEvidenceItem>? evidence,
+    List<QuestionLineageEdge>? parentEdges,
+    List<QuestionLineageEdge>? childEdges,
+    List<QuestionEvent>? events,
+  }) {
     return ScientificQuestion(
       id: id,
       areaId: areaId,
-      questionText: questionText,
-      rationale: rationale,
-      status: status,
-      momentumScore: momentumScore,
+      questionText: questionText ?? this.questionText,
+      rationale: rationale ?? this.rationale,
+      status: status ?? this.status,
+      momentumScore: momentumScore ?? this.momentumScore,
       createdAt: createdAt,
-      updatedAt: updatedAt,
+      updatedAt: updatedAt ?? this.updatedAt,
+      archetype: archetype ?? this.archetype,
+      tierProfile: tierProfile ?? this.tierProfile,
+      impactScore: impactScore ?? this.impactScore,
+      impactRationale: impactRationale ?? this.impactRationale,
+      feasibilityScore: feasibilityScore ?? this.feasibilityScore,
+      feasibilityRationale: feasibilityRationale ?? this.feasibilityRationale,
+      unlockSummary: unlockSummary ?? this.unlockSummary,
+      firstWedge: firstWedge ?? this.firstWedge,
+      bridgeRecipe: bridgeRecipe ?? this.bridgeRecipe,
+      isPinned: isPinned ?? this.isPinned,
+      researcherNote:
+          clearResearcherNote ? null : (researcherNote ?? this.researcherNote),
+      boundaryReason: boundaryReason ?? this.boundaryReason,
+      isParetoNonDominated: isParetoNonDominated ?? this.isParetoNonDominated,
+      evidence: evidence ?? this.evidence,
+      parentEdges: parentEdges ?? this.parentEdges,
+      childEdges: childEdges ?? this.childEdges,
       events: events ?? this.events,
     );
   }
@@ -1605,6 +2211,7 @@ class UserLlmSettings {
     required this.userId,
     this.models = const <String, String>{},
     this.prompts = const <String, String>{},
+    this.thinkingLevels = const <String, String>{},
     this.institutional = const InstitutionalAccessSettings(),
     this.updatedAt,
   });
@@ -1612,6 +2219,7 @@ class UserLlmSettings {
   final String userId;
   final Map<String, String> models;
   final Map<String, String> prompts;
+  final Map<String, String> thinkingLevels;
   final InstitutionalAccessSettings institutional;
   final DateTime? updatedAt;
 
@@ -1625,6 +2233,7 @@ class UserLlmSettings {
       userId: _parseString(json['user_id']),
       models: _parseStringMap(json['models']),
       prompts: _parseStringMap(json['prompts']),
+      thinkingLevels: _parseStringMap(json['thinking_levels']),
       institutional: rawInstitutional is Map<Object?, Object?>
           ? InstitutionalAccessSettings.fromJson(_parseMap(rawInstitutional))
           : const InstitutionalAccessSettings(),
@@ -1636,6 +2245,7 @@ class UserLlmSettings {
         'user_id': userId,
         'models': models,
         'prompts': prompts,
+        'thinking_levels': thinkingLevels,
         'institutional': institutional.toJson(),
         'updated_at': updatedAt?.toUtc().toIso8601String(),
       };
@@ -1651,6 +2261,17 @@ class UserLlmSettings {
     return fallback;
   }
 
+  String thinkingLevelForSlot(
+    String slotKey, {
+    String fallback = 'xhigh',
+  }) {
+    final override = thinkingLevels[slotKey]?.trim().toLowerCase();
+    if (override != null && override.isNotEmpty) {
+      return override;
+    }
+    return fallback;
+  }
+
   String? customPromptFor(String promptKey) {
     final raw = prompts[promptKey]?.trim();
     if (raw == null || raw.isEmpty) return null;
@@ -1660,6 +2281,7 @@ class UserLlmSettings {
   UserLlmSettings copyWith({
     Map<String, String>? models,
     Map<String, String>? prompts,
+    Map<String, String>? thinkingLevels,
     InstitutionalAccessSettings? institutional,
     DateTime? updatedAt,
   }) {
@@ -1667,6 +2289,7 @@ class UserLlmSettings {
       userId: userId,
       models: models ?? this.models,
       prompts: prompts ?? this.prompts,
+      thinkingLevels: thinkingLevels ?? this.thinkingLevels,
       institutional: institutional ?? this.institutional,
       updatedAt: updatedAt ?? this.updatedAt,
     );

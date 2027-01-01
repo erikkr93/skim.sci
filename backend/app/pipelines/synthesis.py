@@ -1,31 +1,37 @@
-"""Per-area synthesis pipeline generating insights and living frontier updates."""
+"""Per-area v2 synthesis pipeline: Area Decomposition & Frontier Lineage DAG."""
 
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 from app.config import Settings
-from app.db import SkimRepository
+from app.db import SkimRepository, parse_vector
 from app.gemini_client import GeminiClient
 from app.models import AreaSynthesisAnswerOutput
 
 logger = logging.getLogger(__name__)
 
 _VALID_SYNTHESIS_TARGETS = {"all", "insights", "frontier"}
+_ACTIVE_QUESTION_STATUSES = frozenset({"open", "active", "partially_addressed"})
+_HIGH_SIGNAL_RELATIONS = frozenset({"borrows_method", "contradicts"})
 
 
 def _load_user_llm_settings(repo: Any, area: dict[str, Any]) -> dict[str, dict[str, str]]:
     user_id = area.get("user_id")
     getter = getattr(repo, "get_user_llm_settings", None)
     if not user_id or not callable(getter):
-        return {"models": {}, "prompts": {}}
+        return {"models": {}, "prompts": {}, "thinking_levels": {}}
     raw = getter(str(user_id))
     if not isinstance(raw, dict):
-        return {"models": {}, "prompts": {}}
+        return {"models": {}, "prompts": {}, "thinking_levels": {}}
     models = raw.get("models") if isinstance(raw.get("models"), dict) else {}
     prompts = raw.get("prompts") if isinstance(raw.get("prompts"), dict) else {}
-    return {"models": models, "prompts": prompts}
+    thinking = (
+        raw.get("thinking_levels") if isinstance(raw.get("thinking_levels"), dict) else {}
+    )
+    return {"models": models, "prompts": prompts, "thinking_levels": thinking}
 
 
 def _sort_key_newest_first(item: dict[str, Any]) -> str:
@@ -33,6 +39,258 @@ def _sort_key_newest_first(item: dict[str, Any]) -> str:
     published = str(work.get("published_at") or "").strip()
     discovered = str(item.get("discovered_at") or "").strip()
     return published or discovered
+
+
+def _item_tags(item: dict[str, Any]) -> set[str]:
+    analysis = item.get("analysis") if isinstance(item.get("analysis"), dict) else {}
+    tags: set[str] = set()
+    for field in ("methods_tags", "datasets_tags"):
+        raw = analysis.get(field) or []
+        for t in raw:
+            norm = str(t).strip().lower()
+            if norm:
+                tags.add(norm)
+    return tags
+
+
+def _item_novelty(item: dict[str, Any]) -> float:
+    analysis = item.get("analysis") if isinstance(item.get("analysis"), dict) else {}
+    try:
+        return float(analysis.get("novelty_score") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def select_diverse_t2_papers(
+    p2_items: list[dict[str, Any]],
+    t1_items: list[dict[str, Any]],
+    paper_relations: list[dict[str, Any]] | None = None,
+    *,
+    max_p2_papers: int = 40,
+) -> list[dict[str, Any]]:
+    """Select up to max_p2_papers diverse T2 bridging works using 3 buckets.
+
+    Bucket 1 (~40%): newest T2 papers by published_at.
+    Bucket 2 (~35%): highest-novelty or borrows_method / contradicts T2 papers.
+    Bucket 3 (~25%): greedy set-cover over methods_tags / datasets_tags not covered by T1.
+    """
+    cap = max(0, max_p2_papers)
+    if cap == 0 or not p2_items:
+        return []
+    ordered_recent = sorted(p2_items, key=_sort_key_newest_first, reverse=True)
+    if len(ordered_recent) <= cap:
+        return ordered_recent
+
+    selected: list[dict[str, Any]] = []
+    selected_ids: set[str] = set()
+
+    def _add(item: dict[str, Any]) -> bool:
+        wid = str(item.get("work_id") or "")
+        if wid in selected_ids:
+            return False
+        selected.append(item)
+        if wid:
+            selected_ids.add(wid)
+        return True
+
+    # Bucket 1: ~40% newest
+    n_recent = max(1, round(cap * 0.40))
+    for item in ordered_recent:
+        if len(selected) >= min(n_recent, cap):
+            break
+        _add(item)
+
+    if len(selected) >= cap:
+        return selected
+
+    # Bucket 2: ~35% highest-novelty / borrows_method / contradicts
+    high_signal_wids: set[str] = set()
+    for rel in paper_relations or []:
+        if str(rel.get("relation_type") or "") in _HIGH_SIGNAL_RELATIONS:
+            src = str(rel.get("source_work_id") or "")
+            tgt = str(rel.get("target_work_id") or "")
+            if src:
+                high_signal_wids.add(src)
+            if tgt:
+                high_signal_wids.add(tgt)
+
+    n_signal = round(cap * 0.35)
+    signal_target = min(cap, len(selected) + n_signal)
+    remaining_for_signal = [
+        item for item in ordered_recent if str(item.get("work_id") or "") not in selected_ids
+    ]
+    remaining_for_signal.sort(
+        key=lambda item: (
+            1 if str(item.get("work_id") or "") in high_signal_wids else 0,
+            _item_novelty(item),
+            _sort_key_newest_first(item),
+        ),
+        reverse=True,
+    )
+    for item in remaining_for_signal:
+        if len(selected) >= signal_target:
+            break
+        _add(item)
+
+    if len(selected) >= cap:
+        return selected
+
+    # Bucket 3: ~25% greedy set-cover over methods_tags / datasets_tags uncovered by T1
+    covered_tags: set[str] = set()
+    for t1 in t1_items:
+        covered_tags.update(_item_tags(t1))
+    for item in selected:
+        covered_tags.update(_item_tags(item))
+
+    pool = [
+        item for item in ordered_recent if str(item.get("work_id") or "") not in selected_ids
+    ]
+    while len(selected) < cap and pool:
+        best_idx = -1
+        best_gain = 0
+        best_tie = (-1.0, "")
+        for idx, item in enumerate(pool):
+            gain = len(_item_tags(item) - covered_tags)
+            tie = (_item_novelty(item), _sort_key_newest_first(item))
+            if gain > best_gain or (gain == best_gain and gain > 0 and tie > best_tie):
+                best_idx = idx
+                best_gain = gain
+                best_tie = tie
+        if best_idx < 0:
+            break
+        chosen = pool.pop(best_idx)
+        _add(chosen)
+        covered_tags.update(_item_tags(chosen))
+
+    # Fill any remaining slots with highest-novelty / newest leftovers.
+    if len(selected) < cap and pool:
+        pool.sort(
+            key=lambda item: (_sort_key_newest_first(item), _item_novelty(item)),
+            reverse=True,
+        )
+        for item in pool:
+            if len(selected) >= cap:
+                break
+            _add(item)
+
+    return selected
+
+
+def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
+    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
+        return 0.0
+    dot = sum(a * b for a, b in zip(vec_a, vec_b, strict=True))
+    norm_a = math.sqrt(sum(a * a for a in vec_a))
+    norm_b = math.sqrt(sum(b * b for b in vec_b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def compute_duplicate_question_pairs(
+    questions: list[dict[str, Any]],
+    *,
+    threshold: float = 0.80,
+) -> list[dict[str, Any]]:
+    """Return active question pairs whose embedding cosine similarity >= threshold."""
+    embedded: list[tuple[dict[str, Any], list[float]]] = []
+    for q in questions:
+        vec = parse_vector(q.get("embedding"))
+        if vec is not None and q.get("id"):
+            embedded.append((q, vec))
+    pairs: list[dict[str, Any]] = []
+    for i in range(len(embedded)):
+        q_a, vec_a = embedded[i]
+        for j in range(i + 1, len(embedded)):
+            q_b, vec_b = embedded[j]
+            sim = _cosine_similarity(vec_a, vec_b)
+            if sim >= threshold:
+                pairs.append(
+                    {
+                        "question_id_a": str(q_a["id"]),
+                        "question_text_a": str(q_a.get("question_text") or ""),
+                        "question_id_b": str(q_b["id"]),
+                        "question_text_b": str(q_b.get("question_text") or ""),
+                        "cosine_similarity": round(sim, 4),
+                    }
+                )
+    pairs.sort(key=lambda p: p["cosine_similarity"], reverse=True)
+    return pairs
+
+
+def compute_pareto_hull_summary(questions: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute non-dominated Pareto hull and sparse region hints over active questions."""
+    scored: list[dict[str, Any]] = []
+    unscored_count = 0
+    for q in questions:
+        imp = q.get("impact_score")
+        fea = q.get("feasibility_score")
+        if isinstance(imp, int | float) and isinstance(fea, int | float):
+            scored.append(
+                {
+                    "id": str(q.get("id") or ""),
+                    "question_text": str(q.get("question_text") or ""),
+                    "impact_score": int(imp),
+                    "feasibility_score": int(fea),
+                    "tier_profile": q.get("tier_profile"),
+                    "archetype": q.get("archetype"),
+                }
+            )
+        else:
+            unscored_count += 1
+
+    non_dominated: list[dict[str, Any]] = []
+    for item in scored:
+        imp, fea = item["impact_score"], item["feasibility_score"]
+        dominated = any(
+            other is not item
+            and other["impact_score"] >= imp
+            and other["feasibility_score"] >= fea
+            and (other["impact_score"] > imp or other["feasibility_score"] > fea)
+            for other in scored
+        )
+        if not dominated:
+            non_dominated.append(item)
+    non_dominated.sort(key=lambda x: (x["feasibility_score"], -x["impact_score"]))
+
+    quadrants = {
+        "strategic_pareto_4_5": sum(
+            1 for q in scored if q["impact_score"] >= 4 and q["feasibility_score"] >= 4
+        ),
+        "moonshots_high_impact_low_feas": sum(
+            1 for q in scored if q["impact_score"] >= 4 and q["feasibility_score"] <= 2
+        ),
+        "quick_wins_low_impact_high_feas": sum(
+            1 for q in scored if q["impact_score"] <= 2 and q["feasibility_score"] >= 4
+        ),
+        "mid_bridge_zone": sum(
+            1 for q in scored if q["impact_score"] >= 3 and q["feasibility_score"] == 3
+        ),
+    }
+    sparse_regions = [name for name, count in quadrants.items() if count == 0]
+    return {
+        "active_count": len(questions),
+        "scored_count": len(scored),
+        "unscored_count": unscored_count,
+        "non_dominated_frontier": non_dominated,
+        "quadrant_counts": quadrants,
+        "sparse_regions": sparse_regions,
+    }
+
+
+def _format_decomposition_markdown(
+    answers: list[dict[str, Any]],
+    question_texts: dict[str, str],
+) -> str:
+    sections: list[str] = []
+    for ans in answers:
+        qid = str(ans.get("question_id") or "")
+        body = str(ans.get("answer_markdown") or "").strip()
+        if not body:
+            continue
+        heading = question_texts.get(qid) or qid or "Section"
+        sections.append(f"### {heading}\n{body}")
+    return "\n\n".join(sections)
 
 
 def _enrich_item_answers(
@@ -86,11 +344,12 @@ def synthesize_area_overview(
     gemini: GeminiClient,
     settings: Settings,
     max_seed_papers: int = 100,
-    max_p2_papers: int = 30,
+    max_p2_papers: int = 40,
     target: str = "all",
     model_override: str | None = None,
+    thinking_level_override: str | None = None,
 ) -> dict[str, Any]:
-    """Generate and persist area-wide synthesis insights and/or frontier question mutations."""
+    """Generate and persist Stage 1 decomposition and/or Stage 2 frontier DAG mutations."""
     if target not in _VALID_SYNTHESIS_TARGETS:
         raise ValueError(
             f"Invalid synthesis target {target!r}; expected one of "
@@ -134,11 +393,20 @@ def synthesize_area_overview(
     llm_settings = _load_user_llm_settings(repo, area)
     llm_models = llm_settings["models"]
     llm_prompts = llm_settings["prompts"]
+    llm_thinking = llm_settings["thinking_levels"]
+
     effective_override = (
         model_override.strip()
         if isinstance(model_override, str) and model_override.strip()
         else None
     )
+    effective_thinking_override = (
+        thinking_level_override.strip().lower()
+        if isinstance(thinking_level_override, str) and thinking_level_override.strip()
+        else None
+    )
+    default_thinking = getattr(settings, "gemini_synthesis_thinking_level", "xhigh")
+
     insights_model = (
         effective_override
         or llm_models.get("synthesis")
@@ -153,6 +421,17 @@ def synthesize_area_overview(
         or getattr(settings, "gemini_synthesis_model", None)
         or settings.gemini_analysis_model
     )
+    insights_thinking = (
+        effective_thinking_override
+        or llm_thinking.get("synthesis")
+        or default_thinking
+    )
+    frontier_thinking = (
+        effective_thinking_override
+        or llm_thinking.get("frontier")
+        or llm_thinking.get("synthesis")
+        or default_thinking
+    )
 
     seed_items: list[dict[str, Any]] = []
     p2_items: list[dict[str, Any]] = []
@@ -162,10 +441,17 @@ def synthesize_area_overview(
         else:
             p2_items.append(item)
 
+    list_relations = getattr(repo, "list_area_paper_relations", None)
+    all_relations = list(list_relations(area_id)) if callable(list_relations) else []
+
     seed_items.sort(key=_sort_key_newest_first, reverse=True)
-    p2_items.sort(key=_sort_key_newest_first, reverse=True)
     seed_items = seed_items[: max(0, max_seed_papers)]
-    p2_items = p2_items[: max(0, max_p2_papers)]
+    p2_items = select_diverse_t2_papers(
+        p2_items,
+        seed_items,
+        all_relations,
+        max_p2_papers=max_p2_papers,
+    )
 
     extraction_questions = repo.list_area_extraction_questions(area_id, active_only=False)
     question_labels = {
@@ -178,14 +464,44 @@ def synthesize_area_overview(
     valid_work_ids = {
         str(item["work_id"]) for item in (seed_items + p2_items) if item.get("work_id") is not None
     }
+    paper_relations = [
+        rel
+        for rel in all_relations
+        if str(rel.get("source_work_id") or "") in valid_work_ids
+        and str(rel.get("target_work_id") or "") in valid_work_ids
+    ]
 
-    active_frontier_questions = repo.list_area_questions(area_id)
+    all_questions = repo.list_area_questions(area_id)
+    active_frontier_questions = [
+        q
+        for q in all_questions
+        if str(q.get("status") or "open") in _ACTIVE_QUESTION_STATUSES
+    ]
+
+    all_synth_questions_for_headings = synthesis_questions
+    if not all_synth_questions_for_headings and target == "frontier":
+        list_synth = getattr(repo, "list_area_synthesis_questions", None)
+        if callable(list_synth):
+            all_synth_questions_for_headings = list(
+                list_synth(area_id, active_only=False) or []
+            )
+    synth_question_texts = {
+        str(q["id"]): str(q.get("question_text") or q.get("key") or q["id"])
+        for q in all_synth_questions_for_headings
+        if q.get("id") is not None
+    }
 
     answers_saved = 0
+    fresh_stage1_answers: list[dict[str, Any]] = []
     if target in ("all", "insights") and synthesis_questions:
-        synth_kwargs: dict[str, Any] = {"model": insights_model}
+        synth_kwargs: dict[str, Any] = {
+            "model": insights_model,
+            "thinking_level": insights_thinking,
+        }
         if llm_prompts:
             synth_kwargs["prompts"] = llm_prompts
+        if paper_relations:
+            synth_kwargs["paper_relations"] = paper_relations
         batch = gemini.synthesize_area(
             area_name=area_name,
             area_description=area_description,
@@ -201,6 +517,7 @@ def synthesize_area_overview(
             valid_question_ids=valid_question_ids,
             valid_work_ids=valid_work_ids,
         )
+        fresh_stage1_answers = [ans.model_dump() for ans in filtered_answers]
         saved = (
             repo.save_area_synthesis_answers(
                 area_id=area_id,
@@ -216,9 +533,89 @@ def synthesize_area_overview(
 
     question_mutations_applied = 0
     if target in ("all", "frontier"):
-        frontier_kwargs: dict[str, Any] = {"model": frontier_model}
+        stage1_answers_for_stage2 = fresh_stage1_answers
+        if target == "frontier":
+            latest_getter = getattr(repo, "list_latest_area_synthesis_answers", None)
+            if callable(latest_getter):
+                stage1_answers_for_stage2 = list(latest_getter(area_id) or [])
+        area_decomposition_markdown = _format_decomposition_markdown(
+            stage1_answers_for_stage2, synth_question_texts
+        )
+
+        query_config = area.get("query_config") if isinstance(area.get("query_config"), dict) else {}
+        question_horizon = str(query_config.get("question_horizon") or "project").strip()
+        raw_constraints = query_config.get("frontier_constraints")
+        frontier_constraints = (
+            [str(c).strip() for c in raw_constraints if str(c).strip()]
+            if isinstance(raw_constraints, list)
+            else []
+        )
+
+        pinned_examples = [
+            {
+                "id": q.get("id"),
+                "question_text": q.get("question_text"),
+                "archetype": q.get("archetype"),
+                "impact_score": q.get("impact_score"),
+                "feasibility_score": q.get("feasibility_score"),
+                "first_wedge": q.get("first_wedge"),
+            }
+            for q in all_questions
+            if bool(q.get("is_pinned"))
+        ]
+        dismissed_boundaries = [
+            {
+                "id": q.get("id"),
+                "question_text": q.get("question_text"),
+                "boundary_reason": q.get("boundary_reason"),
+            }
+            for q in all_questions
+            if str(q.get("status") or "") == "dismissed"
+        ]
+
+        excluded_getter = getattr(repo, "list_area_excluded_boundaries", None)
+        excluded_rows = (
+            list(excluded_getter(area_id, limit=20) or []) if callable(excluded_getter) else []
+        )
+        excluded_boundary_papers = [
+            {
+                "work_id": row.get("work_id"),
+                "title": (row.get("works") or {}).get("title")
+                if isinstance(row.get("works"), dict)
+                else None,
+                "exclude_reason": row.get("exclude_reason"),
+            }
+            for row in excluded_rows
+        ]
+
+        duplicate_pairs = compute_duplicate_question_pairs(
+            active_frontier_questions, threshold=0.80
+        )
+        pareto_hull_summary = compute_pareto_hull_summary(active_frontier_questions)
+
+        frontier_kwargs: dict[str, Any] = {
+            "model": frontier_model,
+            "thinking_level": frontier_thinking,
+            "question_horizon": question_horizon,
+            "pareto_hull_summary": pareto_hull_summary,
+        }
         if llm_prompts:
             frontier_kwargs["prompts"] = llm_prompts
+        if paper_relations:
+            frontier_kwargs["paper_relations"] = paper_relations
+        if area_decomposition_markdown:
+            frontier_kwargs["area_decomposition_markdown"] = area_decomposition_markdown
+        if frontier_constraints:
+            frontier_kwargs["frontier_constraints"] = frontier_constraints
+        if pinned_examples:
+            frontier_kwargs["pinned_examples"] = pinned_examples
+        if dismissed_boundaries:
+            frontier_kwargs["dismissed_boundaries"] = dismissed_boundaries
+        if excluded_boundary_papers:
+            frontier_kwargs["excluded_boundary_papers"] = excluded_boundary_papers
+        if duplicate_pairs:
+            frontier_kwargs["duplicate_pairs"] = duplicate_pairs
+
         frontier_out = gemini.synthesize_frontier_questions(
             area_name=area_name,
             area_description=area_description,
@@ -230,14 +627,44 @@ def synthesize_area_overview(
         raw_muts = getattr(frontier_out, "question_mutations", None)
         apply_mutations = getattr(repo, "apply_question_mutations", None)
         if isinstance(raw_muts, list) and raw_muts and callable(apply_mutations):
-            applied = apply_mutations(
-                area_id,
-                work_id=None,
-                mutations=raw_muts,
-                embed_fn=getattr(gemini, "embed_text", None),
-                valid_work_ids=valid_work_ids,
-            )
+            work_published_dates = {
+                str(item["work_id"]): (
+                    item["work"].get("published_at")
+                    if isinstance(item.get("work"), dict)
+                    else None
+                )
+                for item in (seed_items + p2_items)
+                if item.get("work_id") is not None
+            }
+            work_embeddings = {
+                str(item["work_id"]): vec
+                for item in (seed_items + p2_items)
+                if item.get("work_id") is not None
+                and isinstance(item.get("work"), dict)
+                and (vec := parse_vector(item["work"].get("embedding"))) is not None
+            }
+            apply_kwargs: dict[str, Any] = {
+                "work_id": None,
+                "mutations": raw_muts,
+                "embed_fn": getattr(gemini, "embed_text", None),
+                "valid_work_ids": valid_work_ids,
+            }
+            if work_published_dates:
+                apply_kwargs["work_published_dates"] = work_published_dates
+            if work_embeddings:
+                apply_kwargs["work_embeddings"] = work_embeddings
+            try:
+                applied = apply_mutations(area_id, **apply_kwargs)
+            except TypeError:
+                # Backward compatibility for simple stubs without v2 kwargs
+                apply_kwargs.pop("work_published_dates", None)
+                apply_kwargs.pop("work_embeddings", None)
+                applied = apply_mutations(area_id, **apply_kwargs)
             question_mutations_applied = len(applied) if isinstance(applied, list) else 0
+
+    mark_synthesized = getattr(repo, "update_area_last_synthesized", None)
+    if callable(mark_synthesized):
+        mark_synthesized(area_id)
 
     return {
         "area_id": area_id,
@@ -250,6 +677,7 @@ def synthesize_area_overview(
         "priority2_count": len(p2_items),
         "model_used": insights_model,
         "frontier_model_used": frontier_model,
+        "thinking_level_used": insights_thinking if target != "frontier" else frontier_thinking,
     }
 
 
@@ -260,6 +688,7 @@ def run_area_synthesis(
     area_id: str | None = None,
     target: str = "all",
     model_override: str | None = None,
+    thinking_level_override: str | None = None,
 ) -> list[dict[str, Any]]:
     """Run area-wide synthesis for each active scientific area with error isolation."""
     if target not in _VALID_SYNTHESIS_TARGETS:
@@ -279,6 +708,7 @@ def run_area_synthesis(
                     settings,
                     target=target,
                     model_override=model_override,
+                    thinking_level_override=thinking_level_override,
                 )
             )
         except Exception as exc:

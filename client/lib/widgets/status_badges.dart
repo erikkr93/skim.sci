@@ -279,6 +279,9 @@ class QuestionStatusBadge extends StatelessWidget {
       QuestionStatus.active => theme.colorScheme.primary,
       QuestionStatus.partiallyAddressed => skimColors.defer,
       QuestionStatus.resolved => skimColors.include,
+      QuestionStatus.split => skimColors.info,
+      QuestionStatus.merged => skimColors.neutral,
+      QuestionStatus.dismissed => skimColors.exclude,
       QuestionStatus.archived => skimColors.neutral,
     };
     return StatusPill(

@@ -11,8 +11,9 @@ class Settings(BaseSettings):
     gemini_api_key: str
     gemini_triage_model: str = "gemini-3.5-flash-lite"
     gemini_analysis_model: str = "gemini-3.5-flash-lite"
-    gemini_synthesis_model: str | None = None
+    gemini_synthesis_model: str | None = "gemini-3.1-pro-preview"
     gemini_frontier_model: str | None = None
+    gemini_synthesis_thinking_level: str = "xhigh"
     gemini_embedding_model: str = "gemini-embedding-001"
     embedding_dimensions: int = 768
     openalex_api_key: str | None = None

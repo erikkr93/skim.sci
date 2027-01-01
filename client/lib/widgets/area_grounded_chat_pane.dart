@@ -45,6 +45,7 @@ class AreaGroundedChatPane extends ConsumerStatefulWidget {
         'Ask across Core Anchors (Tier 1) and Peripheral / Partial (Tier 2) papers...',
     this.draftPrompt,
     this.draftRevision = 0,
+    this.onPromoteAssistantMessage,
   });
 
   final ScientificArea area;
@@ -57,6 +58,7 @@ class AreaGroundedChatPane extends ConsumerStatefulWidget {
   final String composerHintAll;
   final String? draftPrompt;
   final int draftRevision;
+  final ValueChanged<AreaChatMessage>? onPromoteAssistantMessage;
 
   @override
   ConsumerState<AreaGroundedChatPane> createState() =>
@@ -713,6 +715,8 @@ class _AreaGroundedChatPaneState extends ConsumerState<AreaGroundedChatPane> {
                             badgeLabel: widget.badgeLabel,
                             paperById: paperById,
                             onTapPaper: _openPaper,
+                            onPromoteAssistantMessage:
+                                widget.onPromoteAssistantMessage,
                           ),
                         );
                       },
@@ -982,12 +986,14 @@ class _ChatMessageBubble extends StatelessWidget {
     required this.badgeLabel,
     required this.paperById,
     required this.onTapPaper,
+    this.onPromoteAssistantMessage,
   });
 
   final AreaChatMessage message;
   final String badgeLabel;
   final Map<String, IncludedPaperItem> paperById;
   final ValueChanged<String> onTapPaper;
+  final ValueChanged<AreaChatMessage>? onPromoteAssistantMessage;
 
   @override
   Widget build(BuildContext context) {
@@ -1101,6 +1107,24 @@ class _ChatMessageBubble extends StatelessWidget {
                   workIds: message.citedWorkIds,
                   paperById: paperById,
                   onTapPaper: onTapPaper,
+                ),
+              ],
+              if (!isUser && onPromoteAssistantMessage != null) ...<Widget>[
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
+                    ),
+                    onPressed: () => onPromoteAssistantMessage!(message),
+                    icon: const Icon(Icons.add_task_rounded, size: 15),
+                    label: const Text('Promote to Frontier'),
+                  ),
                 ),
               ],
             ],

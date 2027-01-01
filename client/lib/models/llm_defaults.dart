@@ -15,6 +15,7 @@ class LlmModelOption {
 }
 
 const String kDefaultFastModel = 'gemini-3.5-flash-lite';
+const String kDefaultSynthesisModel = 'gemini-3.1-pro-preview';
 const String kRecommendedAdvancedModel = 'gemini-4-carbon';
 const String kRecommendedNeonModel = 'gemini-4-neon';
 
@@ -83,6 +84,70 @@ const List<LlmModelOption> kPresetGeminiModels = <LlmModelOption>[
   ),
 ];
 
+class ThinkingLevelOption {
+  const ThinkingLevelOption({
+    required this.id,
+    required this.label,
+    required this.description,
+  });
+
+  final String id;
+  final String label;
+  final String description;
+}
+
+const String kDefaultSynthesisThinkingLevel = 'xhigh';
+
+const List<ThinkingLevelOption> kThinkingLevelOptions = <ThinkingLevelOption>[
+  ThinkingLevelOption(
+    id: 'minimal',
+    label: 'Minimal',
+    description: 'Fastest turnaround with minimal internal reasoning tokens.',
+  ),
+  ThinkingLevelOption(
+    id: 'low',
+    label: 'Low',
+    description: 'Light reasoning for quick drafts or small corpora.',
+  ),
+  ThinkingLevelOption(
+    id: 'medium',
+    label: 'Medium',
+    description: 'Balanced reasoning depth and latency.',
+  ),
+  ThinkingLevelOption(
+    id: 'high',
+    label: 'High',
+    description: 'Deep cross-paper synthesis and hypothesis evaluation.',
+  ),
+  ThinkingLevelOption(
+    id: 'xhigh',
+    label: 'Extra High',
+    description:
+        'Maximum scientific reasoning depth; recommended default for on-demand Area Decomposition & Frontier DAG.',
+  ),
+];
+
+const Map<String, ({int sectionNumber, String shortTitle})>
+    kCanonicalMonographSections =
+    <String, ({int sectionNumber, String shortTitle})>{
+  'area_regimes_core': (
+    sectionNumber: 1,
+    shortTitle: 'Core Regimes & Defining Invariants',
+  ),
+  'mechanisms_consensus_arc': (
+    sectionNumber: 2,
+    shortTitle: 'Mechanisms & Consensus Arc',
+  ),
+  'structural_bottlenecks_contradictions': (
+    sectionNumber: 3,
+    shortTitle: 'Structural Bottlenecks & Contradictions',
+  ),
+  'capability_envelope_whitespace': (
+    sectionNumber: 4,
+    shortTitle: 'Capability Envelope & Whitespace',
+  ),
+};
+
 class LlmModelSlotMeta {
   const LlmModelSlotMeta({
     required this.key,
@@ -90,6 +155,7 @@ class LlmModelSlotMeta {
     required this.subtitle,
     required this.defaultModel,
     this.recommendsAdvanced = false,
+    this.defaultThinkingLevel,
   });
 
   final String key;
@@ -97,6 +163,9 @@ class LlmModelSlotMeta {
   final String subtitle;
   final String defaultModel;
   final bool recommendsAdvanced;
+  final String? defaultThinkingLevel;
+
+  bool get supportsThinkingLevel => defaultThinkingLevel != null;
 }
 
 const List<LlmModelSlotMeta> kLlmModelSlots = <LlmModelSlotMeta>[
@@ -104,17 +173,19 @@ const List<LlmModelSlotMeta> kLlmModelSlots = <LlmModelSlotMeta>[
     key: 'synthesis',
     title: 'Area synthesis',
     subtitle:
-        'On-demand cross-paper synthesis answers across your Core Anchors (Tier 1 · Defining) and Peripheral / Partial (Tier 2 · Bridging) papers.',
-    defaultModel: kDefaultFastModel,
+        'On-demand 4-part Area Decomposition monograph across Core Anchors (Tier 1 · Defining) and Peripheral / Partial (Tier 2 · Bridging) papers.',
+    defaultModel: kDefaultSynthesisModel,
     recommendsAdvanced: true,
+    defaultThinkingLevel: kDefaultSynthesisThinkingLevel,
   ),
   LlmModelSlotMeta(
     key: 'frontier',
     title: 'Frontier questions',
     subtitle:
-        'On-demand generation and refinement of living scientific frontier questions.',
-    defaultModel: kDefaultFastModel,
+        'On-demand Frontier Lineage DAG evolution, Pareto Impact × Feasibility scoring, and Core × Periphery bridge synthesis.',
+    defaultModel: kDefaultSynthesisModel,
     recommendsAdvanced: true,
+    defaultThinkingLevel: kDefaultSynthesisThinkingLevel,
   ),
   LlmModelSlotMeta(
     key: 'chat',
@@ -243,33 +314,94 @@ const List<LlmPromptTemplateMeta> kLlmPromptTemplates = <LlmPromptTemplateMeta>[
     key: 'synthesize_area_system',
     group: 'Synthesis & Frontier',
     title: 'Area synthesis — System',
-    description: 'Role instruction for synthesizing Insights across included papers.',
+    description:
+        'Role instruction for synthesizing the 4-part Area Decomposition monograph.',
     defaultText:
-        'You are a senior scientific editor writing an area-wide literature synthesis. Treat [TIER 1 · DEFINING — CORE ANCHOR] papers as the primary source of information defining the canonical problem space, baselines, shared assumptions, and core bottlenecks, and treat [TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] papers as bridging context supplying adjacent methods, datasets, counterexamples, and recent extensions. Answer every synthesis question clearly in Markdown using the exact question_id provided. cited_work_ids MUST ONLY contain exact work_id values from the provided papers; never fabricate IDs, claims, or citations. Note when evidence is preliminary or conflicting across papers.',
+        'You are a senior scientific editor producing an Area Decomposition Monograph '
+        '(Stage 1 — Abstraction Lift). Treat [TIER 1 · DEFINING — CORE ANCHOR] papers as '
+        'the primary source defining the canonical domain regimes, baselines, shared '
+        'assumptions, and governing invariants, and treat '
+        '[TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] papers as bridging context supplying '
+        'transferable methods, datasets/assays, counterexamples, and atypical intrusions. '
+        'PROHIBIT paper-by-paper summaries or chronological recap lists. Instead, synthesize '
+        'across papers into structural domain knowledge: (1) core regimes and invariants '
+        '(T1 foundation), (2) established mechanisms, cross-paper consensus, and scientific '
+        'trajectory, (3) structural bottlenecks, failure modes, and unresolved empirical or '
+        'theoretical contradictions, and (4) the method/data capability envelope contrasting '
+        'T1 baselines against T2 bridging intrusions and unexplored whitespace. '
+        'Embed inline [<work_id>] UUID tags immediately after factual claims using exact '
+        'work_id values from the provided papers, and ensure every tagged UUID appears in '
+        'cited_work_ids. Never fabricate IDs, findings, or citations. Explicitly note when '
+        'evidence is preliminary, indirect, or conflicting across papers.',
   ),
   LlmPromptTemplateMeta(
     key: 'synthesize_area_task',
     group: 'Synthesis & Frontier',
     title: 'Area synthesis — Task',
-    description: 'Task instruction guiding tone, structure, and citation format.',
+    description:
+        'Task instruction guiding abstraction lift, structure, and inline [work_id] citations.',
     defaultText:
-        'Answer every synthesis question in concise, well-structured Markdown grounded primarily in the [TIER 1 · DEFINING — CORE ANCHOR] papers and bridged by the [TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] papers. Cite ONLY exact provided work_id values.',
+        'Answer every synthesis question in concise, high-signal, analytical Markdown '
+        'using exact question_id values. Do NOT summarize papers one by one; lift to '
+        'domain regimes, mechanistic tensions, structural bottlenecks, and T1 vs. T2 '
+        'capability whitespace. Place inline [<work_id>] UUID tags immediately after '
+        'factual claims matching cited_work_ids, using ONLY exact provided work_id values.',
   ),
   LlmPromptTemplateMeta(
     key: 'synthesize_frontier_system',
     group: 'Synthesis & Frontier',
     title: 'Frontier synthesis — System',
-    description: 'Role instruction for updating living scientific frontier questions.',
+    description:
+        'Role instruction for evolving the Frontier Lineage DAG, Pareto scores, and bridges.',
     defaultText:
-        'You are a senior scientific strategist maintaining a living research frontier of open scientific questions for a single research area. Treat [TIER 1 · DEFINING — CORE ANCHOR] papers as the intellectual base defining what matters (core claims, recurring limitations, and disputes) and [TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] papers as bridging works supplying transferable methods, datasets, or counterexamples that unlock tractable Core × Periphery recombinations. Propose high-signal, atomic question mutations (create, refine, add_evidence, partially_address, resolve, branch) that sharpen open questions, record real evidence, retire resolved questions, or branch emerging sub-questions. Never fabricate IDs, findings, or citations.',
+        'You are a senior scientific strategist maintaining a living Frontier Lineage DAG '
+        'and Pareto-optimal research portfolio (Stage 2) for a single research area. '
+        'Build directly on the Stage 1 Area Decomposition Monograph, full structured paper '
+        'extractions, inter-paper relations, and [TIER 1 · DEFINING — CORE ANCHOR] vs. '
+        '[TIER 2 · BRIDGING — PERIPHERAL / PARTIAL] tiers.\n'
+        'Portfolio & Scale Calibration:\n'
+        '- Target 5-12 active frontier questions (hard ceiling: 20 active across '
+        'open/active/partially_addressed).\n'
+        '- Calibrate ambition and time horizon strictly to question_horizon: '
+        "'study' (3-6 mo decisive test/calculation), 'project' (6-18 mo flagship paper arc, "
+        "default), or 'program' (2-4 yr multi-milestone initiative).\n"
+        '- Enforce a >=2-paper cross-synthesis floor on newly created or bridged questions '
+        '(unless the area has fewer than 2 included papers) and a concrete, falsifiable '
+        'first_wedge ceiling.\n'
+        '- Respect researcher calibration: match the style and specificity of is_pinned '
+        'examples, steer away from dismissed questions (and their boundary_reason), '
+        'frontier_constraints, and manually excluded negative-boundary papers.\n'
+        'DAG Lineage & Pareto Optimization Operators:\n'
+        '- Use create, refine, add_evidence, partially_address, resolve, branch (1->1+, '
+        'parent stays active), split (1->N>=2, parent retired, partition evidence cleanly), '
+        'merge (N->1 survivor-absorb; prioritize provided high-cosine duplicate_pairs with '
+        'cos >= 0.80; never propose merging two distinct is_pinned questions), bridge '
+        "(2 active parents -> 1 child with archetype='pareto_bridge', "
+        "tier_profile='t1_t2_bridge', BOTH parents stay active, and a non-empty "
+        'bridge_recipe specifying {t1_chassis, t2_intrusion, dropped_leap} — no vague '
+        'linguistic averaging), and archive (never archive is_pinned questions).\n'
+        '- Probe sparse feasibility-impact gaps on the provided Pareto hull summary with '
+        'bridge wedges (high-feasibility T1 chassis × high-impact T2 intrusion).\n'
+        '- Score every created/updated question on impact_score (1-5), feasibility_score '
+        '(1-5), archetype, tier_profile, unlock_summary, and first_wedge.\n'
+        '- Populate evidence_links with exact provided work_id values, refreshing '
+        'finding_note with current hindsight while respecting immutable works.published_at '
+        'chronology. Never fabricate IDs, findings, or citations.',
   ),
   LlmPromptTemplateMeta(
     key: 'synthesize_frontier_task',
     group: 'Synthesis & Frontier',
     title: 'Frontier synthesis — Task',
-    description: 'Task instruction for prioritizing and evolving frontier questions.',
+    description:
+        'Task instruction for DAG lineage operators, Pareto bridging, and hindsight evidence.',
     defaultText:
-        "Review the area's papers and active frontier questions together. Emit concise, non-redundant question_mutations capturing genuinely meaningful shifts in the research frontier. Reuse exact existing question IDs when updating, and attach a supporting_work_id only from the provided work_ids when a specific paper drives the mutation.",
+        'Review the Stage 1 decomposition, full tiered corpus, paper_relations, active '
+        'frontier questions, duplicate_pairs, Pareto hull summary, question_horizon, and '
+        'negative boundary memory together. Emit a cohesive, non-redundant set of '
+        'question_mutations that converges the active portfolio toward 5-12 high-leverage, '
+        'Pareto-diverse questions (max 20), resolves duplicate pairs with merge, splits '
+        'over-broad questions cleanly, bridges sparse Pareto gaps via T1×T2 bridge_recipe '
+        'wedges, and refreshes evidence_links finding_note entries with current hindsight.',
   ),
   LlmPromptTemplateMeta(
     key: 'area_chat_system',
