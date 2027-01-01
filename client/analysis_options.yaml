@@ -9,6 +9,7 @@ analyzer:
     missing_return: error
   exclude:
     - build/**
+    - windows/**
 
 linter:
   rules:

@@ -146,6 +146,23 @@ The Flutter client (both Web and desktop/mobile) includes an upgraded Area Manag
 - Adding **seed papers** by DOI or arXiv ID, which are automatically hydrated on the next scan run
 - Viewing **recent scan-run history** per area
 
+### Building the Windows Release Binary Locally
+
+For fast local rebuilds (with `client/windows/` cached locally and gitignored):
+
+1. One-time setup: copy [`client/.dart_defines.example.json`](client/.dart_defines.example.json) to `client/.dart_defines.local.json` (gitignored) and fill in your public `SUPABASE_URL` and publishable `SUPABASE_ANON_KEY`.
+2. Build into the self-contained bundle `dist\skim-sci-windows\skim_sci.exe`:
+
+```powershell
+.\scripts\build-windows.ps1
+# Optional flags:
+.\scripts\build-windows.ps1 -Launch               # Build and launch immediately
+.\scripts\build-windows.ps1 -StopRunning -Launch  # Stop running copy, update dist\, and relaunch
+.\scripts\build-windows.ps1 -Clean                # Full clean rebuild
+```
+
+You can also double-click `scripts\build-windows.cmd` in File Explorer. The script auto-locates Flutter, scaffolds `client/windows/` on the first run without touching `lib/` or `pubspec.yaml`, injects your local Supabase defines, and copies the executable, plugin `.dll` files, and `data/` into `dist\skim-sci-windows\`.
+
 ### Downloading the Windows Release Artifact from CI
 
 Every push or pull request to `main` runs `.github/workflows/ci.yml`, which scaffolds `client/windows/` safely, verifies `flutter analyze` and `flutter test`, builds the Windows release binary, and uploads it:
