@@ -388,12 +388,15 @@ const List<LlmPromptTemplateMeta> kLlmPromptTemplates = <LlmPromptTemplateMeta>[
         'moderate adaptation, 5.0 = paradigm-shifting / turnkey) and using .5 steps '
         'strictly when a question clearly exceeds anchor k or meets k+1 except for one '
         'bounded caveat (especially for de-risked T1×T2 Pareto bridge wedges), plus '
-        'archetype, tier_profile, unlock_summary, and first_wedge.\n'
+        'short_title, archetype, tier_profile, unlock_summary, and first_wedge.\n'
         '- Populate evidence_links with exact provided work_id values, refreshing '
         'finding_note with current hindsight while respecting immutable works.published_at '
         'chronology. Never fabricate IDs, findings, or citations.\n'
         'Output Budget Discipline:\n'
         '- Emit at most 12 high-leverage question_mutations per run.\n'
+        '- Provide a punchy short_title (4-9 words, <=60 chars, no trailing question mark '
+        'required) and a crisp 1-sentence question_text (<=28 words) for every created, '
+        'refined, branched, split, merged, or bridged question.\n'
         '- Keep rationale, impact_rationale, feasibility_rationale, unlock_summary, '
         'first_wedge, bridge_recipe fields, and each evidence_links[].finding_note concise '
         '(1-2 sentences each, <=45 words per field), attaching the 2-5 most decisive '
@@ -410,10 +413,12 @@ const List<LlmPromptTemplateMeta> kLlmPromptTemplates = <LlmPromptTemplateMeta>[
         'frontier questions, duplicate_pairs, Pareto hull summary, question_horizon, and '
         'negative boundary memory together. Emit a cohesive, non-redundant set of at most '
         '12 question_mutations that converges the active portfolio toward 5-12 '
-        'high-leverage, Pareto-diverse questions (max 20), resolves duplicate pairs with '
-        'merge, splits over-broad questions cleanly, bridges sparse Pareto gaps via T1×T2 '
-        'bridge_recipe wedges, and refreshes the 2-5 most decisive evidence_links '
-        'finding_note entries per question concisely (1-2 sentences, <=45 words per field).',
+        'high-leverage, Pareto-diverse questions (max 20), pairs each question with a '
+        'punchy short_title (4-9 words, <=60 chars) and crisp 1-sentence question_text '
+        '(<=28 words), resolves duplicate pairs with merge, splits over-broad questions '
+        'cleanly, bridges sparse Pareto gaps via T1×T2 bridge_recipe wedges, and '
+        'refreshes the 2-5 most decisive evidence_links finding_note entries per question '
+        'concisely (1-2 sentences, <=45 words per field).',
   ),
   LlmPromptTemplateMeta(
     key: 'area_chat_system',

@@ -85,6 +85,7 @@ interface BridgeRecipe {
 
 interface FrontierEvolutionQuestionRow {
   id: string;
+  short_title?: string | null;
   question_text: string;
   status: string;
   momentum_score: number | null;
@@ -959,7 +960,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
         userClient
           .from("scientific_questions")
           .select(
-            "id, question_text, status, momentum_score, rationale, updated_at, archetype, tier_profile, impact_score, impact_rationale, feasibility_score, feasibility_rationale, unlock_summary, first_wedge, bridge_recipe, is_pinned, researcher_note, boundary_reason",
+            "id, short_title, question_text, status, momentum_score, rationale, updated_at, archetype, tier_profile, impact_score, impact_rationale, feasibility_score, feasibility_rationale, unlock_summary, first_wedge, bridge_recipe, is_pinned, researcher_note, boundary_reason",
           )
           .eq("area_id", areaId)
           .order("momentum_score", { ascending: false })
@@ -1165,7 +1166,14 @@ Deno.serve(async (req: Request): Promise<Response> => {
       if (feasFmt !== null) {
         tags.push(`feasibility: ${feasFmt}/5`);
       }
-      const lines: string[] = [`[${tags.join(" | ")}] ${fq.question_text}`];
+      const shortTitle =
+        typeof fq.short_title === "string" ? fq.short_title.trim() : "";
+      const lines: string[] = shortTitle
+        ? [
+          `[${tags.join(" | ")}] ${shortTitle}`,
+          `Question: ${fq.question_text}`,
+        ]
+        : [`[${tags.join(" | ")}] ${fq.question_text}`];
 
       if (fq.rationale) {
         lines.push(`Rationale: ${truncateText(fq.rationale, 350)}`);

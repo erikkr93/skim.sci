@@ -1,7 +1,13 @@
+import 'dart:convert';
+import 'dart:math' as math;
+import 'dart:typed_data';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:skim_sci/models/llm_defaults.dart';
 import 'package:skim_sci/models/skim_models.dart';
 import 'package:skim_sci/utils/csv_export.dart';
+import 'package:skim_sci/utils/fulltext_metadata_verifier.dart';
+import 'package:skim_sci/utils/pareto_layout.dart';
 
 void main() {
   group('ScientificArea', () {
@@ -1187,6 +1193,372 @@ void main() {
       expect(
         sorted.map((ScientificQuestion q) => q.id).toList(),
         <String>['moon_q', 'half_q', 'quick_q'],
+      );
+    });
+  });
+
+  group('Pareto layout & canonical question labels', () {
+    ScientificQuestion makeQ({
+      required String id,
+      QuestionStatus status = QuestionStatus.active,
+      double momentum = 0.5,
+      double? impact,
+      double? feasibility,
+      DateTime? createdAt,
+      DateTime? updatedAt,
+    }) {
+      final base = DateTime.utc(2026, 12, 19);
+      return ScientificQuestion(
+        id: id,
+        areaId: 'area-1',
+        questionText: 'Question $id',
+        status: status,
+        momentumScore: momentum,
+        impactScore: impact,
+        feasibilityScore: feasibility,
+        createdAt: createdAt ?? base,
+        updatedAt: updatedAt ?? base,
+      );
+    }
+
+    test('assigns canonical Q# (including unscored active) and H# labels', () {
+      final t1 = DateTime.utc(2026, 12, 1);
+      final t2 = DateTime.utc(2026, 12, 2);
+      final t3 = DateTime.utc(2026, 12, 3);
+      final labels = assignCanonicalQuestionLabels(<ScientificQuestion>[
+        makeQ(id: 'unscored_mid', momentum: 0.7, createdAt: t2),
+        makeQ(id: 'active_top', momentum: 0.9, impact: 4, feasibility: 3, createdAt: t3),
+        makeQ(id: 'active_tie_b', momentum: 0.7, impact: 3, feasibility: 4, createdAt: t1),
+        makeQ(id: 'active_tie_a', momentum: 0.7, impact: 3, feasibility: 4, createdAt: t1),
+        makeQ(id: 'hist_old', status: QuestionStatus.resolved, updatedAt: t1, createdAt: t1),
+        makeQ(id: 'hist_new', status: QuestionStatus.merged, updatedAt: t3, createdAt: t1),
+      ]);
+
+      expect(
+        labels.sortedActive.map((ScientificQuestion q) => q.id).toList(),
+        <String>['active_top', 'active_tie_a', 'active_tie_b', 'unscored_mid'],
+      );
+      expect(labels.labelFor('active_top'), 'Q1');
+      expect(labels.labelFor('active_tie_a'), 'Q2');
+      expect(labels.labelFor('active_tie_b'), 'Q3');
+      expect(labels.labelFor('unscored_mid'), 'Q4');
+      expect(labels.orderIndexById['unscored_mid'], 3);
+
+      expect(
+        labels.sortedHistorical.map((ScientificQuestion q) => q.id).toList(),
+        <String>['hist_new', 'hist_old'],
+      );
+      expect(labels.labelFor('hist_new'), 'H1');
+      expect(labels.labelFor('hist_old'), 'H2');
+      expect(labels.labelFor('missing', fallback: 'N/A'), 'N/A');
+    });
+
+    test('evaluates strict vs weak Pareto frontier plateaus, drops, and axis extensions', () {
+      final eval = evaluateParetoFrontier(<ScientificQuestion>[
+        makeQ(id: 'plateau_left', impact: 4.5, feasibility: 2.0),
+        makeQ(id: 'plateau_corner', impact: 4.5, feasibility: 4.0),
+        makeQ(id: 'drop_bottom', impact: 2.5, feasibility: 4.0),
+        makeQ(id: 'interior', impact: 3.0, feasibility: 3.0),
+        makeQ(id: 'inactive', status: QuestionStatus.archived, impact: 5.0, feasibility: 5.0),
+      ]);
+
+      expect(eval.strictNonDominatedIds, <String>{'plateau_corner'});
+      expect(
+        eval.weakFrontierIds,
+        <String>{'plateau_left', 'plateau_corner', 'drop_bottom'},
+      );
+      expect(
+        eval.frontierVertices,
+        const <ParetoPoint>[
+          ParetoPoint(feasibility: 2.0, impact: 4.5),
+          ParetoPoint(feasibility: 4.0, impact: 4.5),
+          ParetoPoint(feasibility: 4.0, impact: 2.5),
+        ],
+      );
+      expect(
+        eval.leftAxisExtensionStart,
+        const ParetoPoint(feasibility: 1.0, impact: 4.5),
+      );
+      expect(
+        eval.bottomAxisExtensionEnd,
+        const ParetoPoint(feasibility: 4.0, impact: 1.0),
+      );
+
+      final anchored = evaluateParetoFrontier(<ScientificQuestion>[
+        makeQ(id: 'left_edge', impact: 5.0, feasibility: 1.0),
+        makeQ(id: 'bottom_edge', impact: 1.0, feasibility: 5.0),
+      ]);
+      expect(anchored.leftAxisExtensionStart, isNull);
+      expect(anchored.bottomAxisExtensionEnd, isNull);
+    });
+
+    test('computes zero-jitter solo, ±0.052 pair, and 0.064 ring collision offsets', () {
+      final questions = <ScientificQuestion>[
+        makeQ(id: 'solo', momentum: 0.9, impact: 5.0, feasibility: 1.5),
+        makeQ(id: 'pair_b', momentum: 0.6, impact: 4.0, feasibility: 3.0),
+        makeQ(id: 'pair_a', momentum: 0.8, impact: 4.0, feasibility: 3.0),
+        makeQ(id: 'tri_c', momentum: 0.1, impact: 2.5, feasibility: 4.5),
+        makeQ(id: 'tri_a', momentum: 0.3, impact: 2.5, feasibility: 4.5),
+        makeQ(id: 'tri_b', momentum: 0.2, impact: 2.5, feasibility: 4.5),
+      ];
+
+      final layout = computeSharedParetoLayout(questions);
+      expect(layout.offsetsById['solo'], (dx: 0.0, dy: 0.0));
+      expect(layout.offsetsById['pair_a'], (dx: -0.052, dy: 0.0));
+      expect(layout.offsetsById['pair_b'], (dx: 0.052, dy: 0.0));
+
+      expect(layout.offsetsById['tri_a']!.dx, closeTo(0.064, 1e-9));
+      expect(layout.offsetsById['tri_a']!.dy, closeTo(0.0, 1e-9));
+      expect(
+        layout.offsetsById['tri_b']!.dx,
+        closeTo(0.064 * math.cos(2 * math.pi / 3), 1e-9),
+      );
+      expect(
+        layout.offsetsById['tri_b']!.dy,
+        closeTo(0.064 * math.sin(2 * math.pi / 3), 1e-9),
+      );
+      expect(
+        layout.offsetsById['tri_c']!.dx,
+        closeTo(0.064 * math.cos(4 * math.pi / 3), 1e-9),
+      );
+      expect(
+        layout.offsetsById['tri_c']!.dy,
+        closeTo(0.064 * math.sin(4 * math.pi / 3), 1e-9),
+      );
+      expect(
+        layout.collidingCenters,
+        const <ParetoPoint>[
+          ParetoPoint(feasibility: 3.0, impact: 4.0),
+          ParetoPoint(feasibility: 4.5, impact: 2.5),
+        ],
+      );
+      expect(computeSharedParetoOffsets(questions)['pair_a'], (dx: -0.052, dy: 0.0));
+    });
+  });
+
+  group('Question shortTitle & brief title derivation', () {
+    test('derives concise readable title and round-trips short_title', () {
+      expect(
+        deriveBriefQuestionTitle('Short open question?'),
+        'Short open question?',
+      );
+      final derived = deriveBriefQuestionTitle(
+        'Can equivariant flow matching design multi-chain protein complexes zero-shot, without expensive RL fine-tuning steps?',
+        maxChars: 68,
+      );
+      expect(derived.length, lessThanOrEqualTo(68));
+      expect(derived, endsWith('…'));
+      expect(derived, isNot(contains(',…')));
+
+      final now = DateTime.utc(2026, 12, 19);
+      final qWithShort = ScientificQuestion.fromJson(<String, dynamic>{
+        'id': 'q-short',
+        'area_id': 'area-1',
+        'short_title': 'Zero-shot multi-chain flow matching',
+        'question_text': 'Can flow matching design multi-chain complexes zero-shot?',
+        'created_at': now.toIso8601String(),
+        'updated_at': now.toIso8601String(),
+      });
+      expect(qWithShort.displayTitle, 'Zero-shot multi-chain flow matching');
+      expect(qWithShort.hasDistinctFullQuestion, isTrue);
+      expect(qWithShort.toJson()['short_title'], 'Zero-shot multi-chain flow matching');
+
+      final cleared = qWithShort.copyWith(clearShortTitle: true);
+      expect(cleared.shortTitle, isNull);
+      expect(cleared.displayTitle, qWithShort.questionText);
+      expect(cleared.hasDistinctFullQuestion, isFalse);
+      expect(cleared.toJson().containsKey('short_title'), isFalse);
+    });
+  });
+
+  group('FulltextMetadataMatch & verifyFulltextMatchesWork', () {
+    final now = DateTime.utc(2026, 12, 19);
+    final expectedWork = Work(
+      id: 'w-expected',
+      doi: '10.1038/s41586-026-00001-x',
+      arxivId: '2501.01234',
+      title: 'Equivariant Flow Matching for De Novo Multi-Chain Binder Design',
+      authors: const <Author>[
+        Author(name: 'Ada Lovelace'),
+        Author(name: 'Alan Turing'),
+      ],
+      publishedAt: DateTime.utc(2026, 1, 15),
+      metadata: <String, dynamic>{
+        'fulltext_match': <String, dynamic>{
+          'status': 'mismatch',
+          'reason': 'Conflicting DOI detected.',
+          'detected_doi': '10.1126/wrong.paper',
+          'detected_title': 'Unrelated Cosmology Paper',
+          'title_coverage': 0.1,
+          'title_jaccard': 0.05,
+          'readable_chars': 1500,
+          'checked_at': '2026-12-19T12:00:00Z',
+        },
+      },
+      createdAt: now,
+      updatedAt: now,
+    );
+
+    test('parses fulltext_match from Work and IncludedPaperItem', () {
+      expect(expectedWork.hasFulltextMismatch, isTrue);
+      expect(expectedWork.fulltextMismatchReason, 'Conflicting DOI detected.');
+      expect(expectedWork.fulltextMatch?.status, FulltextMatchStatus.mismatch);
+      expect(
+        expectedWork.fulltextMatch?.tooltipMessageFor(expectedWork),
+        contains('10.1126/wrong.paper'),
+      );
+
+      final item = IncludedPaperItem(
+        candidate: AreaCandidate(
+          id: 'c-1',
+          areaId: 'a-1',
+          workId: expectedWork.id,
+          discoveredAt: now,
+          work: expectedWork,
+        ),
+      );
+      expect(item.hasFulltextMismatch, isTrue);
+      expect(item.fulltextMismatchReason, 'Conflicting DOI detected.');
+      expect(
+        FulltextMetadataMatch.fromJson(expectedWork.fulltextMatch!.toJson())
+            .detectedTitle,
+        'Unrelated Cosmology Paper',
+      );
+    });
+
+    test('matches correct markdown full text', () {
+      const md = '''
+# Equivariant Flow Matching for De Novo Multi-Chain Binder Design
+
+Ada Lovelace, Alan Turing
+DOI: 10.1038/s41586-026-00001-x
+
+We present a generative framework for de novo multi-chain binder design using equivariant flow matching on SE(3). Extensive experimental benchmarks demonstrate high affinity across diverse protein targets, faster inference, and strong structural accuracy compared to diffusion baselines.
+''';
+      final result = verifyFulltextMatchesWork(
+        bytes: Uint8List.fromList(utf8.encode(md)),
+        isPdf: false,
+        work: expectedWork,
+      );
+      expect(result.status, FulltextMatchStatus.matched);
+      expect(result.isMismatch, isFalse);
+      expect(result.detectedDoi, '10.1038/s41586-026-00001-x');
+    });
+
+    test('passes valid preprint-to-journal upgrade when title matches', () {
+      final preprintWork = Work(
+        id: 'w-preprint',
+        arxivId: '2501.01234',
+        title: 'Equivariant Flow Matching for De Novo Multi-Chain Binder Design',
+        authors: const <Author>[Author(name: 'Ada Lovelace')],
+        createdAt: now,
+        updatedAt: now,
+      );
+      const journalMd = '''
+# Equivariant Flow Matching for De Novo Multi-Chain Binder Design
+
+Published in Nature, 2026. DOI: 10.1038/s41586-026-99999-z
+Ada Lovelace et al.
+
+In this peer-reviewed study we expand our evaluation of equivariant flow matching for de novo multi-chain binder design across twenty therapeutic targets, demonstrating strong binding affinity, structural fidelity, and reproducible wet-lab validation.
+''';
+      final result = verifyFulltextMatchesWork(
+        bytes: Uint8List.fromList(utf8.encode(journalMd)),
+        isPdf: false,
+        work: preprintWork,
+      );
+      expect(result.status, FulltextMatchStatus.matched);
+    });
+
+    test('flags conflicting DOI plus low title overlap as mismatch', () {
+      const wrongMd = '''
+# Dark Matter Halo Kinematics in Dwarf Galaxies
+
+Jane Doe, John Smith
+DOI: 10.1093/mnras/stab9999
+
+We analyze stellar velocity dispersion profiles across thirty nearby dwarf spheroidal galaxies to constrain dark matter halo core radii and astrophysical feedback models using high-resolution spectroscopic surveys spanning two decades of observations.
+''';
+      final result = verifyFulltextMatchesWork(
+        bytes: Uint8List.fromList(utf8.encode(wrongMd)),
+        isPdf: false,
+        work: expectedWork,
+      );
+      expect(result.status, FulltextMatchStatus.mismatch);
+      expect(result.isMismatch, isTrue);
+      expect(result.detectedDoi, '10.1093/mnras/stab9999');
+    });
+
+    test('returns unverified for short/image-only PDF text under 250 chars', () {
+      final tinyPdf = Uint8List.fromList(
+        utf8.encode(
+          '%PDF-1.4\n1 0 obj\n<< /Title (Scan) >>\nendobj\nstream\nBT (Short scan) Tj ET\nendstream\n%%EOF',
+        ),
+      );
+      final result = verifyFulltextMatchesWork(
+        bytes: tinyPdf,
+        isPdf: true,
+        work: expectedWork,
+      );
+      expect(result.status, FulltextMatchStatus.unverified);
+      expect(result.readableChars, lessThan(250));
+    });
+
+    test('flags HTML/paywall landing stub as mismatch', () {
+      const html = '''
+<!DOCTYPE html>
+<html><head><title>Sign in</title></head>
+<body>Access through your institution to purchase this article.</body></html>
+''';
+      final result = verifyFulltextMatchesWork(
+        bytes: Uint8List.fromList(utf8.encode(html)),
+        isPdf: true,
+        work: expectedWork,
+      );
+      expect(result.status, FulltextMatchStatus.mismatch);
+      expect(result.reason.toLowerCase(), contains('html'));
+    });
+
+    test('ignores DOIs listed after References heading', () {
+      const mdWithRefs = '''
+# Equivariant Flow Matching for De Novo Multi-Chain Binder Design
+
+Ada Lovelace, Alan Turing
+
+This manuscript investigates equivariant flow matching for de novo multi-chain binder design. We detail training dynamics, SE(3) parametrization, evaluation protocols, and ablation studies demonstrating substantial gains in structural quality and experimental hit rates.
+
+## References
+
+1. Unrelated Citation (2022). DOI: 10.1126/other.citation.001
+2. Another Reference (2024). arXiv:2401.99999
+''';
+      final result = verifyFulltextMatchesWork(
+        bytes: Uint8List.fromList(utf8.encode(mdWithRefs)),
+        isPdf: false,
+        work: expectedWork,
+      );
+      expect(result.status, FulltextMatchStatus.matched);
+      expect(result.detectedDoi, isNull);
+      expect(result.detectedArxivId, isNull);
+    });
+  });
+
+  group('v2 llm_defaults short_title prompt requirements', () {
+    test('includes short_title guidance in synthesize_frontier prompts', () {
+      final byKey = <String, String>{
+        for (final t in kLlmPromptTemplates) t.key: t.defaultText,
+      };
+      expect(
+        byKey['synthesize_frontier_system'],
+        contains('plus short_title, archetype, tier_profile, unlock_summary, and first_wedge.'),
+      );
+      expect(
+        byKey['synthesize_frontier_system'],
+        contains('Provide a punchy short_title (4-9 words, <=60 chars'),
+      );
+      expect(
+        byKey['synthesize_frontier_task'],
+        contains('punchy short_title (4-9 words, <=60 chars)'),
       );
     });
   });

@@ -243,6 +243,7 @@ def compute_pareto_hull_summary(questions: list[dict[str, Any]]) -> dict[str, An
             scored.append(
                 {
                     "id": str(q.get("id") or ""),
+                    "short_title": q.get("short_title"),
                     "question_text": str(q.get("question_text") or ""),
                     "impact_score": snapped_imp,
                     "feasibility_score": snapped_fea,
@@ -267,6 +268,19 @@ def compute_pareto_hull_summary(questions: list[dict[str, Any]]) -> dict[str, An
             non_dominated.append(item)
     non_dominated.sort(key=lambda x: (x["feasibility_score"], -x["impact_score"]))
 
+    weak_non_dominated: list[dict[str, Any]] = []
+    for item in scored:
+        imp, fea = item["impact_score"], item["feasibility_score"]
+        strictly_dominated = any(
+            other is not item
+            and other["impact_score"] > imp
+            and other["feasibility_score"] > fea
+            for other in scored
+        )
+        if not strictly_dominated:
+            weak_non_dominated.append(item)
+    weak_non_dominated.sort(key=lambda x: (x["feasibility_score"], -x["impact_score"]))
+
     quadrants = {
         "strategic_pareto_4_5": sum(
             1 for q in scored if q["impact_score"] >= 4.0 and q["feasibility_score"] >= 4.0
@@ -287,6 +301,7 @@ def compute_pareto_hull_summary(questions: list[dict[str, Any]]) -> dict[str, An
         "scored_count": len(scored),
         "unscored_count": unscored_count,
         "non_dominated_frontier": non_dominated,
+        "weak_pareto_frontier": weak_non_dominated,
         "quadrant_counts": quadrants,
         "sparse_regions": sparse_regions,
     }

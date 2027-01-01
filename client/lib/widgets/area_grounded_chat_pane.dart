@@ -5,6 +5,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/llm_defaults.dart';
 import '../models/skim_models.dart';
 import '../providers/skim_providers.dart';
+import '../screens/area_synthesis_screen.dart'
+    show InlineCitationChipToken, InlineTextToken, parseInlineCitations;
 import '../theme/skim_theme.dart';
 import 'status_badges.dart';
 
@@ -1099,7 +1101,11 @@ class _ChatMessageBubble extends StatelessWidget {
                           color: scheme.onSurface,
                         ),
                       )
-                    : SimpleMarkdownText(text: message.content),
+                    : SimpleMarkdownText(
+                        text: message.content,
+                        paperById: paperById,
+                        onTapPaper: onTapPaper,
+                      ),
               ),
               if (!isUser && message.citedWorkIds.isNotEmpty) ...<Widget>[
                 const SizedBox(height: 10),
@@ -1193,7 +1199,16 @@ class CitedPapersWrap extends StatelessWidget {
 
   String _shortLabel(String workId) {
     final item = paperById[workId];
-    final rawTitle = item?.work?.title.trim() ?? '';
+    final work = item?.work;
+    final rawTitle = work?.title.trim() ?? '';
+    if (work != null && rawTitle.isNotEmpty) {
+      final authorYear = work.shortAuthorYearLabel();
+      const maxTitleLen = 36;
+      final shortTitle = rawTitle.length > maxTitleLen
+          ? '${rawTitle.substring(0, maxTitleLen - 2).trimRight()}…'
+          : rawTitle;
+      return '$authorYear — $shortTitle';
+    }
     if (rawTitle.isNotEmpty) {
       return rawTitle.length > 42 ? '${rawTitle.substring(0, 40)}…' : rawTitle;
     }
@@ -1239,7 +1254,25 @@ class CitedPapersWrap extends StatelessWidget {
                     ? scheme.primary
                     : skimColors.subtleText,
               ),
-              label: Text(_shortLabel(workId)),
+              label: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Flexible(
+                    child: Text(
+                      _shortLabel(workId),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  if (paperById[workId]?.hasFulltextMismatch == true) ...<Widget>[
+                    const SizedBox(width: 4),
+                    FulltextMismatchBadge(
+                      work: paperById[workId]?.work,
+                      compact: true,
+                      iconOnly: true,
+                    ),
+                  ],
+                ],
+              ),
               visualDensity: VisualDensity.compact,
               onPressed: () => onTapPaper(workId),
             ),
@@ -1309,9 +1342,16 @@ class InlineErrorBanner extends StatelessWidget {
 /// Lightweight markdown-style renderer (headings, bullets, bold & inline-code spans)
 /// avoiding an extra package dependency. Wrap in [SelectionArea] for multi-line selection.
 class SimpleMarkdownText extends StatelessWidget {
-  const SimpleMarkdownText({super.key, required this.text});
+  const SimpleMarkdownText({
+    super.key,
+    required this.text,
+    this.paperById,
+    this.onTapPaper,
+  });
 
   final String text;
+  final Map<String, IncludedPaperItem>? paperById;
+  final ValueChanged<String>? onTapPaper;
 
   @override
   Widget build(BuildContext context) {
@@ -1398,6 +1438,7 @@ class SimpleMarkdownText extends StatelessWidget {
                       baseStyle,
                       boldStyle,
                       codeStyle,
+                      skimColors,
                     ),
                   ),
                 ),
@@ -1412,7 +1453,13 @@ class SimpleMarkdownText extends StatelessWidget {
         Padding(
           padding: const EdgeInsets.only(bottom: 4),
           child: Text.rich(
-            _parseInlineSpans(trimmed, baseStyle, boldStyle, codeStyle),
+            _parseInlineSpans(
+              trimmed,
+              baseStyle,
+              boldStyle,
+              codeStyle,
+              skimColors,
+            ),
           ),
         ),
       );
@@ -1425,6 +1472,52 @@ class SimpleMarkdownText extends StatelessWidget {
   }
 
   TextSpan _parseInlineSpans(
+    String input,
+    TextStyle baseStyle,
+    TextStyle boldStyle,
+    TextStyle codeStyle,
+    SkimColors skimColors,
+  ) {
+    final lookup = paperById;
+    if (lookup == null) {
+      return TextSpan(
+        style: baseStyle,
+        children: _parseFormattingSpans(input, baseStyle, boldStyle, codeStyle),
+      );
+    }
+
+    final tokens = parseInlineCitations(input, lookup);
+    final spans = <InlineSpan>[];
+    for (final token in tokens) {
+      switch (token) {
+        case InlineTextToken(:final text):
+          spans.addAll(
+            _parseFormattingSpans(text, baseStyle, boldStyle, codeStyle),
+          );
+        case InlineCitationChipToken():
+          final matchedItem = lookup[token.workId];
+          final hasMismatch = matchedItem?.hasFulltextMismatch == true;
+          final tapHandler = onTapPaper;
+          spans.add(
+            WidgetSpan(
+              alignment: PlaceholderAlignment.middle,
+              child: _ChatInlineCitationChip(
+                token: token,
+                skimColors: skimColors,
+                hasFulltextMismatch: hasMismatch,
+                mismatchTooltip: matchedItem?.fulltextMismatchReason,
+                onTap: (token.isKnownPaper && tapHandler != null)
+                    ? () => tapHandler(token.workId)
+                    : null,
+              ),
+            ),
+          );
+      }
+    }
+    return TextSpan(style: baseStyle, children: spans);
+  }
+
+  List<InlineSpan> _parseFormattingSpans(
     String input,
     TextStyle baseStyle,
     TextStyle boldStyle,
@@ -1455,6 +1548,93 @@ class SimpleMarkdownText extends StatelessWidget {
     if (lastEnd < input.length) {
       spans.add(TextSpan(text: input.substring(lastEnd), style: baseStyle));
     }
-    return TextSpan(style: baseStyle, children: spans);
+    return spans;
+  }
+}
+
+class _ChatInlineCitationChip extends StatelessWidget {
+  const _ChatInlineCitationChip({
+    required this.token,
+    required this.skimColors,
+    required this.hasFulltextMismatch,
+    this.mismatchTooltip,
+    this.onTap,
+  });
+
+  final InlineCitationChipToken token;
+  final SkimColors skimColors;
+  final bool hasFulltextMismatch;
+  final String? mismatchTooltip;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = switch (token.tier) {
+      CorpusTier.coreAnchor => skimColors.defer,
+      CorpusTier.peripheralBridging => skimColors.info,
+      CorpusTier.negativeBoundary => skimColors.exclude,
+      null => skimColors.neutral,
+    };
+
+    final chip = Container(
+      margin: const EdgeInsets.symmetric(horizontal: 1.5, vertical: 0.5),
+      padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1.5),
+      decoration: BoxDecoration(
+        color: accent.withValues(alpha: token.isKnownPaper ? 0.14 : 0.08),
+        borderRadius: BorderRadius.circular(5),
+        border: Border.all(
+          color: accent.withValues(alpha: token.isKnownPaper ? 0.42 : 0.22),
+          width: 0.8,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Text(
+            token.label,
+            style: TextStyle(
+              fontFamily: SkimTheme.monoFontFamily,
+              fontSize: 10.5,
+              fontWeight: token.isKnownPaper ? FontWeight.w700 : FontWeight.w500,
+              color: token.isKnownPaper ? accent : skimColors.subtleText,
+              height: 1.15,
+            ),
+          ),
+          if (hasFulltextMismatch) ...<Widget>[
+            const SizedBox(width: 3),
+            Icon(
+              Icons.warning_amber_rounded,
+              size: 11,
+              color: skimColors.defer,
+            ),
+          ],
+        ],
+      ),
+    );
+
+    final tooltipMessage = token.isKnownPaper
+        ? (hasFulltextMismatch
+            ? 'Open paper: ${token.label}\nPossible wrong full-text file${mismatchTooltip != null && mismatchTooltip!.trim().isNotEmpty ? ': ${mismatchTooltip!.trim()}' : ''}'
+            : 'Open paper: ${token.label}')
+        : 'Unresolved reference (${token.workId})';
+
+    if (onTap == null) {
+      return Tooltip(
+        message: tooltipMessage,
+        child: chip,
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 0.5),
+      child: Tooltip(
+        message: tooltipMessage,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(5),
+          onTap: onTap,
+          child: chip,
+        ),
+      ),
+    );
   }
 }

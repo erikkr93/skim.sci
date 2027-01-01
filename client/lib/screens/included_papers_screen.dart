@@ -8,6 +8,7 @@ import '../models/skim_models.dart';
 import '../providers/skim_providers.dart';
 import '../theme/skim_theme.dart';
 import '../utils/csv_export.dart';
+import '../utils/fulltext_metadata_verifier.dart';
 import '../utils/vpn_fulltext_fetcher.dart';
 import '../widgets/analysis_options_dialog.dart';
 import '../widgets/batch_pdf_upload_dialog.dart';
@@ -19,7 +20,13 @@ enum _IncludedViewMode { cards, table }
 
 enum IncludedPriorityFilter { all, seeds, priority2 }
 
-enum StatusDepthFilter { all, missingFulltext, needsAnalysis, fulltextReady }
+enum StatusDepthFilter {
+  all,
+  missingFulltext,
+  needsAnalysis,
+  fulltextReady,
+  fulltextWarnings,
+}
 
 enum IncludedSortMode {
   priorityRecent('Tier & recent'),
@@ -90,6 +97,8 @@ List<IncludedPaperItem> filterAndSortIncludedPapers({
       byPriority.where(_paperNeedsAnalysis).toList(),
     StatusDepthFilter.fulltextReady =>
       byPriority.where(_paperIsFulltextReadyUpgrade).toList(),
+    StatusDepthFilter.fulltextWarnings =>
+      byPriority.where((IncludedPaperItem i) => i.hasFulltextMismatch).toList(),
   };
   final needle = searchQuery.trim().toLowerCase();
   final filtered = needle.isEmpty
@@ -123,6 +132,11 @@ List<IncludedPaperItem> filterAndSortIncludedPapers({
       case IncludedSortMode.missingFulltext:
         if (a.hasStoredFulltext != b.hasStoredFulltext) {
           return a.hasStoredFulltext ? 1 : -1;
+        }
+        if (a.hasStoredFulltext && b.hasStoredFulltext) {
+          if (a.hasFulltextMismatch != b.hasFulltextMismatch) {
+            return a.hasFulltextMismatch ? -1 : 1;
+          }
         }
         if (a.isPriority1 != b.isPriority1) return a.isPriority1 ? -1 : 1;
         if (a.hasStoredFulltext && b.hasStoredFulltext) {
@@ -220,6 +234,86 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
   IncludedSortMode _sortMode = IncludedSortMode.priorityRecent;
   String _searchQuery = '';
   final Set<String> _togglingCandidateIds = <String>{};
+  static final Set<String> _auditedFulltextKeys = <String>{};
+  static const int _kMaxConcurrentFulltextAudits = 2;
+  bool _fulltextAuditRunning = false;
+
+  String _fulltextAuditKey(Work work) {
+    final path = work.fulltextStoragePath?.trim() ?? '';
+    return '${work.id}::$path';
+  }
+
+  void _scheduleFulltextAudit(List<IncludedPaperItem> items) {
+    if (_fulltextAuditRunning || !mounted) return;
+    final pending = <IncludedPaperItem>[
+      for (final item in items)
+        if (item.hasStoredFulltext &&
+            item.work != null &&
+            item.work!.fulltextMatch == null &&
+            !_auditedFulltextKeys.contains(_fulltextAuditKey(item.work!)))
+          item,
+    ];
+    if (pending.isEmpty) return;
+    // Mark queued keys up front so concurrent rebuilds don't duplicate work.
+    for (final item in pending) {
+      _auditedFulltextKeys.add(_fulltextAuditKey(item.work!));
+    }
+    _fulltextAuditRunning = true;
+    final areaId = widget.area.id;
+    _runFulltextAudit(areaId: areaId, items: pending);
+  }
+
+  Future<void> _runFulltextAudit({
+    required String areaId,
+    required List<IncludedPaperItem> items,
+  }) async {
+    var newlyAudited = 0;
+    try {
+      final repo = ref.read(skimRepositoryProvider);
+      var nextIndex = 0;
+      final workerCount = items.length < _kMaxConcurrentFulltextAudits
+          ? items.length
+          : _kMaxConcurrentFulltextAudits;
+
+      Future<void> worker() async {
+        while (mounted && widget.area.id == areaId) {
+          final index = nextIndex;
+          if (index >= items.length) return;
+          nextIndex++;
+          final item = items[index];
+          final work = item.work;
+          if (work == null) continue;
+          try {
+            final payload = await repo.downloadWorkFulltext(work);
+            final match = verifyFulltextMatchesWork(
+              bytes: payload.bytes,
+              isPdf: payload.isPdf,
+              work: work,
+            );
+            await repo.recordWorkFulltextMatch(
+              areaId: areaId,
+              workId: work.id,
+              match: match,
+            );
+            newlyAudited++;
+          } catch (_) {
+            // Best-effort background audit: never interrupt browsing or tests.
+          }
+        }
+      }
+
+      await Future.wait<void>(
+        List<Future<void>>.generate(workerCount, (_) => worker()),
+      );
+      if (newlyAudited > 0 && mounted && widget.area.id == areaId) {
+        ref.invalidate(includedPapersProvider(areaId));
+      }
+    } catch (_) {
+      // Guard against uninitialized repository/test environments.
+    } finally {
+      _fulltextAuditRunning = false;
+    }
+  }
 
   @override
   void dispose() {
@@ -378,6 +472,21 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
         final needsAnalysisCount = items.where(_paperNeedsAnalysis).length;
         final fulltextReadyCount =
             items.where(_paperIsFulltextReadyUpgrade).length;
+        final fulltextWarningsCount = items
+            .where((IncludedPaperItem item) => item.hasFulltextMismatch)
+            .length;
+        final hasUnauditedFulltext = items.any(
+          (IncludedPaperItem item) =>
+              item.hasStoredFulltext &&
+              item.work != null &&
+              item.work!.fulltextMatch == null &&
+              !_auditedFulltextKeys.contains(_fulltextAuditKey(item.work!)),
+        );
+        if (hasUnauditedFulltext && !_fulltextAuditRunning) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _scheduleFulltextAudit(items);
+          });
+        }
         final filteredItems = _applyFilterAndSort(items);
         final hasActiveFilter = _searchQuery.trim().isNotEmpty ||
             _priorityFilter != IncludedPriorityFilter.all ||
@@ -394,6 +503,7 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
           missingFulltextCount: missingFulltextCount,
           needsAnalysisCount: needsAnalysisCount,
           fulltextReadyCount: fulltextReadyCount,
+          fulltextWarningsCount: fulltextWarningsCount,
           seedWorkIds: seedWorkIds,
           allWorkIds: allWorkIds,
           viewMode: _viewMode,
@@ -481,10 +591,14 @@ class _IncludedPapersScreenState extends ConsumerState<IncludedPapersScreen> {
                                     : _statusDepthFilter ==
                                             StatusDepthFilter.fulltextReady
                                         ? 'No papers have stored full text awaiting an upgrade.'
-                                        : _priorityFilter ==
-                                                IncludedPriorityFilter.seeds
-                                            ? 'No Core Anchor (Tier 1 · Defining) papers yet. Star a paper to promote it.'
-                                            : 'No Peripheral / Partial (Tier 2 · Bridging) papers in this area.',
+                                        : _statusDepthFilter ==
+                                                StatusDepthFilter
+                                                    .fulltextWarnings
+                                            ? 'No full-text mismatch warnings in this view.'
+                                            : _priorityFilter ==
+                                                    IncludedPriorityFilter.seeds
+                                                ? 'No Core Anchor (Tier 1 · Defining) papers yet. Star a paper to promote it.'
+                                                : 'No Peripheral / Partial (Tier 2 · Bridging) papers in this area.',
                         style: theme.textTheme.bodyMedium?.copyWith(
                           color: skimColors.subtleText,
                         ),
@@ -598,6 +712,7 @@ class _IncludedHeaderBar extends ConsumerStatefulWidget {
     required this.missingFulltextCount,
     required this.needsAnalysisCount,
     required this.fulltextReadyCount,
+    required this.fulltextWarningsCount,
     required this.seedWorkIds,
     required this.allWorkIds,
     required this.viewMode,
@@ -624,6 +739,7 @@ class _IncludedHeaderBar extends ConsumerStatefulWidget {
   final int missingFulltextCount;
   final int needsAnalysisCount;
   final int fulltextReadyCount;
+  final int fulltextWarningsCount;
   final List<String> seedWorkIds;
   final List<String> allWorkIds;
   final _IncludedViewMode viewMode;
@@ -1129,6 +1245,28 @@ class _IncludedHeaderBarState extends ConsumerState<_IncludedHeaderBar> {
                             : StatusDepthFilter.all,
                       ),
                     ),
+                  if (widget.fulltextWarningsCount > 0 ||
+                      widget.statusDepthFilter ==
+                          StatusDepthFilter.fulltextWarnings)
+                    FilterChip(
+                      avatar: Icon(
+                        Icons.warning_amber_rounded,
+                        size: 15,
+                        color: skimColors.defer,
+                      ),
+                      label: Text(
+                        'Full-text warnings (${widget.fulltextWarningsCount})',
+                      ),
+                      selected: widget.statusDepthFilter ==
+                          StatusDepthFilter.fulltextWarnings,
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (bool selected) =>
+                          widget.onStatusDepthFilterChanged(
+                        selected
+                            ? StatusDepthFilter.fulltextWarnings
+                            : StatusDepthFilter.all,
+                      ),
+                    ),
                 ],
               ),
               PopupMenuButton<IncludedSortMode>(
@@ -1311,6 +1449,11 @@ class _IncludedPaperCard extends StatelessWidget {
                                   depth: item.analysisDepth,
                                   hasStoredFulltext: item.hasStoredFulltext,
                                 ),
+                                if (item.hasFulltextMismatch)
+                                  FulltextMismatchBadge(
+                                    work: work,
+                                    compact: true,
+                                  ),
                                 if (noveltyScore != null)
                                   ScoreBadge(
                                     label: 'Novelty',
@@ -1990,14 +2133,32 @@ class _ExtractionTableViewState extends ConsumerState<_ExtractionTableView> {
                         mainAxisAlignment: MainAxisAlignment.center,
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: <Widget>[
-                          Text(
-                            work?.title ?? 'Untitled paper',
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.bodyMedium?.copyWith(
-                              color: theme.colorScheme.primary,
-                              fontWeight: FontWeight.w600,
-                            ),
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              Expanded(
+                                child: Text(
+                                  work?.title ?? 'Untitled paper',
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.bodyMedium?.copyWith(
+                                    color: theme.colorScheme.primary,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                              if (paper.hasFulltextMismatch) ...<Widget>[
+                                const SizedBox(width: 4),
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 1),
+                                  child: FulltextMismatchBadge(
+                                    work: work,
+                                    compact: true,
+                                    iconOnly: true,
+                                  ),
+                                ),
+                              ],
+                            ],
                           ),
                           const SizedBox(height: 2),
                           Text(

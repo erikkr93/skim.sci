@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../models/skim_models.dart';
 import '../theme/skim_theme.dart';
+import '../utils/pareto_layout.dart';
 import 'status_badges.dart';
 
 /// Layered DAG visualization of `question_lineage` edges (`split_into`,
@@ -13,11 +14,13 @@ class QuestionGenealogyView extends StatefulWidget {
   const QuestionGenealogyView({
     super.key,
     required this.questions,
+    this.labels,
     this.onInspectQuestion,
     this.onAskInChat,
   });
 
   final List<ScientificQuestion> questions;
+  final CanonicalQuestionLabels? labels;
   final ValueChanged<ScientificQuestion>? onInspectQuestion;
   final ValueChanged<ScientificQuestion>? onAskInChat;
 
@@ -26,13 +29,15 @@ class QuestionGenealogyView extends StatefulWidget {
 }
 
 class _QuestionGenealogyViewState extends State<QuestionGenealogyView> {
-  static const double _nodeWidth = 248;
-  static const double _nodeHeight = 104;
-  static const double _colGap = 72;
-  static const double _rowGap = 20;
+  static const double _nodeWidth = 256;
+  static const double _nodeHeight = 108;
+  static const double _colGap = 92;
+  static const double _rowGap = 22;
   static const double _pad = 24;
+  static const List<double> _zoomPresets = <double>[0.75, 1.0, 1.25];
 
   bool _showFullArchive = false;
+  double _zoom = 1.0;
 
   /// Collects unique lineage edges referenced by [questions].
   List<QuestionLineageEdge> _collectEdges(
@@ -201,9 +206,11 @@ class _QuestionGenealogyViewState extends State<QuestionGenealogyView> {
   Future<void> _openNodeDetails(
     ScientificQuestion question,
     Map<String, ScientificQuestion> byId,
+    CanonicalQuestionLabels canonicalLabels,
   ) async {
     final theme = Theme.of(context);
     final skimColors = SkimColors.of(context);
+    final canonicalLabel = canonicalLabels.labelFor(question.id);
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -221,6 +228,15 @@ class _QuestionGenealogyViewState extends State<QuestionGenealogyView> {
                     spacing: 6,
                     runSpacing: 6,
                     children: <Widget>[
+                      StatusPill(
+                        label: canonicalLabel,
+                        color: question.isActiveFrontier
+                            ? Theme.of(ctx).colorScheme.primary
+                            : skimColors.neutral,
+                        compact: true,
+                        emphasized: true,
+                        tabularFigures: true,
+                      ),
                       QuestionStatusBadge(status: question.status),
                       if (question.tierProfile != null)
                         StatusPill(
@@ -246,9 +262,20 @@ class _QuestionGenealogyViewState extends State<QuestionGenealogyView> {
                   ),
                   const SizedBox(height: 10),
                   Text(
-                    question.questionText,
-                    style: theme.textTheme.titleMedium,
+                    '[$canonicalLabel] ${question.displayTitle}',
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
+                  if (question.hasDistinctFullQuestion) ...<Widget>[
+                    const SizedBox(height: 6),
+                    Text(
+                      question.questionText,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        height: 1.38,
+                      ),
+                    ),
+                  ],
                   if (question.rationale != null &&
                       question.rationale!.trim().isNotEmpty) ...<Widget>[
                     const SizedBox(height: 6),
@@ -286,7 +313,8 @@ class _QuestionGenealogyViewState extends State<QuestionGenealogyView> {
                       Padding(
                         padding: const EdgeInsets.only(bottom: 4),
                         child: Text(
-                          '• [${e.relationType.label}] ${byId[e.parentQuestionId]?.questionText ?? e.parentQuestionId}',
+                          '• [${e.relationType.label}] '
+                          '${byId[e.parentQuestionId] != null ? '[${canonicalLabels.labelFor(e.parentQuestionId)}] ${byId[e.parentQuestionId]!.displayTitle}' : e.parentQuestionId}',
                           style: theme.textTheme.bodySmall,
                         ),
                       ),
@@ -308,7 +336,8 @@ class _QuestionGenealogyViewState extends State<QuestionGenealogyView> {
                       Padding(
                         padding: const EdgeInsets.only(bottom: 4),
                         child: Text(
-                          '• [${e.relationType.label}] ${byId[e.childQuestionId]?.questionText ?? e.childQuestionId}',
+                          '• [${e.relationType.label}] '
+                          '${byId[e.childQuestionId] != null ? '[${canonicalLabels.labelFor(e.childQuestionId)}] ${byId[e.childQuestionId]!.displayTitle}' : e.childQuestionId}',
                           style: theme.textTheme.bodySmall,
                         ),
                       ),
@@ -351,6 +380,8 @@ class _QuestionGenealogyViewState extends State<QuestionGenealogyView> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final skimColors = SkimColors.of(context);
+    final canonicalLabels =
+        widget.labels ?? assignCanonicalQuestionLabels(widget.questions);
     final byId = <String, ScientificQuestion>{
       for (final q in widget.questions) q.id: q,
     };
@@ -400,6 +431,42 @@ class _QuestionGenealogyViewState extends State<QuestionGenealogyView> {
                     fontFamily: SkimTheme.monoFontFamily,
                     color: skimColors.subtleText,
                   ),
+                ),
+                Wrap(
+                  spacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: <Widget>[
+                    for (final preset in _zoomPresets)
+                      ChoiceChip(
+                        key: ValueKey<String>(
+                          'genealogy_zoom_${(preset * 100).round()}',
+                        ),
+                        visualDensity: VisualDensity.compact,
+                        selected: (_zoom - preset).abs() < 0.001,
+                        onSelected: (bool _) => setState(() => _zoom = preset),
+                        label: Text(
+                          '${(preset * 100).round()}%',
+                          style: const TextStyle(
+                            fontFamily: SkimTheme.monoFontFamily,
+                            fontSize: 11,
+                          ),
+                        ),
+                      ),
+                    TextButton(
+                      key: const ValueKey<String>('genealogy_zoom_reset'),
+                      onPressed: (_zoom - 1.0).abs() < 0.001
+                          ? null
+                          : () => setState(() => _zoom = 1.0),
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                      ),
+                      child: const Text('Reset'),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -468,6 +535,7 @@ class _QuestionGenealogyViewState extends State<QuestionGenealogyView> {
               layers: layers,
               visibleEdges: visibleEdges,
               byId: byId,
+              canonicalLabels: canonicalLabels,
               skimColors: skimColors,
             ),
           ),
@@ -480,6 +548,7 @@ class _QuestionGenealogyViewState extends State<QuestionGenealogyView> {
     required List<List<ScientificQuestion>> layers,
     required List<QuestionLineageEdge> visibleEdges,
     required Map<String, ScientificQuestion> byId,
+    required CanonicalQuestionLabels canonicalLabels,
     required SkimColors skimColors,
   }) {
     final maxRows = layers.fold<int>(
@@ -513,28 +582,114 @@ class _QuestionGenealogyViewState extends State<QuestionGenealogyView> {
     return SingleChildScrollView(
       scrollDirection: Axis.horizontal,
       child: SizedBox(
-        width: canvasWidth,
-        height: canvasHeight,
-        child: Stack(
-          children: <Widget>[
-            CustomPaint(
-              size: Size(canvasWidth, canvasHeight),
-              painter: _GenealogyEdgePainter(
-                edges: visibleEdges,
-                nodeRects: nodeRects,
-                skimColors: skimColors,
-              ),
-            ),
-            for (final layer in layers)
-              for (final q in layer)
-                Positioned.fromRect(
-                  rect: nodeRects[q.id]!,
-                  child: _DagNodeCard(
-                    question: q,
-                    onTap: () => _openNodeDetails(q, byId),
+        key: const ValueKey<String>('genealogy_zoom_container'),
+        width: canvasWidth * _zoom,
+        height: canvasHeight * _zoom,
+        child: Transform.scale(
+          scale: _zoom,
+          alignment: Alignment.topLeft,
+          child: SizedBox(
+            width: canvasWidth,
+            height: canvasHeight,
+            child: Stack(
+              children: <Widget>[
+                CustomPaint(
+                  size: Size(canvasWidth, canvasHeight),
+                  painter: _GenealogyEdgePainter(
+                    edges: visibleEdges,
+                    nodeRects: nodeRects,
+                    skimColors: skimColors,
                   ),
                 ),
-          ],
+                for (final edge in visibleEdges)
+                  if (_computeEdgeGeometry(edge, nodeRects) case final geom?)
+                    _buildEdgePill(
+                      edge: edge,
+                      midpoint: geom.midpoint,
+                      byId: byId,
+                      canonicalLabels: canonicalLabels,
+                      skimColors: skimColors,
+                    ),
+                for (final layer in layers)
+                  for (final q in layer)
+                    Positioned.fromRect(
+                      rect: nodeRects[q.id]!,
+                      child: _DagNodeCard(
+                        question: q,
+                        canonicalLabel: canonicalLabels.labelFor(q.id),
+                        onTap: () =>
+                            _openNodeDetails(q, byId, canonicalLabels),
+                      ),
+                    ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildEdgePill({
+    required QuestionLineageEdge edge,
+    required Offset midpoint,
+    required Map<String, ScientificQuestion> byId,
+    required CanonicalQuestionLabels canonicalLabels,
+    required SkimColors skimColors,
+  }) {
+    final color = _edgeRelationColor(edge.relationType, skimColors);
+    final shortLabel = switch (edge.relationType) {
+      LineageRelationType.splitInto => 'Split',
+      LineageRelationType.branchedInto => 'Branched',
+      LineageRelationType.mergedInto => 'Merged',
+      LineageRelationType.bridgedInto => 'Bridged',
+    };
+    final parentLabel = canonicalLabels.labelFor(edge.parentQuestionId);
+    final childLabel = canonicalLabels.labelFor(edge.childQuestionId);
+    final parentTitle = byId[edge.parentQuestionId]?.displayTitle ?? '';
+    final childTitle = byId[edge.childQuestionId]?.displayTitle ?? '';
+    final tooltipLines = <String>[
+      '$parentLabel -> $childLabel · ${edge.relationType.label}',
+      if (parentTitle.isNotEmpty) 'From: $parentTitle',
+      if (childTitle.isNotEmpty) 'To: $childTitle',
+      if (edge.rationale != null && edge.rationale!.trim().isNotEmpty)
+        'Note: ${edge.rationale!.trim()}',
+    ];
+    const pillWidth = 62.0;
+    const pillHeight = 20.0;
+
+    return Positioned(
+      left: midpoint.dx - pillWidth / 2,
+      top: midpoint.dy - pillHeight / 2,
+      width: pillWidth,
+      height: pillHeight,
+      child: Tooltip(
+        message: tooltipLines.join('\n'),
+        child: Center(
+          child: Container(
+            key: ValueKey<String>(
+              'genealogy_edge_pill_${edge.parentQuestionId}_${edge.childQuestionId}',
+            ),
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+            decoration: BoxDecoration(
+              color: skimColors.cardBg,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(
+                color: color.withValues(alpha: 0.72),
+                width: 1.0,
+              ),
+            ),
+            child: Text(
+              shortLabel,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 9.5,
+                fontWeight: FontWeight.w700,
+                color: color,
+                height: 1.1,
+              ),
+            ),
+          ),
         ),
       ),
     );
@@ -544,10 +699,12 @@ class _QuestionGenealogyViewState extends State<QuestionGenealogyView> {
 class _DagNodeCard extends StatelessWidget {
   const _DagNodeCard({
     required this.question,
+    required this.canonicalLabel,
     required this.onTap,
   });
 
   final ScientificQuestion question;
+  final String canonicalLabel;
   final VoidCallback onTap;
 
   @override
@@ -566,95 +723,128 @@ class _DagNodeCard extends StatelessWidget {
       QuestionStatus.archived => skimColors.neutral,
     };
 
-    return Material(
-      color: question.isActiveFrontier
-          ? skimColors.cardBg
-          : skimColors.elevatedBg.withValues(alpha: 0.72),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(11),
-        side: BorderSide(
-          color: question.isPinned
-              ? skimColors.defer
-              : accent.withValues(alpha: question.isActiveFrontier ? 0.55 : 0.35),
-          width: question.isPinned ? 1.6 : 1.1,
+    return Tooltip(
+      message: question.hasDistinctFullQuestion
+          ? '[$canonicalLabel] ${question.displayTitle}\n${question.questionText}'
+          : '[$canonicalLabel] ${question.questionText}',
+      waitDuration: const Duration(milliseconds: 350),
+      child: Material(
+        color: question.isActiveFrontier
+            ? skimColors.cardBg
+            : skimColors.elevatedBg.withValues(alpha: 0.72),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(11),
+          side: BorderSide(
+            color: question.isPinned
+                ? skimColors.defer
+                : accent.withValues(
+                    alpha: question.isActiveFrontier ? 0.55 : 0.35,
+                  ),
+            width: question.isPinned ? 1.6 : 1.1,
+          ),
         ),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.all(10),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Row(
-                children: <Widget>[
-                  Flexible(
-                    child: Container(
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.all(10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Row(
+                  children: <Widget>[
+                    Container(
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 7,
-                        vertical: 3,
+                        horizontal: 5.5,
+                        vertical: 2.5,
                       ),
                       decoration: BoxDecoration(
-                        color: accent.withValues(alpha: 0.14),
-                        borderRadius: BorderRadius.circular(999),
-                        border: Border.all(
-                          color: accent.withValues(alpha: 0.34),
-                        ),
+                        color: question.isActiveFrontier
+                            ? scheme.primary.withValues(alpha: 0.14)
+                            : skimColors.neutral.withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(6),
                       ),
                       child: Text(
-                        question.status.label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                        canonicalLabel,
                         style: TextStyle(
-                          color: accent,
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.w600,
+                          fontFamily: SkimTheme.monoFontFamily,
+                          color: question.isActiveFrontier
+                              ? scheme.primary
+                              : skimColors.subtleText,
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w800,
                           height: 1.1,
                         ),
                       ),
                     ),
-                  ),
-                  if (question.isPinned) ...<Widget>[
                     const SizedBox(width: 4),
-                    Icon(
-                      Icons.push_pin_rounded,
-                      size: 13,
-                      color: skimColors.defer,
-                    ),
-                  ],
-                  if (question.hasParetoCoordinates) ...<Widget>[
-                    const SizedBox(width: 4),
-                    Text(
-                      'I${formatParetoScore(question.impactScore)}/F${formatParetoScore(question.feasibilityScore)}',
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        fontFamily: SkimTheme.monoFontFamily,
-                        fontSize: 10,
-                        fontWeight: FontWeight.w700,
-                        color: skimColors.subtleText,
+                    Flexible(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: accent.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: accent.withValues(alpha: 0.34),
+                          ),
+                        ),
+                        child: Text(
+                          question.status.label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: accent,
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w600,
+                            height: 1.1,
+                          ),
+                        ),
                       ),
                     ),
+                    if (question.isPinned) ...<Widget>[
+                      const SizedBox(width: 4),
+                      Icon(
+                        Icons.push_pin_rounded,
+                        size: 13,
+                        color: skimColors.defer,
+                      ),
+                    ],
+                    if (question.hasParetoCoordinates) ...<Widget>[
+                      const SizedBox(width: 4),
+                      Text(
+                        'I${formatParetoScore(question.impactScore)}/F${formatParetoScore(question.feasibilityScore)}',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          fontFamily: SkimTheme.monoFontFamily,
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          color: skimColors.subtleText,
+                        ),
+                      ),
+                    ],
                   ],
-                ],
-              ),
-              const SizedBox(height: 6),
-              Expanded(
-                child: Text(
-                  question.questionText,
-                  maxLines: 3,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: question.isActiveFrontier
-                        ? scheme.onSurface
-                        : skimColors.subtleText,
-                    fontWeight: question.isActiveFrontier
-                        ? FontWeight.w600
-                        : FontWeight.w500,
-                    height: 1.25,
+                ),
+                const SizedBox(height: 6),
+                Expanded(
+                  child: Text(
+                    question.displayTitle,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: question.isActiveFrontier
+                          ? scheme.onSurface
+                          : skimColors.subtleText,
+                      fontWeight: question.isActiveFrontier
+                          ? FontWeight.w600
+                          : FontWeight.w500,
+                      height: 1.25,
+                    ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -699,6 +889,68 @@ class _EdgeLegend extends StatelessWidget {
   }
 }
 
+Color _edgeRelationColor(LineageRelationType type, SkimColors skimColors) {
+  return switch (type) {
+    LineageRelationType.splitInto => skimColors.info,
+    LineageRelationType.branchedInto => skimColors.frontier,
+    LineageRelationType.mergedInto => skimColors.neutral,
+    LineageRelationType.bridgedInto => skimColors.include,
+  };
+}
+
+typedef _EdgeGeometry = ({
+  Offset start,
+  Offset end,
+  Offset c1,
+  Offset c2,
+  Offset tangent,
+  Offset midpoint,
+});
+
+_EdgeGeometry? _computeEdgeGeometry(
+  QuestionLineageEdge edge,
+  Map<String, Rect> nodeRects,
+) {
+  final parent = nodeRects[edge.parentQuestionId];
+  final child = nodeRects[edge.childQuestionId];
+  if (parent == null || child == null) return null;
+
+  final forward = child.left >= parent.right - 4;
+  final start = forward
+      ? Offset(parent.right, parent.center.dy)
+      : Offset(parent.center.dx, parent.bottom);
+  final end = forward
+      ? Offset(child.left, child.center.dy)
+      : Offset(child.center.dx, child.top);
+
+  final Offset c1;
+  final Offset c2;
+  final Offset tangent;
+  if (forward) {
+    final ctrlX = (start.dx + end.dx) / 2;
+    c1 = Offset(ctrlX, start.dy);
+    c2 = Offset(ctrlX, end.dy);
+    tangent = const Offset(1, 0);
+  } else {
+    final ctrlY = (start.dy + end.dy) / 2;
+    c1 = Offset(start.dx, ctrlY);
+    c2 = Offset(end.dx, ctrlY);
+    final diff = end - start;
+    tangent = diff.distance > 0 ? diff / diff.distance : const Offset(0, 1);
+  }
+
+  // Cubic Bezier evaluated at t = 0.5.
+  final midpoint = start * 0.125 + c1 * 0.375 + c2 * 0.375 + end * 0.125;
+  return (
+    start: start,
+    end: end,
+    c1: c1,
+    c2: c2,
+    tangent: tangent,
+    midpoint: midpoint,
+  );
+}
+
 class _GenealogyEdgePainter extends CustomPainter {
   const _GenealogyEdgePainter({
     required this.edges,
@@ -710,23 +962,13 @@ class _GenealogyEdgePainter extends CustomPainter {
   final Map<String, Rect> nodeRects;
   final SkimColors skimColors;
 
-  Color _edgeColor(LineageRelationType type) {
-    return switch (type) {
-      LineageRelationType.splitInto => skimColors.info,
-      LineageRelationType.branchedInto => skimColors.frontier,
-      LineageRelationType.mergedInto => skimColors.neutral,
-      LineageRelationType.bridgedInto => skimColors.include,
-    };
-  }
-
   @override
   void paint(Canvas canvas, Size size) {
     for (final edge in edges) {
-      final parent = nodeRects[edge.parentQuestionId];
-      final child = nodeRects[edge.childQuestionId];
-      if (parent == null || child == null) continue;
+      final geom = _computeEdgeGeometry(edge, nodeRects);
+      if (geom == null) continue;
 
-      final color = _edgeColor(edge.relationType);
+      final color = _edgeRelationColor(edge.relationType, skimColors);
       final paint = Paint()
         ..color = color.withValues(alpha: 0.78)
         ..style = PaintingStyle.stroke
@@ -734,40 +976,38 @@ class _GenealogyEdgePainter extends CustomPainter {
             ? 2.2
             : 1.7;
 
-      final forward = child.left >= parent.right - 4;
-      final start = forward
-          ? Offset(parent.right, parent.center.dy)
-          : Offset(parent.center.dx, parent.bottom);
-      final end = forward
-          ? Offset(child.left, child.center.dy)
-          : Offset(child.center.dx, child.top);
-
-      final path = Path()..moveTo(start.dx, start.dy);
-      final Offset tangent;
-      if (forward) {
-        final ctrlX = (start.dx + end.dx) / 2;
-        path.cubicTo(ctrlX, start.dy, ctrlX, end.dy, end.dx, end.dy);
-        tangent = const Offset(1, 0);
-      } else {
-        final ctrlY = (start.dy + end.dy) / 2;
-        path.cubicTo(start.dx, ctrlY, end.dx, ctrlY, end.dx, end.dy);
-        final diff = end - start;
-        tangent = diff.distance > 0 ? diff / diff.distance : const Offset(0, 1);
-      }
+      final path = Path()
+        ..moveTo(geom.start.dx, geom.start.dy)
+        ..cubicTo(
+          geom.c1.dx,
+          geom.c1.dy,
+          geom.c2.dx,
+          geom.c2.dy,
+          geom.end.dx,
+          geom.end.dy,
+        );
       canvas.drawPath(path, paint);
 
       // Arrowhead.
       const arrowSize = 6.5;
-      final perp = Offset(-tangent.dy, tangent.dx);
+      final perp = Offset(-geom.tangent.dy, geom.tangent.dx);
       final arrowPath = Path()
-        ..moveTo(end.dx, end.dy)
+        ..moveTo(geom.end.dx, geom.end.dy)
         ..lineTo(
-          end.dx - tangent.dx * arrowSize + perp.dx * (arrowSize * 0.55),
-          end.dy - tangent.dy * arrowSize + perp.dy * (arrowSize * 0.55),
+          geom.end.dx -
+              geom.tangent.dx * arrowSize +
+              perp.dx * (arrowSize * 0.55),
+          geom.end.dy -
+              geom.tangent.dy * arrowSize +
+              perp.dy * (arrowSize * 0.55),
         )
         ..lineTo(
-          end.dx - tangent.dx * arrowSize - perp.dx * (arrowSize * 0.55),
-          end.dy - tangent.dy * arrowSize - perp.dy * (arrowSize * 0.55),
+          geom.end.dx -
+              geom.tangent.dx * arrowSize -
+              perp.dx * (arrowSize * 0.55),
+          geom.end.dy -
+              geom.tangent.dy * arrowSize -
+              perp.dy * (arrowSize * 0.55),
         )
         ..close();
       canvas.drawPath(arrowPath, Paint()..color = color.withValues(alpha: 0.9));

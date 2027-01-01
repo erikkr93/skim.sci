@@ -303,6 +303,18 @@ class _SynthesisOverviewPaneState
     }
   }
 
+  ScientificArea _resolveFreshArea() {
+    final areas = ref.read(areasProvider).valueOrNull;
+    if (areas != null) {
+      for (final candidate in areas) {
+        if (candidate.id == widget.area.id) {
+          return candidate;
+        }
+      }
+    }
+    return widget.area;
+  }
+
   Future<void> _exportPdfDossier() async {
     if (_isExportingPdf) return;
 
@@ -402,8 +414,9 @@ class _SynthesisOverviewPaneState
       final extractionQuestions = results[2] as List<AreaExtractionQuestion>;
       final paperQuestionAnswers = results[3] as List<PaperQuestionAnswer>;
 
+      final latestArea = _resolveFreshArea();
       final pdfBytes = await buildAreaPdfReport(
-        area: widget.area,
+        area: latestArea,
         options: opts,
         synthesisQuestions: synthesisQuestions,
         synthesisAnswers: synthesisAnswers,
@@ -413,7 +426,7 @@ class _SynthesisOverviewPaneState
         extractionQuestions: extractionQuestions,
         paperQuestionAnswers: paperQuestionAnswers,
       );
-      final filename = buildAreaDossierFilename(widget.area.name);
+      final filename = buildAreaDossierFilename(latestArea.name);
 
       final statusMsg = await deliverPdfDossier(
         bytes: pdfBytes,
@@ -512,10 +525,21 @@ class _SynthesisOverviewPaneState
 
   @override
   Widget build(BuildContext context) {
+    final areasList = ref.watch(areasProvider).valueOrNull;
+    ScientificArea freshArea = widget.area;
+    if (areasList != null) {
+      for (final candidate in areasList) {
+        if (candidate.id == widget.area.id) {
+          freshArea = candidate;
+          break;
+        }
+      }
+    }
     final questionsAsync =
         ref.watch(synthesisQuestionsProvider(widget.area.id));
     final answersAsync = ref.watch(synthesisAnswersProvider(widget.area.id));
     final papersAsync = ref.watch(includedPapersProvider(widget.area.id));
+    final excludedAsync = ref.watch(excludedPapersProvider(widget.area.id));
     final activeJob = ref.watch(areaPipelineJobProvider(widget.area.id));
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
@@ -531,11 +555,15 @@ class _SynthesisOverviewPaneState
 
     final includedPapers =
         papersAsync.valueOrNull ?? const <IncludedPaperItem>[];
+    final tier1Count =
+        includedPapers.where((IncludedPaperItem p) => p.isPriority1).length;
+    final tier2Count = includedPapers.length - tier1Count;
+    final excludedCount = excludedAsync.valueOrNull?.length;
     final paperById = <String, IncludedPaperItem>{
       for (final item in includedPapers) item.workId: item,
     };
     final newlyAnalyzedCount =
-        widget.area.countAnalysesSinceLastSynthesis(includedPapers);
+        freshArea.countAnalysesSinceLastSynthesis(includedPapers);
     final answersMap =
         answersAsync.valueOrNull ?? const <String, AreaSynthesisAnswer>{};
     final activeQuestionsList = _sortMonographSections(
@@ -696,6 +724,13 @@ class _SynthesisOverviewPaneState
                 child: ListView(
                   padding: const EdgeInsets.all(16),
                   children: <Widget>[
+                    _AreaDefinitionScopeCard(
+                      area: freshArea,
+                      tier1Count: tier1Count,
+                      tier2Count: tier2Count,
+                      negativeBoundaryCount: excludedCount,
+                    ),
+                    const SizedBox(height: 12),
                     if (newlyAnalyzedCount > 0) ...<Widget>[
                       _ReadinessWatermarkBanner(
                         newlyAnalyzedCount: newlyAnalyzedCount,
@@ -807,6 +842,232 @@ class _SynthesisOverviewPaneState
           ),
         ),
       ],
+    );
+  }
+}
+
+class _AreaDefinitionScopeCard extends StatelessWidget {
+  const _AreaDefinitionScopeCard({
+    required this.area,
+    required this.tier1Count,
+    required this.tier2Count,
+    this.negativeBoundaryCount,
+  });
+
+  final ScientificArea area;
+  final int tier1Count;
+  final int tier2Count;
+  final int? negativeBoundaryCount;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final skimColors = SkimColors.of(context);
+    final horizon = area.questionHorizon;
+    final description = area.description.trim();
+    final keywords = area.keywords;
+    final excludeTerms = area.excludeTerms;
+    final constraints = area.frontierConstraints;
+    final categories = <String>[
+      ...area.arxivCategories,
+      ...area.biorxivCategories,
+    ];
+    final nbText = negativeBoundaryCount != null
+        ? 'Negative Boundary: $negativeBoundaryCount'
+        : 'Negative Boundary: —';
+
+    return Card(
+      color: skimColors.cardBg,
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: skimColors.border),
+      ),
+      child: Theme(
+        data: theme.copyWith(dividerColor: Colors.transparent),
+        child: ExpansionTile(
+          tilePadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+          childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
+          leading: Icon(
+            Icons.tune_rounded,
+            size: 18,
+            color: scheme.primary,
+          ),
+          title: Text(
+            'Area Definition & Scope',
+            style: theme.textTheme.titleSmall?.copyWith(
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          subtitle: Text(
+            'Tier 1: $tier1Count · Tier 2: $tier2Count · $nbText · ${horizon.label}',
+            style: theme.textTheme.labelSmall?.copyWith(
+              fontFamily: SkimTheme.monoFontFamily,
+              color: skimColors.subtleText,
+              fontFeatures: const <FontFeature>[
+                FontFeature.tabularFigures(),
+              ],
+            ),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          children: <Widget>[
+            Divider(height: 1, color: skimColors.border),
+            const SizedBox(height: 10),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                description.isNotEmpty
+                    ? description
+                    : 'No area description provided yet.',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: description.isNotEmpty
+                      ? scheme.onSurface
+                      : skimColors.subtleText,
+                  height: 1.45,
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: <Widget>[
+                  StatusPill(
+                    label: 'Tier 1 · Core Anchors: $tier1Count',
+                    color: skimColors.defer,
+                    icon: Icons.star_rounded,
+                    compact: true,
+                    tabularFigures: true,
+                  ),
+                  StatusPill(
+                    label: 'Tier 2 · Bridging: $tier2Count',
+                    color: skimColors.info,
+                    icon: Icons.alt_route_rounded,
+                    compact: true,
+                    tabularFigures: true,
+                  ),
+                  StatusPill(
+                    label: nbText,
+                    color: skimColors.exclude,
+                    icon: Icons.block_rounded,
+                    compact: true,
+                    tabularFigures: true,
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                'Horizon: ${horizon.label} — ${horizon.subtitle}',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: skimColors.subtleText,
+                ),
+              ),
+            ),
+            if (keywords.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 10),
+              _ScopeChipGroup(
+                label: 'KEYWORDS',
+                values: keywords,
+                color: scheme.primary,
+              ),
+            ],
+            if (excludeTerms.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 10),
+              _ScopeChipGroup(
+                label: 'EXCLUDE TERMS',
+                values: excludeTerms,
+                color: skimColors.exclude,
+              ),
+            ],
+            if (constraints.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 10),
+              _ScopeChipGroup(
+                label: 'FRONTIER CONSTRAINTS',
+                values: constraints,
+                color: skimColors.frontier,
+              ),
+            ],
+            if (categories.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 10),
+              _ScopeChipGroup(
+                label: 'ARXIV / BIORXIV CATEGORIES',
+                values: categories,
+                color: skimColors.info,
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ScopeChipGroup extends StatelessWidget {
+  const _ScopeChipGroup({
+    required this.label,
+    required this.values,
+    required this.color,
+  });
+
+  final String label;
+  final List<String> values;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final skimColors = SkimColors.of(context);
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text(
+            label,
+            style: TextStyle(
+              fontFamily: SkimTheme.monoFontFamily,
+              fontSize: 10,
+              letterSpacing: 0.8,
+              fontWeight: FontWeight.w700,
+              color: skimColors.subtleText,
+            ),
+          ),
+          const SizedBox(height: 5),
+          Wrap(
+            spacing: 6,
+            runSpacing: 5,
+            children: <Widget>[
+              for (final value in values)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: color.withValues(alpha: 0.10),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(
+                      color: color.withValues(alpha: 0.30),
+                    ),
+                  ),
+                  child: Text(
+                    value,
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: theme.colorScheme.onSurface,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 }

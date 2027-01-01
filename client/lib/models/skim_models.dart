@@ -455,6 +455,155 @@ String formatParetoScore(num? score, {String fallback = '-'}) {
   return snapped.toStringAsFixed(1);
 }
 
+/// Derives a concise readable question title from [questionText] without
+/// trailing ellipses unless truncation is required.
+String deriveBriefQuestionTitle(String questionText, {int maxChars = 68}) {
+  final clean = questionText.replaceAll(RegExp(r'\s+'), ' ').trim();
+  if (clean.isEmpty) return '';
+  if (clean.length <= maxChars) return clean;
+  if (maxChars <= 3) return clean.substring(0, maxChars);
+
+  final limit = maxChars - 1;
+  final minClauseIdx = (maxChars * 0.45).floor();
+  int? cut;
+
+  for (var i = limit; i >= minClauseIdx; i--) {
+    final ch = clean[i];
+    if (ch == ',' || ch == ';' || ch == ':' || ch == '—' || ch == '–') {
+      cut = i;
+      break;
+    }
+    if (ch == '-' &&
+        i > 0 &&
+        i + 1 < clean.length &&
+        clean[i - 1] == ' ' &&
+        clean[i + 1] == ' ') {
+      cut = i;
+      break;
+    }
+  }
+
+  if (cut == null) {
+    final lastSpace = clean.lastIndexOf(' ', limit);
+    cut = lastSpace >= (maxChars * 0.35).floor() ? lastSpace : limit;
+  }
+
+  final trimmed = clean
+      .substring(0, cut)
+      .replaceFirst(RegExp(r'[\s,;:\-—–]+$'), '')
+      .trim();
+  if (trimmed.isEmpty) {
+    return '${clean.substring(0, limit).trimRight()}…';
+  }
+  return '$trimmed…';
+}
+
+enum FulltextMatchStatus {
+  matched('matched', 'Matched'),
+  mismatch('mismatch', 'Mismatch'),
+  unverified('unverified', 'Unverified');
+
+  const FulltextMatchStatus(this.value, this.label);
+  final String value;
+  final String label;
+
+  static FulltextMatchStatus fromString(String? raw) {
+    final normalized = raw?.trim().toLowerCase();
+    for (final item in FulltextMatchStatus.values) {
+      if (item.value == normalized) return item;
+    }
+    return FulltextMatchStatus.unverified;
+  }
+}
+
+class FulltextMetadataMatch {
+  const FulltextMetadataMatch({
+    required this.status,
+    this.reason = '',
+    this.detectedDoi,
+    this.detectedArxivId,
+    this.detectedTitle,
+    this.titleCoverage,
+    this.titleJaccard,
+    this.readableChars = 0,
+    this.checkedAt,
+  });
+
+  final FulltextMatchStatus status;
+  final String reason;
+  final String? detectedDoi;
+  final String? detectedArxivId;
+  final String? detectedTitle;
+  final double? titleCoverage;
+  final double? titleJaccard;
+  final int readableChars;
+  final DateTime? checkedAt;
+
+  bool get isMismatch => status == FulltextMatchStatus.mismatch;
+
+  String tooltipMessageFor(Work? work) {
+    final lines = <String>[
+      if (isMismatch)
+        'Possible wrong full-text file'
+      else
+        'Full-text match: ${status.label}',
+    ];
+    if (reason.trim().isNotEmpty) {
+      lines.add(reason.trim());
+    }
+    if (work != null) {
+      final expectedParts = <String>[
+        work.title,
+        if (work.doi != null && work.doi!.trim().isNotEmpty)
+          'DOI: ${work.doi!.trim()}',
+        if (work.arxivId != null && work.arxivId!.trim().isNotEmpty)
+          'arXiv: ${work.arxivId!.trim()}',
+      ];
+      lines.add('Expected: ${expectedParts.join(' · ')}');
+    }
+    final detectedParts = <String>[
+      if (detectedTitle != null && detectedTitle!.trim().isNotEmpty)
+        detectedTitle!.trim(),
+      if (detectedDoi != null && detectedDoi!.trim().isNotEmpty)
+        'DOI: ${detectedDoi!.trim()}',
+      if (detectedArxivId != null && detectedArxivId!.trim().isNotEmpty)
+        'arXiv: ${detectedArxivId!.trim()}',
+    ];
+    if (detectedParts.isNotEmpty) {
+      lines.add('Detected: ${detectedParts.join(' · ')}');
+    }
+    return lines.join('\n');
+  }
+
+  factory FulltextMetadataMatch.fromJson(Map<String, dynamic> json) {
+    return FulltextMetadataMatch(
+      status: FulltextMatchStatus.fromString(
+        _parseNullableString(json['status']),
+      ),
+      reason: _parseString(json['reason']),
+      detectedDoi: _parseNullableString(json['detected_doi']),
+      detectedArxivId: _parseNullableString(json['detected_arxiv_id']),
+      detectedTitle: _parseNullableString(json['detected_title']),
+      titleCoverage: _parseDouble(json['title_coverage']),
+      titleJaccard: _parseDouble(json['title_jaccard']),
+      readableChars: _parseInt(json['readable_chars']),
+      checkedAt: _parseDateTime(json['checked_at']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'status': status.value,
+        'reason': reason,
+        if (detectedDoi != null) 'detected_doi': detectedDoi,
+        if (detectedArxivId != null) 'detected_arxiv_id': detectedArxivId,
+        if (detectedTitle != null) 'detected_title': detectedTitle,
+        if (titleCoverage != null) 'title_coverage': titleCoverage,
+        if (titleJaccard != null) 'title_jaccard': titleJaccard,
+        'readable_chars': readableChars,
+        if (checkedAt != null) 'checked_at': checkedAt!.toUtc().toIso8601String(),
+      };
+}
+
 List<String> _parseStringList(Object? raw) {
   if (raw is List<Object?>) {
     return raw
@@ -845,6 +994,24 @@ class Work {
   final Map<String, dynamic> metadata;
   final DateTime createdAt;
   final DateTime updatedAt;
+
+  /// Full-text metadata verification result persisted under `metadata.fulltext_match`.
+  FulltextMetadataMatch? get fulltextMatch {
+    final Object? raw = metadata['fulltext_match'];
+    if (raw is Map<Object?, Object?> && raw.isNotEmpty) {
+      return FulltextMetadataMatch.fromJson(_parseMap(raw));
+    }
+    return null;
+  }
+
+  bool get hasFulltextMismatch => fulltextMatch?.isMismatch ?? false;
+
+  String? get fulltextMismatchReason {
+    final match = fulltextMatch;
+    if (match == null || !match.isMismatch) return null;
+    final trimmed = match.reason.trim();
+    return trimmed.isEmpty ? null : trimmed;
+  }
 
   /// Best external link to open this paper in a browser.
   Uri? get primaryUrl {
@@ -1503,6 +1670,7 @@ class ScientificQuestion {
     required this.id,
     required this.areaId,
     required this.questionText,
+    this.shortTitle,
     this.rationale,
     this.status = QuestionStatus.open,
     this.momentumScore = 0,
@@ -1530,6 +1698,7 @@ class ScientificQuestion {
   final String id;
   final String areaId;
   final String questionText;
+  final String? shortTitle;
   final String? rationale;
   final QuestionStatus status;
   final double momentumScore;
@@ -1556,6 +1725,28 @@ class ScientificQuestion {
   bool get isActiveFrontier => status.isActiveFrontier;
   bool get hasParetoCoordinates =>
       impactScore != null && feasibilityScore != null;
+
+  String get displayTitle {
+    final trimmed = shortTitle?.trim();
+    if (trimmed != null && trimmed.isNotEmpty) return trimmed;
+    return deriveBriefQuestionTitle(questionText);
+  }
+
+  bool get hasDistinctFullQuestion {
+    final full = questionText.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (full.isEmpty) return false;
+    final normFull = full
+        .toLowerCase()
+        .replaceFirst(RegExp(r'[?.!…]+$'), '')
+        .trim();
+    final normDisplay = displayTitle
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim()
+        .toLowerCase()
+        .replaceFirst(RegExp(r'[?.!…]+$'), '')
+        .trim();
+    return normDisplay != normFull;
+  }
 
   /// Marks every active question with `(feasibilityScore, impactScore)` that is
   /// not strictly dominated by another active question on both axes.
@@ -1646,6 +1837,7 @@ class ScientificQuestion {
       id: _parseString(json['id']),
       areaId: _parseString(json['area_id']),
       questionText: _parseString(json['question_text']),
+      shortTitle: _parseNullableString(json['short_title']),
       rationale: _parseNullableString(json['rationale']),
       status: QuestionStatus.fromString(_parseNullableString(json['status'])),
       momentumScore: _parseDouble(json['momentum_score']) ?? 0,
@@ -1680,6 +1872,8 @@ class ScientificQuestion {
         'id': id,
         'area_id': areaId,
         'question_text': questionText,
+        if (shortTitle != null && shortTitle!.trim().isNotEmpty)
+          'short_title': shortTitle!.trim(),
         'rationale': rationale,
         'status': status.value,
         'momentum_score': momentumScore,
@@ -1708,6 +1902,8 @@ class ScientificQuestion {
 
   ScientificQuestion copyWith({
     String? questionText,
+    String? shortTitle,
+    bool clearShortTitle = false,
     String? rationale,
     QuestionStatus? status,
     double? momentumScore,
@@ -1735,6 +1931,7 @@ class ScientificQuestion {
       id: id,
       areaId: areaId,
       questionText: questionText ?? this.questionText,
+      shortTitle: clearShortTitle ? null : (shortTitle ?? this.shortTitle),
       rationale: rationale ?? this.rationale,
       status: status ?? this.status,
       momentumScore: momentumScore ?? this.momentumScore,
@@ -1841,6 +2038,10 @@ class IncludedPaperItem {
     return w.fulltextSource != FulltextSource.none ||
         (w.fulltextStoragePath?.trim().isNotEmpty ?? false);
   }
+
+  FulltextMetadataMatch? get fulltextMatch => work?.fulltextMatch;
+  bool get hasFulltextMismatch => work?.hasFulltextMismatch ?? false;
+  String? get fulltextMismatchReason => work?.fulltextMismatchReason;
 }
 
 class AreaExtractionQuestion {

@@ -8,6 +8,7 @@ import 'package:skim_sci/models/skim_models.dart';
 import 'package:skim_sci/screens/area_synthesis_screen.dart';
 import 'package:skim_sci/theme/skim_theme.dart';
 import 'package:skim_sci/utils/area_pdf_report.dart';
+import 'package:skim_sci/utils/pareto_layout.dart';
 import 'package:skim_sci/widgets/pdf_export_options_dialog.dart';
 
 const String _w1 = '11111111-1111-4111-8111-111111111111';
@@ -138,33 +139,120 @@ void main() {
   });
 
   group('AcademicCitationMapper', () {
-    test('maps inline UUIDs to sequential numeric [1], [2, 5] citations', () {
+    final now = DateTime.utc(2026, 12, 1);
+    final workLovelaceA = Work(
+      id: _w1,
+      title: 'Alpha Photonic Invariants',
+      authors: const <Author>[
+        Author(name: 'Ada Lovelace'),
+        Author(name: 'Charles Babbage'),
+      ],
+      publishedAt: DateTime.utc(2025, 1, 10),
+      createdAt: now,
+      updatedAt: now,
+    );
+    final workTuring = Work(
+      id: _w2,
+      title: 'Bridging Topological Cavities',
+      authors: const <Author>[Author(name: 'Alan Turing')],
+      publishedAt: DateTime.utc(2026, 3, 15),
+      createdAt: now,
+      updatedAt: now,
+    );
+    final workLovelaceB = Work(
+      id: _w3,
+      title: 'Zeta Waveguide Dispersion',
+      authors: const <Author>[
+        Author(name: 'Ada Lovelace'),
+        Author(name: 'Grace Hopper'),
+      ],
+      publishedAt: DateTime.utc(2025, 8, 20),
+      createdAt: now,
+      updatedAt: now,
+    );
+    final workNoAuthors = Work(
+      id: _w4,
+      title: 'Anonymous Photonic Benchmark Study',
+      publishedAt: DateTime.utc(2024, 6, 1),
+      createdAt: now,
+      updatedAt: now,
+    );
+
+    test(
+        'formats multi-author, single-author, multi-citation, fallbacks, and unknown UUIDs',
+        () {
       final mapper = AcademicCitationMapper(
-        knownWorkIds: <String>{_w1, _w2, _w3, _w4, _w5},
+        workById: <String, Work>{
+          _w1: workLovelaceA,
+          _w2: workTuring,
+          _w4: workNoAuthors,
+        },
+        knownWorkIds: <String>{_w1, _w2, _w4, _w5},
       );
 
       expect(
-        mapInlineCitationsToNumeric('First claim [$_w1].', mapper),
-        'First claim [1].',
+        mapper.replaceInlineCitations('Multi-author [$_w1].'),
+        'Multi-author [Lovelace et al., 2025].',
       );
       expect(
-        mapInlineCitationsToNumeric(
-          'Later refs [$_w2], [$_w3], [$_w4], [$_w5].',
-          mapper,
-        ),
-        'Later refs [2], [3], [4], [5].',
+        mapper.replaceInlineCitations('Single-author [$_w2].'),
+        'Single-author [Turing, 2026].',
       );
-      // Multi-citation sorted ascending and deduplicated.
+      // Multi-citation sorted alphabetically and deduplicated with semicolon.
       expect(
-        mapInlineCitationsToNumeric('Combined [$_w5, $_w2, $_w5].', mapper),
-        'Combined [2, 5].',
+        mapInlineCitationsToNumeric('Combined [$_w2, $_w1, $_w2].', mapper),
+        'Combined [Lovelace et al., 2025; Turing, 2026].',
+      );
+      // Missing authors falls back to short title + year.
+      expect(
+        mapper.replaceInlineCitations('No authors [$_w4].'),
+        'No authors [Anonymous Photonic, 2024].',
+      );
+      // Known ID without a Work object falls back to Ref <8chars>.
+      expect(
+        mapper.replaceInlineCitations('Missing Work [$_w5].'),
+        'Missing Work [Ref 55555555].',
       );
       // Unknown UUID left unchanged when knownWorkIds is enforced.
       expect(
         mapInlineCitationsToNumeric('Unknown [$_wUnknown].', mapper),
         'Unknown [$_wUnknown].',
       );
-      expect(mapper.orderedWorkIds, <String>[_w1, _w2, _w3, _w4, _w5]);
+
+      // sortedWorkIds is alphabetical by resolved citation label.
+      final sortedLabels = mapper.sortedWorkIds
+          .map((String id) => mapper.citationLabelFor(id)!)
+          .toList();
+      expect(
+        sortedLabels,
+        <String>[
+          'Anonymous Photonic, 2024',
+          'Lovelace et al., 2025',
+          'Ref 55555555',
+          'Turing, 2026',
+        ],
+      );
+    });
+
+    test(
+        'disambiguates colliding (authorStem, year) pairs deterministically with a/b/c suffixes',
+        () {
+      final mapper = AcademicCitationMapper(
+        workById: <String, Work>{
+          _w1: workLovelaceA,
+          _w2: workTuring,
+          _w3: workLovelaceB,
+        },
+        knownWorkIds: <String>{_w1, _w2, _w3},
+      );
+
+      expect(
+        mapper.replaceInlineCitations('Compare [$_w3, $_w1] with [$_w2].'),
+        'Compare [Lovelace et al., 2025a; Lovelace et al., 2025b] with [Turing, 2026].',
+      );
+      expect(mapper.citationLabelFor(_w1), 'Lovelace et al., 2025a');
+      expect(mapper.citationLabelFor(_w3), 'Lovelace et al., 2025b');
+      expect(mapper.citationLabelFor(_w2), 'Turing, 2026');
     });
   });
 
@@ -927,7 +1015,7 @@ void main() {
     });
 
     test(
-        'computeParetoCollisionOffsets jitters only colliding coordinates within r <= 0.07',
+        'computeSharedParetoLayout separates collisions deterministically and keeps solo nodes unjittered',
         () {
       final now = DateTime.utc(2027, 1, 1);
       final qSoloA = ScientificQuestion(
@@ -936,15 +1024,7 @@ void main() {
         questionText: 'Solo 3.5 / 4.5',
         impactScore: 4.5,
         feasibilityScore: 3.5,
-        createdAt: now,
-        updatedAt: now,
-      );
-      final qSoloB = ScientificQuestion(
-        id: 'solo_b',
-        areaId: 'area_1',
-        questionText: 'Solo 4.0 / 4.5',
-        impactScore: 4.5,
-        feasibilityScore: 4.0,
+        momentumScore: 0.9,
         createdAt: now,
         updatedAt: now,
       );
@@ -954,6 +1034,7 @@ void main() {
         questionText: 'Colliding 1',
         impactScore: 3.5,
         feasibilityScore: 2.5,
+        momentumScore: 0.8,
         createdAt: now,
         updatedAt: now,
       );
@@ -963,40 +1044,335 @@ void main() {
         questionText: 'Colliding 2',
         impactScore: 3.5,
         feasibilityScore: 2.5,
+        momentumScore: 0.7,
         createdAt: now,
         updatedAt: now,
       );
+
+      final layout = computeSharedParetoLayout(
+        <ScientificQuestion>[qSoloA, qCol1, qCol2],
+      );
+      expect(layout.offsetsById['solo_a'], (dx: 0.0, dy: 0.0));
+      expect(layout.offsetsById['col_1'], (dx: -0.052, dy: 0.0));
+      expect(layout.offsetsById['col_2'], (dx: 0.052, dy: 0.0));
+      expect(
+        layout.collidingCenters,
+        const <ParetoPoint>[ParetoPoint(feasibility: 2.5, impact: 3.5)],
+      );
+
       final qCol3 = ScientificQuestion(
         id: 'col_3',
         areaId: 'area_1',
         questionText: 'Colliding 3',
         impactScore: 3.5,
         feasibilityScore: 2.5,
+        momentumScore: 0.6,
+        createdAt: now,
+        updatedAt: now,
+      );
+      final triLayout = computeSharedParetoLayout(
+        <ScientificQuestion>[qSoloA, qCol1, qCol2, qCol3],
+      );
+      final angles = <double>{};
+      for (final id in const <String>['col_1', 'col_2', 'col_3']) {
+        final o = triLayout.offsetsById[id]!;
+        final radius = math.sqrt(o.dx * o.dx + o.dy * o.dy);
+        expect(radius, closeTo(0.064, 1e-9));
+        angles.add(double.parse(math.atan2(o.dy, o.dx).toStringAsFixed(6)));
+      }
+      expect(angles, hasLength(3));
+    });
+
+    test(
+        'renders untruncated scope, descriptive citations, disambiguation, alphabetical bibliography, brief titles, lineage mini-DAG, and full Pareto parity',
+        () async {
+      final now = DateTime.utc(2027, 1, 1, 20, 0);
+      final longDescription =
+          'This comprehensive research area investigates non-Hermitian photonic topological lattices and synthetic gauge fields under room-temperature operation. ' *
+                  8 +
+              'UNTRUNCATED_SCOPE_TAIL_SENTINEL_9421.';
+      expect(longDescription.length, greaterThan(1000));
+
+      final area = ScientificArea(
+        id: 'area_wave2',
+        userId: 'user_1',
+        name: 'Non-Hermitian Topological Photonics',
+        description: longDescription,
+        queryConfig: const <String, dynamic>{
+          'question_horizon': 'program',
+          'keywords': <String>['non-Hermitian', 'topological edge modes'],
+          'arxiv_categories': <String>['physics.optics', 'quant-ph'],
+          'biorxiv_categories': <String>['biophysics'],
+          'exclude_terms': <String>['X-ray Bragg', 'cryogenic qubit'],
+          'frontier_constraints': <String>['Must operate at 300 K'],
+        },
+        lastSynthesizedAt: now,
         createdAt: now,
         updatedAt: now,
       );
 
-      final offsets = computeParetoCollisionOffsets(
-        <ScientificQuestion>[qSoloA, qSoloB, qCol1, qCol2, qCol3],
+      final papers = <IncludedPaperItem>[
+        _makePaper(
+          id: _w1,
+          title: 'Alpha Non-Hermitian Skin Invariants',
+          authors: const <String>['Ada Lovelace', 'Charles Babbage'],
+          year: 2025,
+          priority: 1,
+          doi: '10.1038/alpha-2025',
+          venue: 'Nature',
+        ),
+        _makePaper(
+          id: _w3,
+          title: 'Zeta Gain-Stabilized Ring Lattices',
+          authors: const <String>['Ada Lovelace', 'Grace Hopper'],
+          year: 2025,
+          priority: 1,
+          doi: '10.1038/zeta-2025',
+          venue: 'Nature Physics',
+        ),
+        _makePaper(
+          id: _w2,
+          title: 'Single-Author Topological Router',
+          authors: const <String>['Alan Turing'],
+          year: 2026,
+          priority: 2,
+          arxivId: '2601.00421',
+          venue: 'PRL',
+        ),
+      ];
+
+      final synthQuestions = <AreaSynthesisQuestion>[
+        AreaSynthesisQuestion(
+          id: 'sq1',
+          areaId: area.id,
+          key: 'area_regimes_core',
+          questionText: 'Core Regimes',
+          isDefault: true,
+          displayOrder: 1,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      ];
+      final synthAnswers = <String, AreaSynthesisAnswer>{
+        'sq1': AreaSynthesisAnswer(
+          id: 'sa1',
+          areaId: area.id,
+          questionId: 'sq1',
+          answerMarkdown:
+              'Skin effect invariants [$_w1] pair with gain stabilization [$_w3] and routing [$_w2, $_w1].',
+          citedWorkIds: const <String>[_w1, _w2, _w3],
+          seedCount: 2,
+          priority2Count: 1,
+          modelUsed: 'gemini-4-neon',
+          generatedAt: now,
+        ),
+      };
+
+      // Note: qUnscored has highest momentum so it becomes Q1 canonically!
+      final qUnscored = ScientificQuestion(
+        id: 'q_unscored',
+        areaId: area.id,
+        questionText:
+            'Which substrate suppresses parasitic feedback across 100 coupled waveguides?',
+        shortTitle: 'Substrate Feedback Suppression',
+        rationale: 'Motivated by early skin effect reports [$_w1].',
+        status: QuestionStatus.open,
+        momentumScore: 0.99,
+        createdAt: now,
+        updatedAt: now,
       );
-      final reversed = computeParetoCollisionOffsets(
-        <ScientificQuestion>[qCol3, qSoloB, qCol2, qCol1, qSoloA],
+      final qPlateauA = ScientificQuestion(
+        id: 'q_pa',
+        areaId: area.id,
+        questionText:
+            'Can passive SiN lattices preserve unidirectional edge gain without active pumping?',
+        shortTitle: 'Passive SiN Edge Gain',
+        rationale: 'Synthesizes [$_w3] with router architecture [$_w2].',
+        status: QuestionStatus.active,
+        momentumScore: 0.90,
+        archetype: QuestionArchetype.paretoBridge,
+        tierProfile: QuestionTierProfile.t1T2Bridge,
+        impactScore: 4.5,
+        impactRationale: 'Eliminates external pump lasers [$_w1].',
+        feasibilityScore: 3.5,
+        feasibilityRationale: 'Uses foundry-ready SiN couplers [$_w2].',
+        unlockSummary: 'Enables compact optical isolators [$_w2].',
+        firstWedge: 'Simulate 8-ring lattice [$_w3].',
+        bridgeRecipe: const BridgeRecipe(
+          t1Chassis: 'Skin-effect ring lattice [$_w1]',
+          t2Intrusion: 'Low-loss SiN coupler [$_w2]',
+          droppedLeap: 'Active thermal pumping [$_w3]',
+        ),
+        isPinned: true,
+        createdAt: now,
+        updatedAt: now,
+        evidence: <QuestionEvidenceItem>[
+          QuestionEvidenceItem(
+            id: 'ev_w2',
+            questionId: 'q_pa',
+            areaId: area.id,
+            workId: _w2,
+            evidenceRole: EvidenceRole.methodEnabler,
+            findingNote: 'Measured low insertion loss [$_w3].',
+            createdAt: now,
+            updatedAt: now,
+            work: papers[2].work,
+            corpusTier: CorpusTier.peripheralBridging,
+          ),
+        ],
+      );
+      final qPlateauB = ScientificQuestion(
+        id: 'q_pb',
+        areaId: area.id,
+        questionText: 'Weak-frontier plateau benchmark node',
+        shortTitle: 'Plateau Benchmark',
+        status: QuestionStatus.active,
+        momentumScore: 0.80,
+        tierProfile: QuestionTierProfile.t1Core,
+        impactScore: 4.5,
+        feasibilityScore: 2.5,
+        createdAt: now,
+        updatedAt: now,
+      );
+      final qParentHistorical = ScientificQuestion(
+        id: 'h_parent',
+        areaId: area.id,
+        questionText:
+            'Legacy question about single-ring loss budgeting in active cavities',
+        shortTitle: 'Legacy Ring Loss',
+        status: QuestionStatus.split,
+        boundaryReason: 'Split after [$_w1] invalidated linear loss scaling.',
+        createdAt: now.subtract(const Duration(days: 5)),
+        updatedAt: now,
+        childEdges: <QuestionLineageEdge>[
+          QuestionLineageEdge(
+            id: 'edge_split',
+            areaId: area.id,
+            parentQuestionId: 'h_parent',
+            childQuestionId: 'q_pa',
+            relationType: LineageRelationType.splitInto,
+            rationale: 'Refined by [$_w2]',
+            createdAt: now,
+          ),
+        ],
+      );
+      final excluded = <AreaCandidate>[
+        AreaCandidate(
+          id: 'exc_wave2',
+          areaId: area.id,
+          workId: _w4,
+          decision: CandidateDecision.excluded,
+          excludeReason: 'Wrong wavelength per [$_w1]',
+          discoveredAt: now,
+          decidedAt: now,
+          work: Work(
+            id: _w4,
+            title: 'X-Ray Bragg Grating Study',
+            authors: const <Author>[Author(name: 'Clara Barton')],
+            publishedAt: DateTime.utc(2023, 2, 1),
+            createdAt: now,
+            updatedAt: now,
+          ),
+        ),
+      ];
+
+      final bytes = await buildAreaPdfReport(
+        area: area,
+        options: const PdfDossierOptions(
+          pageFormat: PdfDossierPageFormat.a4,
+          includeAreaDecomposition: true,
+          includeParetoAndFrontier: true,
+          includeGenealogyAndBoundaries: true,
+          includeExtractionMatrix: false,
+        ),
+        synthesisQuestions: synthQuestions,
+        synthesisAnswers: synthAnswers,
+        frontierQuestions: <ScientificQuestion>[
+          qUnscored,
+          qPlateauA,
+          qPlateauB,
+          qParentHistorical,
+        ],
+        includedPapers: papers,
+        excludedBoundaries: excluded,
+        generatedAt: now,
       );
 
-      expect(offsets['solo_a'], (dx: 0.0, dy: 0.0));
-      expect(offsets['solo_b'], (dx: 0.0, dy: 0.0));
+      expect(bytes.length, greaterThan(2000));
+      expect(ascii.decode(bytes.sublist(0, 5)), '%PDF-');
 
-      final angles = <double>{};
-      for (final id in const <String>['col_1', 'col_2', 'col_3']) {
-        final o = offsets[id]!;
-        final radius = math.sqrt(o.dx * o.dx + o.dy * o.dy);
-        expect(radius, greaterThan(0.0));
-        expect(radius, lessThanOrEqualTo(0.07));
-        angles.add(double.parse(math.atan2(o.dy, o.dx).toStringAsFixed(6)));
-        expect(o.dx, closeTo(reversed[id]!.dx, 1e-12));
-        expect(o.dy, closeTo(reversed[id]!.dy, 1e-12));
-      }
-      expect(angles, hasLength(3));
+      final rawStreams = _extractPdfTextStreams(bytes);
+      final text = _extractPdfWords(rawStreams).replaceAll(RegExp(r'\s+'), ' ');
+
+      // 1. Area Definition & Epistemic Scope (untruncated >1000 chars + metadata)
+      expect(text, contains('Area Definition & Epistemic Scope'));
+      expect(text, contains('UNTRUNCATED_SCOPE_TAIL_SENTINEL_9421.'));
+      expect(text, contains('Tier 1'));
+      expect(text, contains('Lovelace et al., 2025'));
+      expect(text, contains('Program'));
+      expect(text, contains('non-Hermitian, topological edge modes'));
+      expect(text, contains('physics.optics, quant-ph'));
+      expect(text, contains('biophysics'));
+      expect(text, contains('X-ray Bragg, cryogenic qubit'));
+      expect(text, contains('Must operate at 300 K'));
+
+      // 2. Descriptive citations + disambiguation + no leaked raw UUIDs
+      expect(text, contains('[Lovelace et al., 2025a]'));
+      expect(text, contains('[Lovelace et al., 2025b]'));
+      expect(text, contains('[Turing, 2026]'));
+      expect(text, isNot(contains(_w1)));
+      expect(text, isNot(contains(_w2)));
+      expect(text, isNot(contains(_w3)));
+
+      // 3. Alphabetical Unified Bibliography ordering (Barton < Lovelace 2025a < Lovelace 2025b < Turing)
+      final bibIdx = text.indexOf('Unified Bibliography');
+      expect(bibIdx, greaterThan(0));
+      final bibText = text.substring(bibIdx);
+      final posBarton = bibText.indexOf('[Barton, 2023]');
+      final posLovA = bibText.indexOf('[Lovelace et al., 2025a]');
+      final posLovB = bibText.indexOf('[Lovelace et al., 2025b]');
+      final posTuring = bibText.indexOf('[Turing, 2026]');
+      expect(posBarton, greaterThanOrEqualTo(0));
+      expect(posLovA, greaterThan(posBarton));
+      expect(posLovB, greaterThan(posLovA));
+      expect(posTuring, greaterThan(posLovB));
+
+      // 4. Canonical Q# parity (unscored is Q1, plateau A is Q2) + brief/full titles + rationales
+      expect(text, contains('[Q1] Substrate Feedback Suppression'));
+      expect(text, contains('[Q2] Passive SiN Edge Gain'));
+      expect(
+        text,
+        contains(
+          'Can passive SiN lattices preserve unidirectional edge gain without active pumping?',
+        ),
+      );
+      expect(text, contains('Impact Rationale:'));
+      expect(text, contains('Feasibility Rationale:'));
+
+      // 5. All 4 Pareto quadrant labels + dashed minor gridlines + axis extensions
+      expect(text, contains('MOONSHOTS'));
+      expect(text, contains('STRATEGIC PARETO ZONE'));
+      expect(text, contains('QUICK WINS'));
+      expect(text, contains('LOW LEVERAGE'));
+      expect(rawStreams, contains('[2 3] 0 d'));
+      expect(rawStreams, contains('[3 3] 0 d'));
+      expect(rawStreams, contains('[] 0 d'));
+
+      // 6. Part III brief-title transition rows & compact vector lineage mini-DAG
+      expect(text, contains('Lineage Mini-DAG'));
+      expect(
+        text,
+        contains('H1 ("Legacy Ring Loss") --[Split into]--> Q2 ("Passive SiN Edge Gain")'),
+      );
+      expect(text, contains('Wrong wavelength per [Lovelace et al., 2025a]'));
+
+      // 7. Y-axis label rotation matrix check: PDF is y-up, so +pi/2 emits
+      // `0 1 -1 0 ... cm` (counter-clockwise, reading bottom-to-top like GUI).
+      expect(text, contains('Impact (1-5)'));
+      expect(
+        rawStreams,
+        matches(RegExp(r'0 1 -1 0 [0-9.\-]+ [0-9.\-]+ cm[^\n]*\[\(Impact\)\]TJ')),
+      );
     });
 
     test(
@@ -1092,7 +1468,9 @@ void main() {
 
 String _extractPdfWords(String contentStream) {
   final matches = RegExp(r'\[\((.*?)\)\]TJ').allMatches(contentStream);
-  return matches.map((Match m) => m.group(1) ?? '').join(' ');
+  return matches
+      .map((Match m) => (m.group(1) ?? '').replaceAll(r'\(', '(').replaceAll(r'\)', ')'))
+      .join(' ');
 }
 
 String _extractPdfTextStreams(List<int> pdfBytes) {

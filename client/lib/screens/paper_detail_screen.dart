@@ -11,6 +11,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../models/skim_models.dart';
 import '../providers/skim_providers.dart';
 import '../theme/skim_theme.dart';
+import '../utils/fulltext_metadata_verifier.dart';
 import '../utils/fulltext_pdf_opener.dart';
 import '../utils/vpn_fulltext_fetcher.dart';
 import '../widgets/analysis_options_dialog.dart';
@@ -375,10 +376,31 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
         return;
       }
 
+      final work = widget.item.work;
+      FulltextMetadataMatch? precomputedMatch;
+      if (work != null) {
+        precomputedMatch = verifyFulltextMatchesWork(
+          bytes: bytes,
+          isPdf: true,
+          work: work,
+          fileName: file.name,
+        );
+        if (precomputedMatch.isMismatch && mounted) {
+          final proceed = await _confirmMismatchUpload(
+            work: work,
+            match: precomputedMatch,
+            fileName: file.name,
+          );
+          if (proceed != true || !mounted) return;
+        }
+      }
+
       final path = await ref.read(skimRepositoryProvider).uploadManualPdf(
             areaId: widget.item.areaId,
             workId: widget.item.workId,
             bytes: bytes,
+            work: work,
+            precomputedMatch: precomputedMatch,
           );
       ref.invalidate(includedPapersProvider(widget.item.areaId));
 
@@ -417,6 +439,142 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
         setState(() => _uploadingPdf = false);
       }
     }
+  }
+
+  Future<bool?> _confirmMismatchUpload({
+    required Work work,
+    required FulltextMetadataMatch match,
+    required String fileName,
+  }) {
+    final expectedDoi = work.doi?.trim() ?? '';
+    final expectedArxiv = work.arxivId?.trim() ?? '';
+    final detectedTitle = match.detectedTitle?.trim() ?? '';
+    final detectedDoi = match.detectedDoi?.trim() ?? '';
+    final detectedArxiv = match.detectedArxivId?.trim() ?? '';
+
+    return showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        final theme = Theme.of(dialogContext);
+        final skimColors = SkimColors.of(dialogContext);
+        return AlertDialog(
+          title: Row(
+            children: <Widget>[
+              Icon(Icons.warning_amber_rounded, color: skimColors.defer),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text('PDF may not match this paper'),
+              ),
+            ],
+          ),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 480),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  match.reason.trim().isNotEmpty
+                      ? match.reason.trim()
+                      : 'Detected PDF metadata does not match the expected paper.',
+                  style: theme.textTheme.bodyMedium,
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  'File: $fileName',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: skimColors.subtleText,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: skimColors.elevatedBg,
+                    borderRadius: const BorderRadius.all(Radius.circular(10)),
+                    border: Border.all(color: skimColors.border),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        'EXPECTED PAPER',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          fontFamily: SkimTheme.monoFontFamily,
+                          color: skimColors.subtleText,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(work.title, style: theme.textTheme.bodySmall),
+                      if (expectedDoi.isNotEmpty)
+                        Text(
+                          'DOI: $expectedDoi',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            fontFamily: SkimTheme.monoFontFamily,
+                            color: skimColors.subtleText,
+                          ),
+                        ),
+                      if (expectedArxiv.isNotEmpty)
+                        Text(
+                          'arXiv: $expectedArxiv',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            fontFamily: SkimTheme.monoFontFamily,
+                            color: skimColors.subtleText,
+                          ),
+                        ),
+                      const SizedBox(height: 10),
+                      Text(
+                        'DETECTED IN PDF',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          fontFamily: SkimTheme.monoFontFamily,
+                          color: skimColors.defer,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        detectedTitle.isNotEmpty
+                            ? detectedTitle
+                            : 'No title detected',
+                        style: theme.textTheme.bodySmall,
+                      ),
+                      if (detectedDoi.isNotEmpty)
+                        Text(
+                          'DOI: $detectedDoi',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            fontFamily: SkimTheme.monoFontFamily,
+                            color: skimColors.subtleText,
+                          ),
+                        ),
+                      if (detectedArxiv.isNotEmpty)
+                        Text(
+                          'arXiv: $detectedArxiv',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            fontFamily: SkimTheme.monoFontFamily,
+                            color: skimColors.subtleText,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton.tonal(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Upload anyway'),
+            ),
+          ],
+        );
+      },
+    );
   }
 
   String _safePdfDownloadName(Work work) {
@@ -769,6 +927,11 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                       hasStoredFulltext: item.hasStoredFulltext,
                       compact: false,
                     ),
+                    if (item.hasFulltextMismatch)
+                      FulltextMismatchBadge(
+                        work: work,
+                        compact: false,
+                      ),
                     if (analysis?.noveltyScore != null)
                       ScoreBadge(
                         label: 'Novelty',
@@ -1177,6 +1340,15 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
                     ),
                   ],
                 ),
+                if (item.hasFulltextMismatch) ...<Widget>[
+                  const SizedBox(height: 16),
+                  _buildFulltextMismatchBanner(
+                    theme: theme,
+                    skimColors: skimColors,
+                    item: item,
+                    work: work,
+                  ),
+                ],
                 if (isUpgradeAvailable) ...<Widget>[
                   const SizedBox(height: 16),
                   Container(
@@ -1590,6 +1762,126 @@ class _PaperDetailPaneState extends ConsumerState<PaperDetailPane> {
             ),
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildFulltextMismatchBanner({
+    required ThemeData theme,
+    required SkimColors skimColors,
+    required IncludedPaperItem item,
+    required Work? work,
+  }) {
+    final match = work?.fulltextMatch;
+    final reason = item.fulltextMismatchReason ??
+        'Please inspect the attached file or replace it with the correct PDF.';
+    final detectedTitle = match?.detectedTitle?.trim() ?? '';
+    final detectedDoi = match?.detectedDoi?.trim() ?? '';
+    final detectedArxiv = match?.detectedArxivId?.trim() ?? '';
+    final detectedParts = <String>[
+      if (detectedTitle.isNotEmpty) detectedTitle,
+      if (detectedDoi.isNotEmpty) 'DOI: $detectedDoi',
+      if (detectedArxiv.isNotEmpty) 'arXiv: $detectedArxiv',
+    ];
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: skimColors.defer.withValues(alpha: 0.12),
+        borderRadius: const BorderRadius.all(Radius.circular(14)),
+        border: Border.all(
+          color: skimColors.defer.withValues(alpha: 0.45),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Icon(
+                Icons.warning_amber_rounded,
+                color: skimColors.defer,
+                size: 22,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      'Possible wrong full-text file attached',
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        color: theme.colorScheme.onSurface,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      reason,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: skimColors.subtleText,
+                      ),
+                    ),
+                    if (detectedParts.isNotEmpty) ...<Widget>[
+                      const SizedBox(height: 4),
+                      Text(
+                        'Detected: ${detectedParts.join(' · ')}',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          fontFamily: SkimTheme.monoFontFamily,
+                          color: skimColors.subtleText,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: <Widget>[
+              if (item.hasStoredFulltext && work != null)
+                OutlinedButton.icon(
+                  onPressed: _viewingFulltext ? null : _viewFulltext,
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  icon: const Icon(Icons.visibility_outlined, size: 16),
+                  label: Text(
+                    _viewingFulltext ? 'Opening...' : 'View full text',
+                  ),
+                ),
+              FilledButton.tonalIcon(
+                onPressed: _uploadingPdf ? null : _attachPdf,
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                ),
+                icon: const Icon(Icons.upload_file_outlined, size: 16),
+                label: Text(_uploadingPdf ? 'Uploading...' : 'Replace PDF'),
+              ),
+              OutlinedButton.icon(
+                onPressed: (_removingFulltext || _uploadingPdf)
+                    ? null
+                    : () => _removeFulltext(),
+                style: OutlinedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  foregroundColor: skimColors.exclude,
+                  side: BorderSide(
+                    color: skimColors.exclude.withValues(alpha: 0.45),
+                  ),
+                ),
+                icon: const Icon(Icons.delete_outline_rounded, size: 16),
+                label: Text(
+                  _removingFulltext ? 'Removing...' : 'Remove full text',
+                ),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }

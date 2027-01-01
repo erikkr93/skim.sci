@@ -127,6 +127,7 @@ class BridgeRecipeOutput(BaseModel):
 
 
 class ChildQuestionSpec(BaseModel):
+    short_title: str | None = None
     question_text: str
     rationale: str | None = None
     archetype: QuestionArchetype | None = None
@@ -159,6 +160,7 @@ class QuestionMutation(BaseModel):
         "archive",
     ]
     question_id: str | None = None
+    short_title: str | None = None
     question_text: str = ""
     rationale: str | None = None
     summary: str = ""

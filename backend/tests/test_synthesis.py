@@ -2295,16 +2295,63 @@ def test_compute_pareto_hull_summary_half_step_dominance_and_quadrants() -> None
     assert hull["quadrant_counts"]["strategic_pareto_4_5"] == 0
 
 
+def test_compute_pareto_hull_summary_weak_pareto_frontier_and_short_title() -> None:
+    qs = [
+        {
+            "id": "q-plateau",
+            "short_title": "Plateau Wedge",
+            "question_text": "Plateau",
+            "impact_score": 5.0,
+            "feasibility_score": 3.0,
+        },
+        {
+            "id": "q-corner",
+            "short_title": "Corner Winner",
+            "question_text": "Corner",
+            "impact_score": 5.0,
+            "feasibility_score": 4.0,
+        },
+        {
+            "id": "q-strictly-dom",
+            "short_title": "Strictly Dominated",
+            "question_text": "Dominated",
+            "impact_score": 4.5,
+            "feasibility_score": 3.5,
+        },
+        {
+            "id": "q-other-corner",
+            "short_title": "High Feas",
+            "question_text": "High feas",
+            "impact_score": 4.0,
+            "feasibility_score": 5.0,
+        },
+    ]
+    hull = compute_pareto_hull_summary(qs)
+    strict_ids = [x["id"] for x in hull["non_dominated_frontier"]]
+    weak_ids = [x["id"] for x in hull["weak_pareto_frontier"]]
+    assert strict_ids == ["q-corner", "q-other-corner"]
+    assert weak_ids == ["q-plateau", "q-corner", "q-other-corner"]
+    assert hull["weak_pareto_frontier"][0]["short_title"] == "Plateau Wedge"
+
+
 def test_extract_v2_fields_and_momentum_score_half_step() -> None:
     mut = QuestionMutation(
         action="refine",
         question_id="q-1",
+        short_title="  Concise Bridge Headline  ",
         impact_score=4.5,
         feasibility_score=3.5,
     )
     fields = _extract_v2_fields(mut)
+    assert fields["short_title"] == "Concise Bridge Headline"
     assert fields["impact_score"] == 4.5
     assert fields["feasibility_score"] == 3.5
+
+    blank_mut = QuestionMutation(action="refine", question_id="q-1", short_title="   ")
+    assert "short_title" not in _extract_v2_fields(blank_mut)
+
+    child = ChildQuestionSpec(question_text="Child Q?", short_title="  Child Title ")
+    assert _extract_v2_fields(child)["short_title"] == "Child Title"
 
     score_half = _compute_momentum_score(
         {"impact_score": 4.5, "feasibility_score": 3.5},

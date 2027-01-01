@@ -169,6 +169,7 @@ def _filter_evidence_links(
 def _extract_v2_fields(obj: QuestionMutation | ChildQuestionSpec) -> dict[str, Any]:
     fields: dict[str, Any] = {}
     for key in (
+        "short_title",
         "archetype",
         "tier_profile",
         "impact_score",
@@ -184,6 +185,11 @@ def _extract_v2_fields(obj: QuestionMutation | ChildQuestionSpec) -> dict[str, A
                 snapped = snap_half_step(val)
                 if snapped is not None:
                     fields[key] = snapped
+            elif key == "short_title":
+                if isinstance(val, str):
+                    trimmed = val.strip()
+                    if trimmed:
+                        fields[key] = trimmed
             else:
                 fields[key] = val.strip() if isinstance(val, str) else val
     recipe = getattr(obj, "bridge_recipe", None)
@@ -563,6 +569,13 @@ class SkimRepository:
                 "fulltext_storage_path": storage_path,
             }
         ).eq("id", work_id).execute()
+
+    def record_work_fulltext_match(self, work_id: str, match: dict[str, Any]) -> None:
+        """Merge fulltext_match verification metadata into works.metadata."""
+        existing = self.get_work(work_id)
+        merged_meta = dict((existing or {}).get("metadata") or {})
+        merged_meta["fulltext_match"] = match
+        self.client.table("works").update({"metadata": merged_meta}).eq("id", work_id).execute()
 
     def list_area_candidates(
         self,

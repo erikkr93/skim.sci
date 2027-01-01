@@ -4,64 +4,15 @@ import 'package:flutter/material.dart';
 
 import '../models/skim_models.dart';
 import '../theme/skim_theme.dart';
+import '../utils/pareto_layout.dart';
 import 'status_badges.dart';
-
-/// Maximum Euclidean radius for collision-only micro-jitter on Pareto
-/// coordinates (keeps adjacent 0.5 half-steps cleanly separated).
-const double kParetoMaxCollisionJitter = 0.07;
-
-/// Computes collision-only micro-jitter offsets in data coordinates.
-///
-/// If an active plotted question is the sole occupant of its snapped
-/// `(feasibilityScore, impactScore)` coordinate, its offset is [Offset.zero].
-/// Only when 2+ active plotted questions share the exact same snapped `(F, I)`
-/// pair are deterministic offsets assigned at distinct angles with Euclidean
-/// radius `0 < r <= kParetoMaxCollisionJitter` (0.07).
-Map<String, Offset> computeParetoCollisionJitter(
-  List<ScientificQuestion> plottedQuestions,
-) {
-  final groups = <(double, double), List<ScientificQuestion>>{};
-  for (final q in plottedQuestions) {
-    if (!q.isActiveFrontier || !q.hasParetoCoordinates) continue;
-    final f = snapParetoHalfStep(q.feasibilityScore);
-    final i = snapParetoHalfStep(q.impactScore);
-    if (f == null || i == null) continue;
-    groups.putIfAbsent((f, i), () => <ScientificQuestion>[]).add(q);
-  }
-
-  final offsets = <String, Offset>{};
-  for (final entry in groups.entries) {
-    final members = entry.value;
-    if (members.length <= 1) {
-      for (final q in members) {
-        offsets[q.id] = Offset.zero;
-      }
-      continue;
-    }
-
-    final sorted = List<ScientificQuestion>.from(members)
-      ..sort(
-        (ScientificQuestion a, ScientificQuestion b) => a.id.compareTo(b.id),
-      );
-    final count = sorted.length;
-    // Stay strictly within IEEE-754 bounds of kParetoMaxCollisionJitter (0.07).
-    final radius = count == 2 ? 0.055 : 0.068;
-    for (var idx = 0; idx < count; idx++) {
-      final angle = (2 * math.pi * idx) / count + (math.pi / 4);
-      offsets[sorted[idx].id] = Offset(
-        math.cos(angle) * radius,
-        math.sin(angle) * radius,
-      );
-    }
-  }
-  return offsets;
-}
 
 /// Callback invoked when the user manually saves a synthesized Pareto bridge.
 typedef SaveBridgeCallback = Future<void> Function({
   required ScientificQuestion parentA,
   required ScientificQuestion parentB,
   required String questionText,
+  String? shortTitle,
   required String t1Chassis,
   required String t2Intrusion,
   required String droppedLeap,
@@ -180,6 +131,7 @@ class AreaParetoFrontierChart extends StatefulWidget {
     super.key,
     required this.questions,
     required this.gaugeMax,
+    this.labels,
     this.onRunSynthesis,
     this.onSelectQuestion,
     this.onAskInChat,
@@ -192,6 +144,7 @@ class AreaParetoFrontierChart extends StatefulWidget {
 
   final List<ScientificQuestion> questions;
   final double gaugeMax;
+  final CanonicalQuestionLabels? labels;
   final VoidCallback? onRunSynthesis;
   final ValueChanged<ScientificQuestion>? onSelectQuestion;
   final ValueChanged<ScientificQuestion>? onAskInChat;
@@ -249,9 +202,9 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
 
   Offset _nodeDataPoint(
     ScientificQuestion question,
-    Map<String, Offset> jitterById,
+    Map<String, ParetoOffset> offsetsById,
   ) {
-    final jitter = jitterById[question.id] ?? Offset.zero;
+    final jitter = offsetsById[question.id] ?? (dx: 0.0, dy: 0.0);
     return Offset(
       (snapParetoHalfStep(question.feasibilityScore) ?? 3.0) + jitter.dx,
       (snapParetoHalfStep(question.impactScore) ?? 3.0) + jitter.dy,
@@ -284,6 +237,8 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
   void _handleNodeTap(
     ScientificQuestion question,
     Map<String, ScientificQuestion> byId,
+    CanonicalQuestionLabels canonicalLabels,
+    ParetoFrontierEvaluation frontierEvaluation,
     bool isCompact,
   ) {
     if (_bridgeMode) {
@@ -301,14 +256,14 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
         final parentA = byId[_bridgeSelectedIds[0]];
         final parentB = byId[_bridgeSelectedIds[1]];
         if (parentA != null && parentB != null) {
-          _openBridgeModal(parentA, parentB);
+          _openBridgeModal(parentA, parentB, canonicalLabels);
         }
       }
       return;
     }
 
     if (isCompact || widget.onSelectQuestion == null) {
-      _openInspectionSheet(question);
+      _openInspectionSheet(question, canonicalLabels, frontierEvaluation);
     } else {
       widget.onSelectQuestion?.call(question);
     }
@@ -332,7 +287,11 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
     }
   }
 
-  Future<void> _openInspectionSheet(ScientificQuestion question) async {
+  Future<void> _openInspectionSheet(
+    ScientificQuestion question,
+    CanonicalQuestionLabels canonicalLabels,
+    ParetoFrontierEvaluation frontierEvaluation,
+  ) async {
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -343,6 +302,11 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
             padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
             child: _InspectionCardContent(
               question: question,
+              canonicalLabel: canonicalLabels.labelFor(question.id),
+              isOnWeakFrontier:
+                  frontierEvaluation.weakFrontierIds.contains(question.id),
+              isStrictHull: frontierEvaluation.strictNonDominatedIds
+                  .contains(question.id),
               gaugeMax: widget.gaugeMax,
               showActions: true,
               onAdjustScores: widget.onUpdateScores == null
@@ -373,6 +337,7 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
   Future<void> _openBridgeModal(
     ScientificQuestion parentA,
     ScientificQuestion parentB,
+    CanonicalQuestionLabels canonicalLabels,
   ) async {
     await showModalBottomSheet<void>(
       context: context,
@@ -382,6 +347,8 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
         return _BridgeSynthesizerSheet(
           parentA: parentA,
           parentB: parentB,
+          parentALabel: canonicalLabels.labelFor(parentA.id),
+          parentBLabel: canonicalLabels.labelFor(parentB.id),
           onSeedBridgeChat: widget.onSeedBridgeChat == null
               ? null
               : () {
@@ -402,10 +369,9 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
     final isDark = theme.brightness == Brightness.dark;
 
     final flagged = ScientificQuestion.computeParetoHullFlags(widget.questions);
-    final activeQuestions = <ScientificQuestion>[
-      for (final q in flagged)
-        if (q.isActiveFrontier) q,
-    ];
+    final canonicalLabels =
+        widget.labels ?? assignCanonicalQuestionLabels(flagged);
+    final activeQuestions = canonicalLabels.sortedActive;
     final scoredQuestions = <ScientificQuestion>[
       for (final q in activeQuestions)
         if (q.hasParetoCoordinates) q,
@@ -414,15 +380,26 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
       for (final q in activeQuestions)
         if (!q.hasParetoCoordinates) q,
     ];
-    final hullQuestions =
-        ScientificQuestion.extractSortedParetoHull(activeQuestions);
-    final hullIds = <String>{for (final q in hullQuestions) q.id};
+    final frontierEvaluation = evaluateParetoFrontier(activeQuestions);
+    final frontierIds = frontierEvaluation.weakFrontierIds;
+    final frontierQuestions = <ScientificQuestion>[
+      for (final q in scoredQuestions)
+        if (frontierIds.contains(q.id)) q,
+    ]..sort((ScientificQuestion a, ScientificQuestion b) {
+        final fa = snapParetoHalfStep(a.feasibilityScore) ?? 0.0;
+        final fb = snapParetoHalfStep(b.feasibilityScore) ?? 0.0;
+        final byFeas = fa.compareTo(fb);
+        if (byFeas != 0) return byFeas;
+        final ia = snapParetoHalfStep(a.impactScore) ?? 0.0;
+        final ib = snapParetoHalfStep(b.impactScore) ?? 0.0;
+        final byImpact = ib.compareTo(ia);
+        if (byImpact != 0) return byImpact;
+        final idxA = canonicalLabels.orderIndexById[a.id] ?? 1 << 30;
+        final idxB = canonicalLabels.orderIndexById[b.id] ?? 1 << 30;
+        return idxA.compareTo(idxB);
+      });
     final byId = <String, ScientificQuestion>{
       for (final q in flagged) q.id: q,
-    };
-    final indexLabelById = <String, String>{
-      for (var i = 0; i < scoredQuestions.length; i++)
-        scoredQuestions[i].id: 'Q${i + 1}',
     };
 
     final bridgeA = _bridgeSelectedIds.isNotEmpty
@@ -475,7 +452,8 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
                   ),
                 if (_bridgeMode && bridgeA != null && bridgeB != null)
                   FilledButton.tonalIcon(
-                    onPressed: () => _openBridgeModal(bridgeA, bridgeB),
+                    onPressed: () =>
+                        _openBridgeModal(bridgeA, bridgeB, canonicalLabels),
                     icon: const Icon(Icons.auto_awesome_outlined, size: 16),
                     label: const Text('Synthesize Bridge Wedge'),
                   ),
@@ -521,19 +499,61 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
               final canvasSize = Size(chartWidth, chartHeight);
               final plotRect = _plotRectFor(canvasSize);
 
-              final jitterById = computeParetoCollisionJitter(scoredQuestions);
+              final collisionLayout = computeSharedParetoLayout(
+                activeQuestions,
+                labels: canonicalLabels,
+              );
+              final offsetsById = collisionLayout.offsetsById;
               final nodeOffsets = <String, Offset>{
                 for (final q in scoredQuestions)
                   q.id: _toCanvasOffset(
-                    _nodeDataPoint(q, jitterById).dx,
-                    _nodeDataPoint(q, jitterById).dy,
+                    _nodeDataPoint(q, offsetsById).dx,
+                    _nodeDataPoint(q, offsetsById).dy,
                     plotRect,
                   ),
               };
-              final hullOffsets = <Offset>[
-                for (final q in hullQuestions)
-                  if (nodeOffsets[q.id] != null) nodeOffsets[q.id]!,
+              final frontierVertexOffsets = <Offset>[
+                for (final pt in frontierEvaluation.frontierVertices)
+                  _toCanvasOffset(pt.feasibility, pt.impact, plotRect),
               ];
+              final leftExtStart = frontierEvaluation.leftAxisExtensionStart;
+              final bottomExtEnd = frontierEvaluation.bottomAxisExtensionEnd;
+              final leftExtensionOffset = leftExtStart != null
+                  ? _toCanvasOffset(
+                      leftExtStart.feasibility,
+                      leftExtStart.impact,
+                      plotRect,
+                    )
+                  : null;
+              final bottomExtensionOffset = bottomExtEnd != null
+                  ? _toCanvasOffset(
+                      bottomExtEnd.feasibility,
+                      bottomExtEnd.impact,
+                      plotRect,
+                    )
+                  : null;
+              final collidingCenterOffsets = <Offset>[
+                for (final center in collisionLayout.collidingCenters)
+                  _toCanvasOffset(center.feasibility, center.impact, plotRect),
+              ];
+              final collidingMemberSpokes = <(Offset, Offset)>[];
+              for (final center in collisionLayout.collidingCenters) {
+                final centerPx = _toCanvasOffset(
+                  center.feasibility,
+                  center.impact,
+                  plotRect,
+                );
+                for (final q in scoredQuestions) {
+                  final f = snapParetoHalfStep(q.feasibilityScore);
+                  final i = snapParetoHalfStep(q.impactScore);
+                  if (f == center.feasibility && i == center.impact) {
+                    final memberPx = nodeOffsets[q.id];
+                    if (memberPx != null) {
+                      collidingMemberSpokes.add((centerPx, memberPx));
+                    }
+                  }
+                }
+              }
 
               // Leader lines to parent coordinates when hovering a bridge/child node.
               final leaderLines = <(Offset, Offset)>[];
@@ -568,7 +588,11 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
                         plotRect: plotRect,
                         domainMin: _domainMin,
                         domainMax: _domainMax,
-                        hullOffsets: hullOffsets,
+                        frontierVertexOffsets: frontierVertexOffsets,
+                        leftExtensionOffset: leftExtensionOffset,
+                        bottomExtensionOffset: bottomExtensionOffset,
+                        collidingCenterOffsets: collidingCenterOffsets,
+                        collidingMemberSpokes: collidingMemberSpokes,
                         leaderLines: leaderLines,
                         bridgeLine: bridgeLine,
                         skimColors: skimColors,
@@ -580,13 +604,15 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
                     for (final q in scoredQuestions)
                       _buildPositionedNode(
                         question: q,
-                        label: indexLabelById[q.id] ?? '',
+                        label: canonicalLabels.labelFor(q.id),
                         center: nodeOffsets[q.id]!,
-                        isHull: hullIds.contains(q.id),
+                        isHull: frontierIds.contains(q.id),
                         isHovered: _hoveredId == q.id,
                         bridgeSelectionIndex: _bridgeSelectedIds.indexOf(q.id),
                         isCompact: isCompact,
                         byId: byId,
+                        canonicalLabels: canonicalLabels,
+                        frontierEvaluation: frontierEvaluation,
                         skimColors: skimColors,
                         goldRing: goldRing,
                         isDark: isDark,
@@ -677,6 +703,12 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
                     if (hoveredQuestion != null && !isCompact)
                       _buildHoverCard(
                         question: hoveredQuestion,
+                        canonicalLabel:
+                            canonicalLabels.labelFor(hoveredQuestion.id),
+                        isOnWeakFrontier:
+                            frontierIds.contains(hoveredQuestion.id),
+                        isStrictHull: frontierEvaluation.strictNonDominatedIds
+                            .contains(hoveredQuestion.id),
                         nodeCenter: nodeOffsets[hoveredQuestion.id]!,
                         chartSize: canvasSize,
                         skimColors: skimColors,
@@ -687,7 +719,7 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
             },
           ),
         ),
-        if (hullQuestions.isNotEmpty) ...<Widget>[
+        if (frontierQuestions.isNotEmpty) ...<Widget>[
           const SizedBox(height: 10),
           Wrap(
             spacing: 8,
@@ -704,7 +736,7 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
                   color: skimColors.subtleText,
                 ),
               ),
-              for (final q in hullQuestions)
+              for (final q in frontierQuestions)
                 ActionChip(
                   visualDensity: VisualDensity.compact,
                   avatar: Icon(
@@ -713,13 +745,16 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
                     color: q.isPinned ? goldRing : scheme.primary,
                   ),
                   label: Text(
-                    '${indexLabelById[q.id] ?? 'Q'} · I${formatParetoScore(q.impactScore)}/F${formatParetoScore(q.feasibilityScore)}',
+                    '${canonicalLabels.labelFor(q.id)} · I${formatParetoScore(q.impactScore)}/F${formatParetoScore(q.feasibilityScore)}',
                     style: const TextStyle(
                       fontFamily: SkimTheme.monoFontFamily,
                       fontSize: 11,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
+                  tooltip: q.hasDistinctFullQuestion
+                      ? '${q.displayTitle}\n${q.questionText}'
+                      : q.displayTitle,
                   onPressed: () => widget.onSelectQuestion?.call(q),
                 ),
             ],
@@ -786,10 +821,13 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
                             Icons.help_outline_rounded,
                             size: 14,
                           ),
+                          tooltip: q.hasDistinctFullQuestion
+                              ? q.questionText
+                              : null,
                           label: ConstrainedBox(
                             constraints: const BoxConstraints(maxWidth: 320),
                             child: Text(
-                              q.questionText,
+                              '[${canonicalLabels.labelFor(q.id)}] ${q.displayTitle}',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                             ),
@@ -816,6 +854,8 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
     required int bridgeSelectionIndex,
     required bool isCompact,
     required Map<String, ScientificQuestion> byId,
+    required CanonicalQuestionLabels canonicalLabels,
+    required ParetoFrontierEvaluation frontierEvaluation,
     required SkimColors skimColors,
     required Color goldRing,
     required bool isDark,
@@ -846,7 +886,13 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
         },
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: () => _handleNodeTap(question, byId, isCompact),
+          onTap: () => _handleNodeTap(
+            question,
+            byId,
+            canonicalLabels,
+            frontierEvaluation,
+            isCompact,
+          ),
           child: Center(
             child: Stack(
               alignment: Alignment.center,
@@ -926,12 +972,15 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
 
   Widget _buildHoverCard({
     required ScientificQuestion question,
+    required String canonicalLabel,
+    required bool isOnWeakFrontier,
+    required bool isStrictHull,
     required Offset nodeCenter,
     required Size chartSize,
     required SkimColors skimColors,
   }) {
-    const cardWidth = 286.0;
-    const estHeight = 210.0;
+    const cardWidth = 300.0;
+    const estHeight = 240.0;
     final preferLeft = nodeCenter.dx + cardWidth + 24 > chartSize.width;
     final left = preferLeft
         ? math.max(12.0, nodeCenter.dx - cardWidth - 20)
@@ -958,6 +1007,9 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
             ),
             child: _InspectionCardContent(
               question: question,
+              canonicalLabel: canonicalLabel,
+              isOnWeakFrontier: isOnWeakFrontier,
+              isStrictHull: isStrictHull,
               gaugeMax: widget.gaugeMax,
               showActions: false,
             ),
@@ -971,6 +1023,9 @@ class _AreaParetoFrontierChartState extends State<AreaParetoFrontierChart> {
 class _InspectionCardContent extends StatelessWidget {
   const _InspectionCardContent({
     required this.question,
+    required this.canonicalLabel,
+    required this.isOnWeakFrontier,
+    required this.isStrictHull,
     required this.gaugeMax,
     required this.showActions,
     this.onAdjustScores,
@@ -979,6 +1034,9 @@ class _InspectionCardContent extends StatelessWidget {
   });
 
   final ScientificQuestion question;
+  final String canonicalLabel;
+  final bool isOnWeakFrontier;
+  final bool isStrictHull;
   final double gaugeMax;
   final bool showActions;
   final VoidCallback? onAdjustScores;
@@ -1020,9 +1078,9 @@ class _InspectionCardContent extends StatelessWidget {
                 color: skimColors.info,
                 compact: true,
               ),
-            if (question.isParetoNonDominated)
+            if (isStrictHull || isOnWeakFrontier)
               StatusPill(
-                label: 'Pareto Hull',
+                label: isStrictHull ? 'Pareto Hull' : 'Pareto Frontier',
                 color: scheme.primary,
                 compact: true,
               ),
@@ -1037,11 +1095,26 @@ class _InspectionCardContent extends StatelessWidget {
         ),
         const SizedBox(height: 8),
         Text(
-          question.questionText,
-          style: theme.textTheme.titleSmall?.copyWith(height: 1.3),
-          maxLines: showActions ? 8 : 3,
+          '[$canonicalLabel] ${question.displayTitle}',
+          style: theme.textTheme.titleSmall?.copyWith(
+            fontWeight: FontWeight.w700,
+            height: 1.3,
+          ),
+          maxLines: showActions ? 4 : 2,
           overflow: TextOverflow.ellipsis,
         ),
+        if (question.hasDistinctFullQuestion) ...<Widget>[
+          const SizedBox(height: 4),
+          Text(
+            question.questionText,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: skimColors.subtleText,
+              height: 1.32,
+            ),
+            maxLines: showActions ? 10 : 3,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ],
         const SizedBox(height: 8),
         Wrap(
           spacing: 10,
@@ -1138,12 +1211,16 @@ class _BridgeSynthesizerSheet extends StatefulWidget {
   const _BridgeSynthesizerSheet({
     required this.parentA,
     required this.parentB,
+    required this.parentALabel,
+    required this.parentBLabel,
     this.onSeedBridgeChat,
     this.onSaveBridge,
   });
 
   final ScientificQuestion parentA;
   final ScientificQuestion parentB;
+  final String parentALabel;
+  final String parentBLabel;
   final VoidCallback? onSeedBridgeChat;
   final SaveBridgeCallback? onSaveBridge;
 
@@ -1154,6 +1231,7 @@ class _BridgeSynthesizerSheet extends StatefulWidget {
 
 class _BridgeSynthesizerSheetState extends State<_BridgeSynthesizerSheet> {
   final _formKey = GlobalKey<FormState>();
+  late final TextEditingController _shortTitleController;
   late final TextEditingController _questionController;
   late final TextEditingController _t1ChassisController;
   late final TextEditingController _t2IntrusionController;
@@ -1170,6 +1248,7 @@ class _BridgeSynthesizerSheetState extends State<_BridgeSynthesizerSheet> {
     super.initState();
     final a = widget.parentA;
     final b = widget.parentB;
+    _shortTitleController = TextEditingController();
     _questionController = TextEditingController();
     _t1ChassisController = TextEditingController(
       text: a.tierProfile == QuestionTierProfile.t2Outward
@@ -1194,6 +1273,7 @@ class _BridgeSynthesizerSheetState extends State<_BridgeSynthesizerSheet> {
 
   @override
   void dispose() {
+    _shortTitleController.dispose();
     _questionController.dispose();
     _t1ChassisController.dispose();
     _t2IntrusionController.dispose();
@@ -1217,10 +1297,12 @@ class _BridgeSynthesizerSheetState extends State<_BridgeSynthesizerSheet> {
       _errorText = null;
     });
     try {
+      final trimmedShort = _shortTitleController.text.trim();
       await callback(
         parentA: widget.parentA,
         parentB: widget.parentB,
         questionText: _questionController.text.trim(),
+        shortTitle: trimmedShort.isEmpty ? null : trimmedShort,
         t1Chassis: _t1ChassisController.text.trim(),
         t2Intrusion: _t2IntrusionController.text.trim(),
         droppedLeap: _droppedLeapController.text.trim(),
@@ -1306,14 +1388,14 @@ class _BridgeSynthesizerSheetState extends State<_BridgeSynthesizerSheet> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: <Widget>[
                       Text(
-                        '1. ${widget.parentA.questionText} (I${formatParetoScore(widget.parentA.impactScore)}/F${formatParetoScore(widget.parentA.feasibilityScore)})',
+                        '1. [${widget.parentALabel}] ${widget.parentA.displayTitle} (I${formatParetoScore(widget.parentA.impactScore)}/F${formatParetoScore(widget.parentA.feasibilityScore)})',
                         style: theme.textTheme.bodySmall,
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        '2. ${widget.parentB.questionText} (I${formatParetoScore(widget.parentB.impactScore)}/F${formatParetoScore(widget.parentB.feasibilityScore)})',
+                        '2. [${widget.parentBLabel}] ${widget.parentB.displayTitle} (I${formatParetoScore(widget.parentB.impactScore)}/F${formatParetoScore(widget.parentB.feasibilityScore)})',
                         style: theme.textTheme.bodySmall,
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
@@ -1322,6 +1404,15 @@ class _BridgeSynthesizerSheetState extends State<_BridgeSynthesizerSheet> {
                   ),
                 ),
                 const SizedBox(height: 14),
+                TextFormField(
+                  key: const ValueKey<String>('bridge_short_title_input'),
+                  controller: _shortTitleController,
+                  decoration: const InputDecoration(
+                    labelText: 'Short title (optional)',
+                    hintText: 'Concise scannable label for map & card header',
+                  ),
+                ),
+                const SizedBox(height: 10),
                 TextFormField(
                   key: const ValueKey<String>('bridge_question_input'),
                   controller: _questionController,
@@ -1563,7 +1654,11 @@ class _ParetoPlotPainter extends CustomPainter {
     required this.plotRect,
     required this.domainMin,
     required this.domainMax,
-    required this.hullOffsets,
+    required this.frontierVertexOffsets,
+    required this.leftExtensionOffset,
+    required this.bottomExtensionOffset,
+    required this.collidingCenterOffsets,
+    required this.collidingMemberSpokes,
     required this.leaderLines,
     required this.bridgeLine,
     required this.skimColors,
@@ -1574,7 +1669,11 @@ class _ParetoPlotPainter extends CustomPainter {
   final Rect plotRect;
   final double domainMin;
   final double domainMax;
-  final List<Offset> hullOffsets;
+  final List<Offset> frontierVertexOffsets;
+  final Offset? leftExtensionOffset;
+  final Offset? bottomExtensionOffset;
+  final List<Offset> collidingCenterOffsets;
+  final List<(Offset, Offset)> collidingMemberSpokes;
   final List<(Offset, Offset)> leaderLines;
   final (Offset, Offset)? bridgeLine;
   final SkimColors skimColors;
@@ -1665,6 +1764,14 @@ class _ParetoPlotPainter extends CustomPainter {
       fontSize: 9.5,
       bold: true,
     );
+    _drawLabel(
+      canvas,
+      'LOW LEVERAGE',
+      Offset(lowLeverage.left + 8, lowLeverage.bottom - 18),
+      color: skimColors.neutral.withValues(alpha: isDark ? 0.72 : 0.78),
+      fontSize: 9.5,
+      bold: true,
+    );
 
     // Subtle dashed half-step minor grid lines (1.5, 2.5, 3.5, 4.5).
     final minorGridPaint = Paint()
@@ -1734,32 +1841,84 @@ class _ParetoPlotPainter extends CustomPainter {
         ..strokeWidth = 1.2,
     );
 
-    // Non-dominated Pareto hull curve.
-    if (hullOffsets.length >= 2) {
-      final path = Path()..moveTo(hullOffsets.first.dx, hullOffsets.first.dy);
-      for (var i = 1; i < hullOffsets.length; i++) {
-        final prev = hullOffsets[i - 1];
-        final curr = hullOffsets[i];
-        final c1 = Offset((prev.dx + curr.dx) / 2, prev.dy);
-        final c2 = Offset((prev.dx + curr.dx) / 2, curr.dy);
-        path.cubicTo(c1.dx, c1.dy, c2.dx, c2.dy, curr.dx, curr.dy);
+    // Weak upper-envelope Pareto frontier (crisp piecewise-linear straight
+    // polyline connecting unjittered frontier vertices) plus subtle dashed
+    // axis-envelope boundary extensions.
+    if (frontierVertexOffsets.isNotEmpty) {
+      final extensionPaint = Paint()
+        ..color = scheme.primary.withValues(alpha: isDark ? 0.48 : 0.42)
+        ..strokeWidth = 1.4;
+      if (leftExtensionOffset != null) {
+        _drawDashedLine(
+          canvas,
+          leftExtensionOffset!,
+          frontierVertexOffsets.first,
+          extensionPaint,
+          dash: 5,
+          gap: 4,
+        );
+      }
+      if (bottomExtensionOffset != null) {
+        _drawDashedLine(
+          canvas,
+          frontierVertexOffsets.last,
+          bottomExtensionOffset!,
+          extensionPaint,
+          dash: 5,
+          gap: 4,
+        );
+      }
+    }
+
+    if (frontierVertexOffsets.length >= 2) {
+      final path = Path()
+        ..moveTo(
+          frontierVertexOffsets.first.dx,
+          frontierVertexOffsets.first.dy,
+        );
+      for (var i = 1; i < frontierVertexOffsets.length; i++) {
+        path.lineTo(frontierVertexOffsets[i].dx, frontierVertexOffsets[i].dy);
       }
       canvas.drawPath(
         path,
         Paint()
           ..color = scheme.primary.withValues(alpha: isDark ? 0.25 : 0.18)
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 6
+          ..strokeWidth = 5.5
+          ..strokeJoin = StrokeJoin.round
           ..strokeCap = StrokeCap.round,
       );
       canvas.drawPath(
         path,
         Paint()
-          ..color = scheme.primary.withValues(alpha: 0.88)
+          ..color = scheme.primary.withValues(alpha: 0.90)
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 2.1
+          ..strokeWidth = 2.0
+          ..strokeJoin = StrokeJoin.round
           ..strokeCap = StrokeCap.round,
       );
+    }
+
+    // Small anchor dots and subtle spokes at exact colliding (F, I) cells.
+    if (collidingMemberSpokes.isNotEmpty) {
+      final spokePaint = Paint()
+        ..color = skimColors.subtleText.withValues(alpha: isDark ? 0.45 : 0.40)
+        ..strokeWidth = 1.0;
+      for (final (Offset center, Offset member) in collidingMemberSpokes) {
+        canvas.drawLine(center, member, spokePaint);
+      }
+    }
+    if (collidingCenterOffsets.isNotEmpty) {
+      final anchorFill = Paint()
+        ..color = scheme.onSurface.withValues(alpha: isDark ? 0.72 : 0.65);
+      final anchorRing = Paint()
+        ..color = skimColors.cardBg
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.0;
+      for (final center in collidingCenterOffsets) {
+        canvas.drawCircle(center, 2.8, anchorFill);
+        canvas.drawCircle(center, 2.8, anchorRing);
+      }
     }
 
     // Dashed leader lines from parent nodes on hover.
@@ -1861,7 +2020,11 @@ class _ParetoPlotPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _ParetoPlotPainter oldDelegate) {
     return oldDelegate.plotRect != plotRect ||
-        oldDelegate.hullOffsets != hullOffsets ||
+        oldDelegate.frontierVertexOffsets != frontierVertexOffsets ||
+        oldDelegate.leftExtensionOffset != leftExtensionOffset ||
+        oldDelegate.bottomExtensionOffset != bottomExtensionOffset ||
+        oldDelegate.collidingCenterOffsets != collidingCenterOffsets ||
+        oldDelegate.collidingMemberSpokes != collidingMemberSpokes ||
         oldDelegate.leaderLines != leaderLines ||
         oldDelegate.bridgeLine != bridgeLine ||
         oldDelegate.isDark != isDark ||

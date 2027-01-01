@@ -7,6 +7,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../models/skim_models.dart';
 import '../providers/skim_providers.dart';
 import '../theme/skim_theme.dart';
+import '../utils/fulltext_metadata_verifier.dart';
 import '../utils/pdf_doi_matcher.dart';
 import 'status_badges.dart';
 
@@ -30,6 +31,8 @@ class _BatchPdfRow {
   _BatchUploadState uploadState = _BatchUploadState.idle;
   String? errorMessage;
   String? storagePath;
+  String? verifiedForWorkId;
+  FulltextMetadataMatch? verificationMatch;
 }
 
 class BatchPdfUploadDialog extends ConsumerStatefulWidget {
@@ -66,6 +69,7 @@ class _BatchPdfUploadDialogState extends ConsumerState<BatchPdfUploadDialog> {
   final List<_BatchPdfRow> _rows = <_BatchPdfRow>[];
   late final List<IncludedPaperItem> _sortedPapers;
   late final Set<String> _validWorkIds;
+  late final Map<String, IncludedPaperItem> _papersById;
 
   final Set<int> _undoingRowIds = <int>{};
   int _nextRowId = 1;
@@ -101,6 +105,37 @@ class _BatchPdfUploadDialogState extends ConsumerState<BatchPdfUploadDialog> {
       });
     _validWorkIds =
         widget.papers.map((IncludedPaperItem p) => p.workId).toSet();
+    _papersById = <String, IncludedPaperItem>{
+      for (final p in widget.papers) p.workId: p,
+    };
+  }
+
+  FulltextMetadataMatch? _verificationForRow(_BatchPdfRow row) {
+    final targetWorkId = row.selectedWorkId;
+    if (targetWorkId == null ||
+        row.match.confidence == PdfMatchConfidence.invalidPdf) {
+      row.verifiedForWorkId = null;
+      row.verificationMatch = null;
+      return null;
+    }
+    if (row.verifiedForWorkId == targetWorkId) {
+      return row.verificationMatch;
+    }
+    final targetWork = _papersById[targetWorkId]?.work;
+    if (targetWork == null || row.file.bytes.isEmpty) {
+      row.verifiedForWorkId = targetWorkId;
+      row.verificationMatch = null;
+      return null;
+    }
+    final match = verifyFulltextMatchesWork(
+      bytes: row.file.bytes,
+      isPdf: true,
+      work: targetWork,
+      fileName: row.file.name,
+    );
+    row.verifiedForWorkId = targetWorkId;
+    row.verificationMatch = match;
+    return match;
   }
 
   String _formatFileSize(int bytes) {
@@ -338,12 +373,15 @@ class _BatchPdfUploadDialogState extends ConsumerState<BatchPdfUploadDialog> {
       });
 
       try {
-        final storagePath = await repo.uploadFulltextPayload(
+        final targetPaper = _papersById[targetWorkId];
+        final targetWork = targetPaper?.work;
+        final precomputedMatch = _verificationForRow(row);
+        final storagePath = await repo.uploadManualPdf(
           areaId: widget.area.id,
           workId: targetWorkId,
           bytes: row.file.bytes,
-          isPdf: true,
-          source: 'manual_upload',
+          work: targetWork,
+          precomputedMatch: precomputedMatch,
         );
         anySuccess = true;
         if (!mounted) break;
@@ -872,6 +910,12 @@ class _BatchPdfUploadDialogState extends ConsumerState<BatchPdfUploadDialog> {
     final isUploaded = row.uploadState == _BatchUploadState.uploaded;
     final isRowUploading = row.uploadState == _BatchUploadState.uploading;
     final canEdit = !isInvalid && !isUploaded && !_uploading;
+    final targetWork = row.selectedWorkId != null
+        ? _papersById[row.selectedWorkId!]?.work
+        : null;
+    final verification = _verificationForRow(row);
+    final hasVerificationMismatch =
+        verification != null && verification.isMismatch;
 
     final detectedChips = <Widget>[
       if (row.match.detectedDoi != null &&
@@ -1010,11 +1054,24 @@ class _BatchPdfUploadDialogState extends ConsumerState<BatchPdfUploadDialog> {
                 ),
               ]
               else
-                StatusPill(
-                  label: badgeLabel,
-                  color: badgeColor,
-                  icon: badgeIcon,
-                  compact: true,
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: <Widget>[
+                    if (hasVerificationMismatch)
+                      FulltextMismatchBadge(
+                        work: targetWork,
+                        match: verification,
+                        compact: true,
+                      ),
+                    StatusPill(
+                      label: badgeLabel,
+                      color: badgeColor,
+                      icon: badgeIcon,
+                      compact: true,
+                    ),
+                  ],
                 ),
             ],
           ),
@@ -1070,6 +1127,8 @@ class _BatchPdfUploadDialogState extends ConsumerState<BatchPdfUploadDialog> {
                           row.userOverridden = true;
                           row.selectedWorkId = value;
                           row.selected = value != null;
+                          row.verifiedForWorkId = null;
+                          row.verificationMatch = null;
                           if (row.uploadState == _BatchUploadState.failed) {
                             row.uploadState = _BatchUploadState.idle;
                             row.errorMessage = null;

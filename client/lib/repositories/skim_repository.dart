@@ -5,6 +5,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../config/supabase_config.dart';
 import '../models/skim_models.dart';
+import '../utils/fulltext_metadata_verifier.dart';
 
 /// Column projections that omit 768-dim pgvector blobs to keep client payloads small.
 const String _areaColumns =
@@ -21,6 +22,13 @@ const String _workColumns =
     'fulltext_storage_path, metadata, created_at, updated_at';
 
 const String _questionColumns =
+    'id, area_id, question_text, short_title, rationale, status, momentum_score, '
+    'archetype, tier_profile, impact_score, impact_rationale, '
+    'feasibility_score, feasibility_rationale, unlock_summary, first_wedge, '
+    'bridge_recipe, is_pinned, researcher_note, boundary_reason, '
+    'created_at, updated_at';
+
+const String _questionColumnsV2Compat =
     'id, area_id, question_text, rationale, status, momentum_score, '
     'archetype, tier_profile, impact_score, impact_rationale, '
     'feasibility_score, feasibility_rationale, unlock_summary, first_wedge, '
@@ -606,6 +614,28 @@ class SkimRepository {
     }).toList();
   }
 
+  /// Records the client-side full-text metadata verification result via RPC,
+  /// ignoring missing-schema errors on older database deployments.
+  Future<void> recordWorkFulltextMatch({
+    required String areaId,
+    required String workId,
+    required FulltextMetadataMatch match,
+  }) async {
+    try {
+      await _client.rpc<Object?>(
+        'record_work_fulltext_match',
+        params: <String, dynamic>{
+          'p_area_id': areaId,
+          'p_work_id': workId,
+          'p_match': match.toJson(),
+        },
+      );
+    } catch (e) {
+      if (_isMissingSchemaError(e)) return;
+      rethrow;
+    }
+  }
+
   /// Uploads a PDF or UTF-8 Markdown full-text payload to the private
   /// `paper-fulltext` bucket and queues re-analysis atomically via RPC.
   Future<String> uploadFulltextPayload({
@@ -614,6 +644,8 @@ class SkimRepository {
     required Uint8List bytes,
     required bool isPdf,
     String source = 'manual_upload',
+    Work? work,
+    FulltextMetadataMatch? precomputedMatch,
   }) async {
     final String storagePath;
     final String contentType;
@@ -660,6 +692,39 @@ class SkimRepository {
       },
     );
 
+    try {
+      FulltextMetadataMatch? match = precomputedMatch;
+      if (match == null) {
+        var resolvedWork = work;
+        if (resolvedWork == null) {
+          final workRow = await _client
+              .from('works')
+              .select(_workColumns)
+              .eq('id', workId)
+              .maybeSingle();
+          if (workRow != null) {
+            resolvedWork = Work.fromJson(workRow);
+          }
+        }
+        if (resolvedWork != null) {
+          match = verifyFulltextMatchesWork(
+            bytes: bytes,
+            isPdf: isPdf,
+            work: resolvedWork,
+          );
+        }
+      }
+      if (match != null) {
+        await recordWorkFulltextMatch(
+          areaId: areaId,
+          workId: workId,
+          match: match,
+        );
+      }
+    } catch (_) {
+      // Verification persistence is non-fatal after a successful upload.
+    }
+
     return storagePath;
   }
 
@@ -669,6 +734,8 @@ class SkimRepository {
     required String areaId,
     required String workId,
     required Uint8List bytes,
+    Work? work,
+    FulltextMetadataMatch? precomputedMatch,
   }) {
     return uploadFulltextPayload(
       areaId: areaId,
@@ -676,6 +743,8 @@ class SkimRepository {
       bytes: bytes,
       isPdf: true,
       source: 'manual_upload',
+      work: work,
+      precomputedMatch: precomputedMatch,
     );
   }
 
@@ -784,12 +853,22 @@ class SkimRepository {
           .order('updated_at', ascending: false);
     } catch (e) {
       if (!_isMissingSchemaError(e)) rethrow;
-      return await _client
-          .from('scientific_questions')
-          .select(_questionColumnsV1)
-          .eq('area_id', areaId)
-          .order('momentum_score', ascending: false)
-          .order('updated_at', ascending: false);
+      try {
+        return await _client
+            .from('scientific_questions')
+            .select(_questionColumnsV2Compat)
+            .eq('area_id', areaId)
+            .order('momentum_score', ascending: false)
+            .order('updated_at', ascending: false);
+      } catch (e2) {
+        if (!_isMissingSchemaError(e2)) rethrow;
+        return await _client
+            .from('scientific_questions')
+            .select(_questionColumnsV1)
+            .eq('area_id', areaId)
+            .order('momentum_score', ascending: false)
+            .order('updated_at', ascending: false);
+      }
     }
   }
 
@@ -1017,6 +1096,51 @@ class SkimRepository {
     );
   }
 
+  Future<void> updateQuestionShortTitle({
+    required String questionId,
+    required String areaId,
+    String? shortTitle,
+    String? questionText,
+  }) async {
+    final trimmedShort = shortTitle?.trim();
+    final storedShort =
+        (trimmedShort != null && trimmedShort.isNotEmpty) ? trimmedShort : null;
+    final trimmedQuestion = questionText?.trim();
+    final payload = <String, dynamic>{
+      'short_title': storedShort,
+      if (trimmedQuestion != null && trimmedQuestion.isNotEmpty)
+        'question_text': trimmedQuestion,
+      'updated_at': DateTime.now().toUtc().toIso8601String(),
+    };
+    try {
+      await _client
+          .from('scientific_questions')
+          .update(payload)
+          .eq('id', questionId);
+    } catch (e) {
+      if (!_isMissingSchemaError(e)) rethrow;
+      final fallbackPayload = Map<String, dynamic>.from(payload)
+        ..remove('short_title');
+      if (fallbackPayload.length > 1) {
+        await _client
+            .from('scientific_questions')
+            .update(fallbackPayload)
+            .eq('id', questionId);
+      }
+    }
+    await _recordQuestionEvent(
+      questionId: questionId,
+      areaId: areaId,
+      eventType: QuestionEventType.refined,
+      summary: storedShort != null
+          ? 'Updated short title to "$storedShort".'
+          : 'Cleared short title.',
+      newText: (trimmedQuestion != null && trimmedQuestion.isNotEmpty)
+          ? trimmedQuestion
+          : storedShort,
+    );
+  }
+
   Future<void> updateQuestionScores({
     required String questionId,
     required String areaId,
@@ -1048,6 +1172,7 @@ class SkimRepository {
     required String survivorId,
     required List<String> absorbedIds,
     String? mergedText,
+    String? mergedShortTitle,
   }) async {
     final cleanAbsorbed = <String>{
       for (final raw in absorbedIds)
@@ -1057,18 +1182,25 @@ class SkimRepository {
 
     final nowIso = DateTime.now().toUtc().toIso8601String();
     final trimmedMergedText = mergedText?.trim();
-    if (trimmedMergedText != null && trimmedMergedText.isNotEmpty) {
+    final trimmedMergedShort = mergedShortTitle?.trim();
+    final survivorPayload = <String, dynamic>{
+      if (trimmedMergedText != null && trimmedMergedText.isNotEmpty)
+        'question_text': trimmedMergedText,
+      if (trimmedMergedShort != null && trimmedMergedShort.isNotEmpty)
+        'short_title': trimmedMergedShort,
+      'updated_at': nowIso,
+    };
+    try {
       await _client
           .from('scientific_questions')
-          .update(<String, dynamic>{
-            'question_text': trimmedMergedText,
-            'updated_at': nowIso,
-          })
+          .update(survivorPayload)
           .eq('id', survivorId);
-    } else {
+    } catch (e) {
+      if (!_isMissingSchemaError(e)) rethrow;
+      survivorPayload.remove('short_title');
       await _client
           .from('scientific_questions')
-          .update(<String, dynamic>{'updated_at': nowIso})
+          .update(survivorPayload)
           .eq('id', survivorId);
     }
 
@@ -1145,12 +1277,25 @@ class SkimRepository {
     required String areaId,
     required String parentId,
     required List<({String text, List<String> workIds})> children,
+    List<String?>? childShortTitles,
   }) async {
-    final validChildren = children
-        .where((({String text, List<String> workIds}) c) =>
-            c.text.trim().isNotEmpty)
-        .toList();
-    if (validChildren.length < 2) {
+    final validEntries =
+        <({String text, String? shortTitle, List<String> workIds})>[];
+    for (var i = 0; i < children.length; i++) {
+      final c = children[i];
+      final trimmedText = c.text.trim();
+      if (trimmedText.isEmpty) continue;
+      final rawShort = (childShortTitles != null && i < childShortTitles.length)
+          ? childShortTitles[i]?.trim()
+          : null;
+      validEntries.add((
+        text: trimmedText,
+        shortTitle:
+            (rawShort != null && rawShort.isNotEmpty) ? rawShort : null,
+        workIds: c.workIds,
+      ));
+    }
+    if (validEntries.length < 2) {
       throw ArgumentError('Manual split requires at least 2 child questions.');
     }
 
@@ -1178,28 +1323,41 @@ class SkimRepository {
     }
 
     final childIds = <String>[];
-    for (final child in validChildren) {
-      final childText = child.text.trim();
-      final inserted = await _client
-          .from('scientific_questions')
-          .insert(<String, dynamic>{
-            'area_id': areaId,
-            'question_text': childText,
-            'status': QuestionStatus.open.value,
-            if (parentRow?['rationale'] != null)
-              'rationale': parentRow!['rationale'],
-            if (parentRow?['archetype'] != null)
-              'archetype': parentRow!['archetype'],
-            if (parentRow?['tier_profile'] != null)
-              'tier_profile': parentRow!['tier_profile'],
-            if (parentRow?['impact_score'] != null)
-              'impact_score': parentRow!['impact_score'],
-            if (parentRow?['feasibility_score'] != null)
-              'feasibility_score': parentRow!['feasibility_score'],
-            'updated_at': nowIso,
-          })
-          .select('id')
-          .single();
+    for (final child in validEntries) {
+      final childText = child.text;
+      final insertPayload = <String, dynamic>{
+        'area_id': areaId,
+        'question_text': childText,
+        if (child.shortTitle != null) 'short_title': child.shortTitle,
+        'status': QuestionStatus.open.value,
+        if (parentRow?['rationale'] != null)
+          'rationale': parentRow!['rationale'],
+        if (parentRow?['archetype'] != null)
+          'archetype': parentRow!['archetype'],
+        if (parentRow?['tier_profile'] != null)
+          'tier_profile': parentRow!['tier_profile'],
+        if (parentRow?['impact_score'] != null)
+          'impact_score': parentRow!['impact_score'],
+        if (parentRow?['feasibility_score'] != null)
+          'feasibility_score': parentRow!['feasibility_score'],
+        'updated_at': nowIso,
+      };
+      Map<String, dynamic> inserted;
+      try {
+        inserted = await _client
+            .from('scientific_questions')
+            .insert(insertPayload)
+            .select('id')
+            .single();
+      } catch (e) {
+        if (!_isMissingSchemaError(e)) rethrow;
+        insertPayload.remove('short_title');
+        inserted = await _client
+            .from('scientific_questions')
+            .insert(insertPayload)
+            .select('id')
+            .single();
+      }
       final childId = inserted['id'].toString();
       childIds.add(childId);
 
@@ -1286,6 +1444,7 @@ class SkimRepository {
   Future<ScientificQuestion> createBridgeOrPromotedQuestion({
     required String areaId,
     required String questionText,
+    String? shortTitle,
     String? rationale,
     QuestionArchetype? archetype,
     QuestionTierProfile? tierProfile,
@@ -1300,34 +1459,49 @@ class SkimRepository {
   }) async {
     final nowIso = DateTime.now().toUtc().toIso8601String();
     final trimmedText = questionText.trim();
+    final trimmedShort = shortTitle?.trim();
     final trimmedRationale = rationale?.trim();
     final trimmedUnlock = unlockSummary?.trim();
     final trimmedWedge = firstWedge?.trim();
     final snappedImpact = snapParetoHalfStep(impactScore);
     final snappedFeas = snapParetoHalfStep(feasibilityScore);
 
-    final row = await _client
-        .from('scientific_questions')
-        .insert(<String, dynamic>{
-          'area_id': areaId,
-          'question_text': trimmedText,
-          if (trimmedRationale != null && trimmedRationale.isNotEmpty)
-            'rationale': trimmedRationale,
-          'status': QuestionStatus.open.value,
-          if (archetype != null) 'archetype': archetype.value,
-          if (tierProfile != null) 'tier_profile': tierProfile.value,
-          if (snappedImpact != null) 'impact_score': snappedImpact,
-          if (snappedFeas != null) 'feasibility_score': snappedFeas,
-          if (trimmedUnlock != null && trimmedUnlock.isNotEmpty)
-            'unlock_summary': trimmedUnlock,
-          if (trimmedWedge != null && trimmedWedge.isNotEmpty)
-            'first_wedge': trimmedWedge,
-          if (bridgeRecipe != null && bridgeRecipe.isNotEmpty)
-            'bridge_recipe': bridgeRecipe.toJson(),
-          'updated_at': nowIso,
-        })
-        .select(_questionColumns)
-        .single();
+    final insertPayload = <String, dynamic>{
+      'area_id': areaId,
+      'question_text': trimmedText,
+      if (trimmedShort != null && trimmedShort.isNotEmpty)
+        'short_title': trimmedShort,
+      if (trimmedRationale != null && trimmedRationale.isNotEmpty)
+        'rationale': trimmedRationale,
+      'status': QuestionStatus.open.value,
+      if (archetype != null) 'archetype': archetype.value,
+      if (tierProfile != null) 'tier_profile': tierProfile.value,
+      if (snappedImpact != null) 'impact_score': snappedImpact,
+      if (snappedFeas != null) 'feasibility_score': snappedFeas,
+      if (trimmedUnlock != null && trimmedUnlock.isNotEmpty)
+        'unlock_summary': trimmedUnlock,
+      if (trimmedWedge != null && trimmedWedge.isNotEmpty)
+        'first_wedge': trimmedWedge,
+      if (bridgeRecipe != null && bridgeRecipe.isNotEmpty)
+        'bridge_recipe': bridgeRecipe.toJson(),
+      'updated_at': nowIso,
+    };
+    Map<String, dynamic> row;
+    try {
+      row = await _client
+          .from('scientific_questions')
+          .insert(insertPayload)
+          .select(_questionColumns)
+          .single();
+    } catch (e) {
+      if (!_isMissingSchemaError(e)) rethrow;
+      insertPayload.remove('short_title');
+      row = await _client
+          .from('scientific_questions')
+          .insert(insertPayload)
+          .select(_questionColumnsV2Compat)
+          .single();
+    }
     final created = ScientificQuestion.fromJson(row);
 
     final cleanParents = <String>{

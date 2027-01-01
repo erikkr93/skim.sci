@@ -7,9 +7,11 @@ import 'package:skim_sci/models/skim_models.dart';
 import 'package:skim_sci/providers/skim_providers.dart';
 import 'package:skim_sci/screens/questions_screen.dart';
 import 'package:skim_sci/theme/skim_theme.dart';
+import 'package:skim_sci/utils/pareto_layout.dart';
 import 'package:skim_sci/widgets/area_pareto_frontier_chart.dart';
 import 'package:skim_sci/widgets/frontier_horizon_sheet.dart';
 import 'package:skim_sci/widgets/question_genealogy_view.dart';
+import 'package:skim_sci/widgets/status_badges.dart';
 
 ScientificArea _makeArea({
   DateTime? lastSynthesizedAt,
@@ -37,6 +39,7 @@ Work _makeWork(
   required String title,
   required DateTime publishedAt,
   String authorName = 'Ada Lovelace',
+  Map<String, dynamic> metadata = const <String, dynamic>{},
 }) {
   final now = DateTime.utc(2027, 1, 1);
   return Work(
@@ -44,6 +47,7 @@ Work _makeWork(
     title: title,
     authors: <Author>[Author(name: authorName)],
     publishedAt: publishedAt,
+    metadata: metadata,
     createdAt: now,
     updatedAt: now,
   );
@@ -54,12 +58,14 @@ IncludedPaperItem _makeIncludedPaper(
   required DateTime analysisUpdatedAt,
   DateTime? publishedAt,
   int priority = 1,
+  Map<String, dynamic> workMetadata = const <String, dynamic>{},
 }) {
   final now = DateTime.utc(2027, 1, 1);
   final work = _makeWork(
     workId,
     title: 'Paper $workId',
     publishedAt: publishedAt ?? DateTime.utc(2025, 6, 1),
+    metadata: workMetadata,
   );
   return IncludedPaperItem(
     candidate: AreaCandidate(
@@ -88,9 +94,13 @@ IncludedPaperItem _makeIncludedPaper(
 ScientificQuestion _makeQuestion({
   required String id,
   required String text,
+  String? shortTitle,
+  String? rationale,
   QuestionStatus status = QuestionStatus.open,
   double? impact,
+  String? impactRationale,
   double? feasibility,
+  String? feasibilityRationale,
   double momentum = 0.72,
   QuestionTierProfile? tierProfile = QuestionTierProfile.t1Core,
   QuestionArchetype? archetype = QuestionArchetype.foundationalGap,
@@ -102,16 +112,22 @@ ScientificQuestion _makeQuestion({
   List<QuestionEvidenceItem> evidence = const <QuestionEvidenceItem>[],
   List<QuestionLineageEdge> parentEdges = const <QuestionLineageEdge>[],
   List<QuestionLineageEdge> childEdges = const <QuestionLineageEdge>[],
+  DateTime? createdAt,
+  DateTime? updatedAt,
 }) {
   final now = DateTime.utc(2026, 12, 15);
   return ScientificQuestion(
     id: id,
     areaId: 'area-1',
     questionText: text,
+    shortTitle: shortTitle,
+    rationale: rationale,
     status: status,
     momentumScore: momentum,
     impactScore: impact,
+    impactRationale: impactRationale,
     feasibilityScore: feasibility,
+    feasibilityRationale: feasibilityRationale,
     tierProfile: tierProfile,
     archetype: archetype,
     isPinned: isPinned,
@@ -122,8 +138,8 @@ ScientificQuestion _makeQuestion({
     evidence: evidence,
     parentEdges: parentEdges,
     childEdges: childEdges,
-    createdAt: now,
-    updatedAt: now,
+    createdAt: createdAt ?? now,
+    updatedAt: updatedAt ?? now,
   );
 }
 
@@ -137,19 +153,21 @@ Widget _wrapTheme(Widget child, {required bool dark}) {
 }
 
 void main() {
-  group('Pareto hull & collision-only jitter', () {
-    test('computeParetoCollisionJitter returns Offset.zero for unique snapped coordinates and <= 0.07 for collisions', () {
+  group('Shared pareto_layout parity', () {
+    test('computeSharedParetoLayout keeps solo nodes at (0,0), pairs at ±0.052 horizontal, and rings at 0.064', () {
       final uniqueA = _makeQuestion(
         id: 'u-a',
         text: 'Unique 3.5/4',
         impact: 4.0,
         feasibility: 3.5,
+        momentum: 0.9,
       );
       final uniqueB = _makeQuestion(
         id: 'u-b',
         text: 'Unique 4/4',
         impact: 4.0,
         feasibility: 4.0,
+        momentum: 0.8,
       );
       final resolvedSame = _makeQuestion(
         id: 'r-1',
@@ -165,104 +183,150 @@ void main() {
         feasibility: null,
       );
 
-      final noCollision = computeParetoCollisionJitter(<ScientificQuestion>[
+      final noCollision = computeSharedParetoLayout(<ScientificQuestion>[
         uniqueA,
         uniqueB,
         resolvedSame,
         unscored,
       ]);
-      expect(noCollision['u-a'], equals(Offset.zero));
-      expect(noCollision['u-b'], equals(Offset.zero));
-      expect(noCollision.containsKey('r-1'), isFalse);
-      expect(noCollision.containsKey('unscored'), isFalse);
+      expect(noCollision.offsetsById['u-a'], equals((dx: 0.0, dy: 0.0)));
+      expect(noCollision.offsetsById['u-b'], equals((dx: 0.0, dy: 0.0)));
+      expect(noCollision.offsetsById.containsKey('r-1'), isFalse);
+      expect(noCollision.offsetsById.containsKey('unscored'), isFalse);
+      expect(noCollision.collidingCenters, isEmpty);
 
-      // Pair collision (including unsnapped value snapping to same half-step).
+      // Pair collision (including unsnapped values snapping to the same half-step).
       final c1 = _makeQuestion(
         id: 'c-1',
         text: 'Collider 1',
         impact: 4.5,
         feasibility: 3.5,
+        momentum: 0.95,
       );
       final c2 = _makeQuestion(
         id: 'c-2',
         text: 'Collider 2',
         impact: 4.4,
         feasibility: 3.6,
+        momentum: 0.70,
       );
       final c3 = _makeQuestion(
         id: 'c-3',
         text: 'Collider 3',
         impact: 4.5,
         feasibility: 3.5,
+        momentum: 0.60,
       );
-      final pair = computeParetoCollisionJitter(<ScientificQuestion>[
+      final pair = computeSharedParetoLayout(<ScientificQuestion>[
         uniqueA,
         c1,
         c2,
       ]);
-      final pairRepeat = computeParetoCollisionJitter(<ScientificQuestion>[
+      final pairRepeat = computeSharedParetoLayout(<ScientificQuestion>[
         c2,
         uniqueA,
         c1,
       ]);
-      expect(pair, equals(pairRepeat));
-      expect(pair['u-a'], equals(Offset.zero));
-      expect(pair['c-1']!.distance, greaterThan(0));
-      expect(
-        pair['c-1']!.distance,
-        lessThanOrEqualTo(kParetoMaxCollisionJitter),
-      );
-      expect(pair['c-2']!.distance, greaterThan(0));
-      expect(
-        pair['c-2']!.distance,
-        lessThanOrEqualTo(kParetoMaxCollisionJitter),
-      );
-      expect(pair['c-1'], isNot(equals(pair['c-2'])));
+      expect(pair.offsetsById, equals(pairRepeat.offsetsById));
+      expect(pair.collidingCenters, <ParetoPoint>[
+        const ParetoPoint(feasibility: 3.5, impact: 4.5),
+      ]);
+      expect(pair.offsetsById['u-a'], equals((dx: 0.0, dy: 0.0)));
+      expect(pair.offsetsById['c-1']!.dx, closeTo(-0.052, 1e-9));
+      expect(pair.offsetsById['c-1']!.dy, 0.0);
+      expect(pair.offsetsById['c-2']!.dx, closeTo(0.052, 1e-9));
+      expect(pair.offsetsById['c-2']!.dy, 0.0);
 
-      final triple = computeParetoCollisionJitter(<ScientificQuestion>[
+      final triple = computeSharedParetoLayout(<ScientificQuestion>[
         c1,
         c2,
         c3,
       ]);
-      final offsets = <Offset>{triple['c-1']!, triple['c-2']!, triple['c-3']!};
-      expect(offsets.length, 3);
-      for (final off in offsets) {
-        expect(off.distance, greaterThan(0));
-        expect(off.distance, lessThanOrEqualTo(kParetoMaxCollisionJitter));
+      expect(triple.collidingCenters, <ParetoPoint>[
+        const ParetoPoint(feasibility: 3.5, impact: 4.5),
+      ]);
+      for (final id in const <String>['c-1', 'c-2', 'c-3']) {
+        final off = triple.offsetsById[id]!;
+        final radius = Offset(off.dx, off.dy).distance;
+        expect(radius, closeTo(0.064, 1e-9));
       }
+      expect(
+        <ParetoOffset>{
+          triple.offsetsById['c-1']!,
+          triple.offsetsById['c-2']!,
+          triple.offsetsById['c-3']!,
+        }.length,
+        3,
+      );
     });
 
-    test('extractSortedParetoHull selects non-dominated active questions sorted by feasibility', () {
+    test('evaluateParetoFrontier captures weak upper-envelope plateaus and axis extensions', () {
       final questions = <ScientificQuestion>[
-        _makeQuestion(id: 'q1', text: 'Moonshot', impact: 5, feasibility: 2, momentum: 0.8),
-        _makeQuestion(id: 'q2', text: 'Balanced', impact: 4, feasibility: 4, momentum: 0.7),
-        _makeQuestion(id: 'q3', text: 'QuickWin', impact: 2, feasibility: 5, momentum: 0.6),
-        _makeQuestion(id: 'q4', text: 'Dominated', impact: 3, feasibility: 3, momentum: 0.9),
+        _makeQuestion(id: 'plateau-left', text: 'Plateau L', impact: 5, feasibility: 2, momentum: 0.8),
+        _makeQuestion(id: 'plateau-right', text: 'Plateau R', impact: 5, feasibility: 4, momentum: 0.7),
+        _makeQuestion(id: 'drop-right', text: 'Drop R', impact: 3, feasibility: 4, momentum: 0.65),
+        _makeQuestion(id: 'dominated', text: 'Dominated', impact: 3, feasibility: 3, momentum: 0.9),
         _makeQuestion(
-          id: 'q5',
-          text: 'ResolvedHigh',
+          id: 'resolved-hi',
+          text: 'Resolved',
           status: QuestionStatus.resolved,
           impact: 5,
           feasibility: 5,
         ),
-        _makeQuestion(id: 'q6', text: 'Unscored', impact: null, feasibility: null),
+        _makeQuestion(id: 'unscored', text: 'Unscored', impact: null, feasibility: null),
       ];
 
-      final hull = ScientificQuestion.extractSortedParetoHull(questions);
-      expect(hull.map((ScientificQuestion q) => q.id).toList(), <String>[
-        'q1',
-        'q2',
-        'q3',
+      final eval = evaluateParetoFrontier(questions);
+      expect(eval.strictNonDominatedIds, <String>{'plateau-right'});
+      expect(
+        eval.weakFrontierIds,
+        <String>{'plateau-left', 'plateau-right', 'drop-right'},
+      );
+      expect(eval.frontierVertices, <ParetoPoint>[
+        const ParetoPoint(feasibility: 2, impact: 5),
+        const ParetoPoint(feasibility: 4, impact: 5),
+        const ParetoPoint(feasibility: 4, impact: 3),
       ]);
-      final flagged = ScientificQuestion.computeParetoHullFlags(questions);
       expect(
-        flagged.firstWhere((ScientificQuestion q) => q.id == 'q4').isParetoNonDominated,
-        isFalse,
+        eval.leftAxisExtensionStart,
+        const ParetoPoint(feasibility: 1.0, impact: 5.0),
       );
       expect(
-        flagged.firstWhere((ScientificQuestion q) => q.id == 'q5').isParetoNonDominated,
-        isFalse,
+        eval.bottomAxisExtensionEnd,
+        const ParetoPoint(feasibility: 4.0, impact: 1.0),
       );
+    });
+
+    test('assignCanonicalQuestionLabels assigns Q# across unscored+scored active and H# to historical', () {
+      final qUnscoredTop = _makeQuestion(
+        id: 'q-unscored',
+        text: 'Legacy high momentum',
+        momentum: 0.95,
+        impact: null,
+        feasibility: null,
+      );
+      final qScoredSecond = _makeQuestion(
+        id: 'q-scored',
+        text: 'Scored frontier node',
+        momentum: 0.80,
+        impact: 4.5,
+        feasibility: 4.0,
+      );
+      final hDismissed = _makeQuestion(
+        id: 'h-1',
+        text: 'Dismissed boundary',
+        status: QuestionStatus.dismissed,
+        updatedAt: DateTime.utc(2026, 12, 20),
+      );
+
+      final labels = assignCanonicalQuestionLabels(<ScientificQuestion>[
+        hDismissed,
+        qScoredSecond,
+        qUnscoredTop,
+      ]);
+      expect(labels.labelFor('q-unscored'), 'Q1');
+      expect(labels.labelFor('q-scored'), 'Q2');
+      expect(labels.labelFor('h-1'), 'H1');
     });
 
     test('sortRetrogradeEvidence orders ascending by workPublishedAt', () {
@@ -328,7 +392,8 @@ void main() {
 
         final qCore = _makeQuestion(
           id: 'q-core',
-          text: 'Can NV spin coherence exceed 10 ms at room temp?',
+          shortTitle: 'Room-temp NV coherence',
+          text: 'Can NV spin coherence exceed 10 ms at room temp in isotopically pure diamond?',
           impact: 5,
           feasibility: 2,
           momentum: 0.88,
@@ -349,7 +414,9 @@ void main() {
         );
         final qLegacy = _makeQuestion(
           id: 'q-legacy',
+          shortTitle: 'Legacy unscored probe',
           text: 'Legacy unscored question pending xhigh update',
+          momentum: 0.95,
           impact: null,
           feasibility: null,
         );
@@ -367,10 +434,12 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.textContaining('Unscored Legacy Questions (1)'), findsOneWidget);
-        expect(find.text('Legacy unscored question pending xhigh update'), findsOneWidget);
+        // Canonical Q1 belongs to highest-momentum active question even though unscored.
+        expect(find.text('[Q1] Legacy unscored probe'), findsOneWidget);
 
         final nodeFinder = find.byKey(const ValueKey<String>('pareto_node_q-core'));
         expect(nodeFinder, findsOneWidget);
+        expect(find.descendant(of: nodeFinder, matching: find.text('Q2')), findsOneWidget);
 
         final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
         await gesture.addPointer(location: Offset.zero);
@@ -380,6 +449,20 @@ void main() {
 
         final hoverCard = find.byKey(const ValueKey<String>('pareto_hover_card'));
         expect(hoverCard, findsOneWidget);
+        expect(
+          find.descendant(
+            of: hoverCard,
+            matching: find.text('[Q2] Room-temp NV coherence'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: hoverCard,
+            matching: find.text(qCore.questionText),
+          ),
+          findsOneWidget,
+        );
         expect(
           find.descendant(of: hoverCard, matching: find.text('Impact 5/5')),
           findsOneWidget,
@@ -436,6 +519,7 @@ void main() {
         );
 
         String? savedQuestion;
+        String? savedShortTitle;
         String? savedChassis;
         String? savedIntrusion;
         String? savedDropped;
@@ -453,6 +537,7 @@ void main() {
                 required ScientificQuestion parentA,
                 required ScientificQuestion parentB,
                 required String questionText,
+                String? shortTitle,
                 required String t1Chassis,
                 required String t2Intrusion,
                 required String droppedLeap,
@@ -463,6 +548,7 @@ void main() {
                 String? rationale,
               }) async {
                 savedQuestion = questionText;
+                savedShortTitle = shortTitle;
                 savedChassis = t1Chassis;
                 savedIntrusion = t2Intrusion;
                 savedDropped = droppedLeap;
@@ -506,6 +592,10 @@ void main() {
         expect(find.text('Feasibility: 4.5 / 5'), findsOneWidget);
 
         await tester.enterText(
+          find.byKey(const ValueKey<String>('bridge_short_title_input')),
+          'Adaptive NV wedge',
+        );
+        await tester.enterText(
           find.byKey(const ValueKey<String>('bridge_question_input')),
           'Use adaptive control on existing NV coherence chassis',
         );
@@ -518,9 +608,14 @@ void main() {
           'Run 1-day simulation against baseline XY8',
         );
 
-        await tester.tap(find.byKey(const ValueKey<String>('bridge_save_button')));
+        final bridgeSaveBtn =
+            find.byKey(const ValueKey<String>('bridge_save_button'));
+        await tester.ensureVisible(bridgeSaveBtn);
+        await tester.pumpAndSettle();
+        await tester.tap(bridgeSaveBtn);
         await tester.pumpAndSettle();
 
+        expect(savedShortTitle, 'Adaptive NV wedge');
         expect(savedQuestion, 'Use adaptive control on existing NV coherence chassis');
         expect(savedChassis, qA.questionText);
         expect(savedIntrusion, qB.questionText);
@@ -696,13 +791,19 @@ void main() {
         );
       });
 
-      testWidgets('QuestionGenealogyView hides archived components until toggled', (
+      testWidgets('QuestionGenealogyView hides archived components until toggled, shows Q#/H# + edge pills, and zooms', (
         WidgetTester tester,
       ) async {
+        tester.view.physicalSize = const Size(1280, 900);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
         final now = DateTime.utc(2026, 12, 1);
         final parent = _makeQuestion(
           id: 'p1',
-          text: 'Parent retired by split',
+          shortTitle: 'Retired split parent',
+          text: 'Full text of the parent retired by split',
           status: QuestionStatus.split,
           childEdges: <QuestionLineageEdge>[
             QuestionLineageEdge(
@@ -711,13 +812,15 @@ void main() {
               parentQuestionId: 'p1',
               childQuestionId: 'c1',
               relationType: LineageRelationType.splitInto,
+              rationale: 'Refined into two sub-problems',
               createdAt: now,
             ),
           ],
         );
         final child = _makeQuestion(
           id: 'c1',
-          text: 'Active child question',
+          shortTitle: 'Active child node',
+          text: 'Full verbatim question for the active child question',
           status: QuestionStatus.active,
           impact: 4.5,
           feasibility: 4.0,
@@ -728,12 +831,14 @@ void main() {
               parentQuestionId: 'p1',
               childQuestionId: 'c1',
               relationType: LineageRelationType.splitInto,
+              rationale: 'Refined into two sub-problems',
               createdAt: now,
             ),
           ],
         );
         final dismissedSolo = _makeQuestion(
           id: 'd1',
+          shortTitle: 'Disconnected dismissed',
           text: 'Disconnected dismissed question',
           status: QuestionStatus.dismissed,
         );
@@ -748,26 +853,54 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.text('Parent retired by split'), findsOneWidget);
-        expect(find.text('Active child question'), findsOneWidget);
+        expect(find.text('Retired split parent'), findsOneWidget);
+        expect(find.text('Active child node'), findsOneWidget);
+        expect(find.text('Q1'), findsOneWidget);
         expect(find.text('I4.5/F4'), findsOneWidget);
-        expect(find.text('Disconnected dismissed question'), findsNothing);
+        expect(
+          find.byKey(const ValueKey<String>('genealogy_edge_pill_p1_c1')),
+          findsOneWidget,
+        );
+        expect(find.text('Disconnected dismissed'), findsNothing);
 
-        // Detail sheet also formats 4.5 vs 4 cleanly.
-        await tester.tap(find.text('Active child question'));
+        // Verify zoom controls resize the canvas container.
+        final zoomBoxFinder =
+            find.byKey(const ValueKey<String>('genealogy_zoom_container'));
+        final width100 = tester.getSize(zoomBoxFinder).width;
+        await tester.tap(find.byKey(const ValueKey<String>('genealogy_zoom_125')));
         await tester.pumpAndSettle();
+        final width125 = tester.getSize(zoomBoxFinder).width;
+        expect(width125, closeTo(width100 * 1.25, 0.5));
+
+        await tester.tap(find.byKey(const ValueKey<String>('genealogy_zoom_75')));
+        await tester.pumpAndSettle();
+        final width75 = tester.getSize(zoomBoxFinder).width;
+        expect(width75, closeTo(width100 * 0.75, 0.5));
+
+        await tester.tap(find.byKey(const ValueKey<String>('genealogy_zoom_reset')));
+        await tester.pumpAndSettle();
+        expect(tester.getSize(zoomBoxFinder).width, closeTo(width100, 0.5));
+
+        // Detail sheet shows [Q1] displayTitle + full verbatim questionText + I4.5/F4.
+        await tester.tap(find.text('Active child node'));
+        await tester.pumpAndSettle();
+        expect(find.text('[Q1] Active child node'), findsOneWidget);
+        expect(
+          find.text('Full verbatim question for the active child question'),
+          findsOneWidget,
+        );
         expect(find.text('I4.5/F4'), findsNWidgets(2));
         await tester.tapAt(const Offset(10, 10));
         await tester.pumpAndSettle();
 
         await tester.tap(find.textContaining('Show full archive'));
         await tester.pumpAndSettle();
-        expect(find.text('Disconnected dismissed question'), findsOneWidget);
+        expect(find.text('Disconnected dismissed'), findsOneWidget);
       });
     });
 
     group('QuestionsScreen ($modeLabel)', () {
-      testWidgets('shows readiness banner, 2-decimal momentum, retrograde spine, and switches views', (
+      testWidgets('supports progressive disclosure, PDF export button, Q# parity, Expand/Collapse all, mismatch badge, and click-to-expand from Pareto Map', (
         WidgetTester tester,
       ) async {
         tester.view.physicalSize = const Size(1400, 960);
@@ -787,6 +920,12 @@ void main() {
             'w-new',
             publishedAt: DateTime.utc(2026, 9, 1),
             analysisUpdatedAt: DateTime.utc(2026, 12, 20),
+            workMetadata: <String, dynamic>{
+              'fulltext_match': <String, dynamic>{
+                'status': 'mismatch',
+                'reason': 'DOI in PDF belongs to a different paper',
+              },
+            },
           ),
         ];
 
@@ -815,11 +954,23 @@ void main() {
           corpusTier: CorpusTier.coreAnchor,
         );
 
+        final qUnscored = _makeQuestion(
+          id: 'q0',
+          shortTitle: 'Unscored anchor',
+          text: 'Legacy unscored question occupying Q1 slot',
+          momentum: 0.92,
+          impact: null,
+          feasibility: null,
+        );
         final q1 = _makeQuestion(
           id: 'q1',
-          text: 'Hybrid NV control bridge question',
+          shortTitle: 'Hybrid NV control bridge',
+          text: 'Can adaptive pulse sequences yield room-temperature NV biosensing without cryogenic cavities?',
+          rationale: 'Bridges T1 ambient arrays with T2 adaptive control.',
           impact: 4.5,
+          impactRationale: 'High biosensing SNR breakthrough.',
           feasibility: 4.0,
+          feasibilityRationale: 'Uses existing room-temp hardware.',
           momentum: 0.73,
           isPinned: true,
           tierProfile: QuestionTierProfile.t1T2Bridge,
@@ -845,9 +996,7 @@ void main() {
                 (Ref ref) async => papers,
               ),
               questionsProvider('area-1').overrideWith(
-                (Ref ref) async => ScientificQuestion.computeParetoHullFlags(
-                  <ScientificQuestion>[q1],
-                ),
+                (Ref ref) async => <ScientificQuestion>[q1, qUnscored],
               ),
               areaPipelineJobProvider('area-1').overrideWithValue(null),
               userLlmSettingsProvider.overrideWith(
@@ -865,6 +1014,10 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(
+          find.byKey(const ValueKey<String>('frontier_export_pdf_button')),
+          findsOneWidget,
+        );
+        expect(
           find.byKey(const ValueKey<String>('readiness_watermark_banner')),
           findsOneWidget,
         );
@@ -872,16 +1025,42 @@ void main() {
           find.textContaining('+2 newly analyzed papers since last synthesis'),
           findsOneWidget,
         );
-        expect(find.text('1 / 20 Active · 1 Pinned'), findsOneWidget);
+        expect(find.text('2 / 20 Active · 1 Pinned'), findsOneWidget);
         expect(find.text('Horizon: Project'), findsOneWidget);
+        expect(find.text('Q1'), findsOneWidget);
+        expect(find.text('Q2'), findsOneWidget);
         expect(find.text('0.73'), findsOneWidget);
         expect(find.text('Impact 4.5/5'), findsOneWidget);
         expect(find.text('Feasibility 4/5'), findsOneWidget);
-        expect(find.text('Adjust Scores (±0.5)'), findsOneWidget);
-        expect(find.text('T1 Chassis: Room-temp NV array'), findsOneWidget);
 
-        // Open Adjust Scores (±0.5) dialog and verify divisions: 8 sliders.
-        await tester.tap(find.text('Adjust Scores (±0.5)'));
+        // Collapsed card shows scannable shortTitle and hides heavy expanded details.
+        expect(find.text('Hybrid NV control bridge'), findsOneWidget);
+        expect(find.text('T1 Chassis: Room-temp NV array'), findsNothing);
+        expect(find.text('Edit Title'), findsNothing);
+
+        // Expand all button reveals expanded content across cards.
+        final expandAllBtn = find.byKey(
+          const ValueKey<String>('frontier_expand_collapse_all_button'),
+        );
+        await tester.tap(expandAllBtn);
+        await tester.pumpAndSettle();
+        expect(find.text('Collapse all'), findsOneWidget);
+        expect(find.text('T1 Chassis: Room-temp NV array'), findsOneWidget);
+        expect(find.text('High biosensing SNR breakthrough.'), findsOneWidget);
+        expect(find.text('Uses existing room-temp hardware.'), findsOneWidget);
+        expect(find.text('Edit Title'), findsWidgets);
+        expect(find.byType(FulltextMismatchBadge), findsOneWidget);
+
+        // Retrograde published_at ordering inside expanded card.
+        final oldPos = tester.getTopLeft(find.text('Earlier baseline finding')).dy;
+        final newPos = tester.getTopLeft(find.text('Later confirmation finding')).dy;
+        expect(oldPos, lessThan(newPos));
+
+        // Adjust Scores (±0.5) dialog still uses divisions: 8 sliders.
+        final adjustButtons = find.text('Adjust Scores (±0.5)');
+        await tester.ensureVisible(adjustButtons.last);
+        await tester.pumpAndSettle();
+        await tester.tap(adjustButtons.last);
         await tester.pumpAndSettle();
         expect(
           tester
@@ -902,21 +1081,41 @@ void main() {
         await tester.tap(find.text('Cancel'));
         await tester.pumpAndSettle();
 
-        // Expand card to verify retrograde published_at ordering.
-        await tester.tap(find.text('Hybrid NV control bridge question'));
+        // Collapse all collapses already-mounted cards cleanly.
+        await tester.ensureVisible(expandAllBtn);
         await tester.pumpAndSettle();
-        final oldPos = tester.getTopLeft(find.text('Earlier baseline finding')).dy;
-        final newPos = tester.getTopLeft(find.text('Later confirmation finding')).dy;
-        expect(oldPos, lessThan(newPos));
+        await tester.tap(expandAllBtn);
+        await tester.pumpAndSettle();
+        expect(find.text('Expand all'), findsOneWidget);
+        expect(find.text('T1 Chassis: Room-temp NV array'), findsNothing);
 
-        // Switch to Pareto Map & Genealogy DAG.
+        // Type a search query that hides q1, switch to Pareto Map, tap Q2 node:
+        // must clear search, switch back to list, and auto-expand q1!
+        await tester.enterText(find.byType(TextField).first, 'unscored');
+        await tester.pumpAndSettle();
+        expect(find.text('Hybrid NV control bridge'), findsNothing);
+
         await tester.tap(find.text('Pareto Map'));
         await tester.pumpAndSettle();
         expect(find.byType(AreaParetoFrontierChart), findsOneWidget);
+        final paretoQ1Node = find.byKey(const ValueKey<String>('pareto_node_q1'));
+        expect(paretoQ1Node, findsOneWidget);
+        // Same canonical Q2 label on Pareto Map as in Frontier List!
+        expect(
+          find.descendant(of: paretoQ1Node, matching: find.text('Q2')),
+          findsOneWidget,
+        );
 
+        await tester.tap(paretoQ1Node);
+        await tester.pumpAndSettle();
+        expect(find.text('Hybrid NV control bridge'), findsOneWidget);
+        expect(find.text('T1 Chassis: Room-temp NV array'), findsOneWidget);
+
+        // Switch to Genealogy DAG and verify canonical Q2 label matches too.
         await tester.tap(find.text('Genealogy DAG'));
         await tester.pumpAndSettle();
         expect(find.byType(QuestionGenealogyView), findsOneWidget);
+        expect(find.text('Q2'), findsOneWidget);
       });
     });
   }

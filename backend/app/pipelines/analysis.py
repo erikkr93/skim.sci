@@ -9,6 +9,7 @@ from typing import Any
 from app.config import Settings
 from app.db import SkimRepository
 from app.fulltext.cascade import FullTextCascade
+from app.fulltext.verifier import verify_fulltext_metadata_match
 from app.gemini_client import GeminiClient
 from app.models import PaperQuestionAnswerOutput, PaperRelationOutput
 
@@ -140,6 +141,23 @@ def analyze_included_work(
 
     try:
         fulltext = cascade.fetch(work, repo)
+        has_fulltext_payload = bool(fulltext.text) or bool(fulltext.pdf_bytes)
+        if fulltext.source != "none" and has_fulltext_payload:
+            recorder = getattr(repo, "record_work_fulltext_match", None)
+            if callable(recorder):
+                try:
+                    match = verify_fulltext_metadata_match(
+                        work,
+                        text=fulltext.text,
+                        pdf_bytes=fulltext.pdf_bytes,
+                    )
+                    recorder(work_id, match)
+                except Exception:
+                    logger.warning(
+                        "Failed to record full-text metadata match for work %s",
+                        work_id,
+                        exc_info=True,
+                    )
 
         embedding = _parse_embedding(work.get("embedding"))
         if embedding is None:
@@ -181,7 +199,6 @@ def analyze_included_work(
             **analyze_kwargs,
         )
 
-        has_fulltext_payload = bool(fulltext.text) or bool(fulltext.pdf_bytes)
         analysis_depth = (
             "full_text" if fulltext.source != "none" and has_fulltext_payload else "abstract_only"
         )

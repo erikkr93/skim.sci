@@ -8,9 +8,13 @@ import 'package:intl/intl.dart';
 import '../models/skim_models.dart';
 import '../providers/skim_providers.dart';
 import '../theme/skim_theme.dart';
+import '../utils/area_pdf_report.dart';
+import '../utils/pareto_layout.dart';
+import '../utils/pdf_dossier_delivery.dart';
 import '../widgets/area_grounded_chat_pane.dart';
 import '../widgets/area_pareto_frontier_chart.dart';
 import '../widgets/frontier_horizon_sheet.dart';
+import '../widgets/pdf_export_options_dialog.dart';
 import '../widgets/question_genealogy_view.dart';
 import '../widgets/status_badges.dart';
 import '../widgets/synthesis_options_dialog.dart';
@@ -124,6 +128,8 @@ class QuestionsScreen extends ConsumerStatefulWidget {
 class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
     with SingleTickerProviderStateMixin {
   final TextEditingController _searchController = TextEditingController();
+  final ScrollController _listScrollController = ScrollController();
+  final Map<String, GlobalKey> _questionCardKeys = <String, GlobalKey>{};
   late final TabController _tabController =
       TabController(length: 2, vsync: this);
 
@@ -131,16 +137,24 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
   _FrontierFilter _selectedFilter = _FrontierFilter.activeFrontier;
   String _searchQuery = '';
   String? _focusedQuestionId;
+  int _focusEpoch = 0;
+  bool _allExpanded = false;
+  int _expandAllEpoch = 0;
   bool _isSynthesizing = false;
+  bool _isExportingPdf = false;
   String? _draftPrompt;
   int _draftRevision = 0;
 
   @override
   void dispose() {
     _tabController.dispose();
+    _listScrollController.dispose();
     _searchController.dispose();
     super.dispose();
   }
+
+  GlobalKey _keyForQuestion(String questionId) =>
+      _questionCardKeys.putIfAbsent(questionId, () => GlobalKey());
 
   ScientificArea _resolveCurrentArea() {
     final areas =
@@ -226,6 +240,158 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
     }
   }
 
+  Future<void> _exportPdfDossier() async {
+    if (_isExportingPdf) return;
+    final currentArea = _resolveCurrentArea();
+
+    final synthesisQuestions = ref
+            .read(synthesisQuestionsProvider(currentArea.id))
+            .valueOrNull ??
+        const <AreaSynthesisQuestion>[];
+    final synthesisAnswers = ref
+            .read(synthesisAnswersProvider(currentArea.id))
+            .valueOrNull ??
+        const <String, AreaSynthesisAnswer>{};
+    final includedPapers = ref
+            .read(includedPapersProvider(currentArea.id))
+            .valueOrNull ??
+        const <IncludedPaperItem>[];
+    final cachedQuestions =
+        ref.read(questionsProvider(currentArea.id)).valueOrNull;
+    final cachedExcluded =
+        ref.read(excludedPapersProvider(currentArea.id)).valueOrNull;
+    final cachedExtractionQs =
+        ref.read(extractionQuestionsProvider(currentArea.id)).valueOrNull;
+
+    final activeSynthCount = synthesisQuestions
+        .where((AreaSynthesisQuestion q) => q.isActive)
+        .length;
+    final activeFrontierCount = cachedQuestions
+        ?.where((ScientificQuestion q) => q.isActiveFrontier)
+        .length;
+
+    final opts = await PdfExportOptionsDialog.show(
+      context,
+      areaName: currentArea.name,
+      synthesisSectionCount: activeSynthCount,
+      activeQuestionCount: activeFrontierCount,
+      excludedBoundaryCount: cachedExcluded?.length,
+      extractionQuestionCount: cachedExtractionQs
+          ?.where((AreaExtractionQuestion q) => q.isActive)
+          .length,
+      paperCount: includedPapers.length,
+    );
+    if (opts == null || !mounted) return;
+
+    setState(() => _isExportingPdf = true);
+    try {
+      // Yield a frame so the dialog closes and the Exporting... spinner paints
+      // on Web before synchronous vector PDF layout begins.
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+
+      Future<T> safeRead<T>(Future<T> future, T fallback) async {
+        try {
+          return await future.timeout(const Duration(seconds: 15));
+        } catch (_) {
+          return fallback;
+        }
+      }
+
+      final synthQsFuture = opts.includeAreaDecomposition
+          ? safeRead(
+              ref.read(synthesisQuestionsProvider(currentArea.id).future),
+              synthesisQuestions,
+            )
+          : Future<List<AreaSynthesisQuestion>>.value(
+              const <AreaSynthesisQuestion>[],
+            );
+      final synthAnsFuture = opts.includeAreaDecomposition
+          ? safeRead(
+              ref.read(synthesisAnswersProvider(currentArea.id).future),
+              synthesisAnswers,
+            )
+          : Future<Map<String, AreaSynthesisAnswer>>.value(
+              const <String, AreaSynthesisAnswer>{},
+            );
+      final frontierFuture = opts.includeParetoAndFrontier ||
+              opts.includeGenealogyAndBoundaries
+          ? safeRead(
+              ref.read(questionsProvider(currentArea.id).future),
+              const <ScientificQuestion>[],
+            )
+          : Future<List<ScientificQuestion>>.value(
+              const <ScientificQuestion>[],
+            );
+      final excludedFuture = opts.includeGenealogyAndBoundaries
+          ? safeRead(
+              ref.read(excludedPapersProvider(currentArea.id).future),
+              const <AreaCandidate>[],
+            )
+          : Future<List<AreaCandidate>>.value(const <AreaCandidate>[]);
+      final extractionQsFuture = opts.includeExtractionMatrix
+          ? safeRead(
+              ref.read(extractionQuestionsProvider(currentArea.id).future),
+              const <AreaExtractionQuestion>[],
+            )
+          : Future<List<AreaExtractionQuestion>>.value(
+              const <AreaExtractionQuestion>[],
+            );
+      final extractionAnsFuture = opts.includeExtractionMatrix
+          ? safeRead(
+              ref.read(paperQuestionAnswersProvider(currentArea.id).future),
+              const <PaperQuestionAnswer>[],
+            )
+          : Future<List<PaperQuestionAnswer>>.value(
+              const <PaperQuestionAnswer>[],
+            );
+
+      final results = await Future.wait<Object>(<Future<Object>>[
+        synthQsFuture,
+        synthAnsFuture,
+        frontierFuture,
+        excludedFuture,
+        extractionQsFuture,
+        extractionAnsFuture,
+      ]);
+      final resolvedSynthQuestions = results[0] as List<AreaSynthesisQuestion>;
+      final resolvedSynthAnswers =
+          results[1] as Map<String, AreaSynthesisAnswer>;
+      final frontierQuestions = results[2] as List<ScientificQuestion>;
+      final excludedBoundaries = results[3] as List<AreaCandidate>;
+      final extractionQuestions = results[4] as List<AreaExtractionQuestion>;
+      final paperQuestionAnswers = results[5] as List<PaperQuestionAnswer>;
+
+      final pdfBytes = await buildAreaPdfReport(
+        area: currentArea,
+        options: opts,
+        synthesisQuestions: resolvedSynthQuestions,
+        synthesisAnswers: resolvedSynthAnswers,
+        frontierQuestions: frontierQuestions,
+        includedPapers: includedPapers,
+        excludedBoundaries: excludedBoundaries,
+        extractionQuestions: extractionQuestions,
+        paperQuestionAnswers: paperQuestionAnswers,
+      );
+      final filename = buildAreaDossierFilename(currentArea.name);
+
+      final statusMsg = await deliverPdfDossier(
+        bytes: pdfBytes,
+        filename: filename,
+        action: opts.action,
+        pageFormat: opts.pageFormat.pdfPageFormat,
+      );
+      if (mounted && statusMsg.isNotEmpty) {
+        _showSnack(statusMsg);
+      }
+    } catch (e) {
+      _showSnack('Could not export PDF dossier: $e');
+    } finally {
+      if (mounted) {
+        setState(() => _isExportingPdf = false);
+      }
+    }
+  }
+
   Future<void> _openHorizonSheet(
     ScientificArea currentArea,
     List<ScientificQuestion> allQuestions,
@@ -281,22 +447,57 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
     );
   }
 
+  void _scrollToQuestion(String questionId, int attempt) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final targetContext = _questionCardKeys[questionId]?.currentContext;
+      if (targetContext != null) {
+        Scrollable.ensureVisible(
+          targetContext,
+          duration: const Duration(milliseconds: 320),
+          curve: Curves.easeOutCubic,
+          alignment: 0.08,
+        );
+        return;
+      }
+      if (attempt < 3) {
+        _scrollToQuestion(questionId, attempt + 1);
+      }
+    });
+  }
+
   void _inspectQuestionInList(ScientificQuestion question) {
+    final isWide = MediaQuery.sizeOf(context).width >= 960;
+    final lowerQuery = _searchQuery.trim().toLowerCase();
+    final clearSearch =
+        lowerQuery.isNotEmpty && !_matchesSearch(question, lowerQuery);
+    if (clearSearch) {
+      _searchController.clear();
+    }
     setState(() {
       _viewMode = _FrontierViewMode.list;
       _focusedQuestionId = question.id;
+      _focusEpoch += 1;
       if (!_selectedFilter.matches(question.status)) {
         _selectedFilter = question.isActiveFrontier
             ? _FrontierFilter.activeFrontier
             : _FrontierFilter.all;
       }
+      if (clearSearch) {
+        _searchQuery = '';
+      }
     });
+    if (!isWide && _tabController.index != 0) {
+      _tabController.animateTo(0);
+    }
+    _scrollToQuestion(question.id, 0);
   }
 
   Future<void> _saveBridgeQuestion({
     required ScientificQuestion parentA,
     required ScientificQuestion parentB,
     required String questionText,
+    String? shortTitle,
     required String t1Chassis,
     required String t2Intrusion,
     required String droppedLeap,
@@ -314,6 +515,7 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
         await ref.read(skimRepositoryProvider).createBridgeOrPromotedQuestion(
               areaId: widget.area.id,
               questionText: questionText,
+              shortTitle: shortTitle,
               rationale: rationale ??
                   'Bridged from "${parentA.questionText}" and "${parentB.questionText}".',
               archetype: QuestionArchetype.paretoBridge,
@@ -333,7 +535,10 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
             );
     ref.invalidate(questionsProvider(widget.area.id));
     if (mounted) {
-      setState(() => _focusedQuestionId = created.id);
+      setState(() {
+        _focusedQuestionId = created.id;
+        _focusEpoch += 1;
+      });
       _showSnack('Created T1 × T2 Pareto bridge question.');
     }
   }
@@ -388,6 +593,96 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
       );
     } catch (e) {
       _showSnack('Could not update pin state: $e');
+    }
+  }
+
+  Future<void> _editTitle(ScientificQuestion question) async {
+    final shortController =
+        TextEditingController(text: question.shortTitle ?? '');
+    final questionController =
+        TextEditingController(text: question.questionText);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext ctx) => AlertDialog(
+        title: const Text('Edit Question Title'),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 500),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                TextField(
+                  key: const ValueKey<String>('edit_short_title_input'),
+                  controller: shortController,
+                  autofocus: true,
+                  decoration: InputDecoration(
+                    labelText: 'Short title (optional)',
+                    hintText: deriveBriefQuestionTitle(question.questionText),
+                    helperText:
+                        'Leave blank to auto-derive a brief scannable title.',
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  key: const ValueKey<String>('edit_full_question_input'),
+                  controller: questionController,
+                  minLines: 2,
+                  maxLines: 5,
+                  decoration: const InputDecoration(
+                    labelText: 'Full question text',
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          if (question.shortTitle != null &&
+              question.shortTitle!.trim().isNotEmpty)
+            TextButton(
+              onPressed: () {
+                shortController.clear();
+                Navigator.of(ctx).pop(true);
+              },
+              child: const Text('Reset short title'),
+            ),
+          FilledButton(
+            key: const ValueKey<String>('edit_title_save_button'),
+            onPressed: () {
+              if (questionController.text.trim().isEmpty) return;
+              Navigator.of(ctx).pop(true);
+            },
+            child: const Text('Save title'),
+          ),
+        ],
+      ),
+    );
+    final nextShort = shortController.text.trim();
+    final nextFull = questionController.text.trim();
+    shortController.dispose();
+    questionController.dispose();
+    if (confirmed != true || nextFull.isEmpty || !mounted) return;
+    try {
+      await ref.read(skimRepositoryProvider).updateQuestionShortTitle(
+            questionId: question.id,
+            areaId: widget.area.id,
+            shortTitle: nextShort.isEmpty ? null : nextShort,
+            questionText:
+                nextFull != question.questionText.trim() ? nextFull : null,
+          );
+      ref.invalidate(questionsProvider(widget.area.id));
+      _showSnack(
+        nextShort.isEmpty
+            ? 'Updated question (auto-derived short title).'
+            : 'Saved short title.',
+      );
+    } catch (e) {
+      _showSnack('Could not update question title: $e');
     }
   }
 
@@ -511,7 +806,9 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
     ScientificQuestion parent,
     Map<String, IncludedPaperItem> paperById,
   ) async {
+    final s1 = TextEditingController();
     final c1 = TextEditingController();
+    final s2 = TextEditingController();
     final c2 = TextEditingController();
     final evWorks = <String>{for (final e in parent.evidence) e.workId}.toList();
     final assignment = <String, int>{
@@ -539,6 +836,14 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
                     ),
                     const SizedBox(height: 12),
                     TextField(
+                      controller: s1,
+                      decoration: const InputDecoration(
+                        labelText: 'Child 1 short title (optional)',
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    TextField(
                       controller: c1,
                       minLines: 2,
                       maxLines: 3,
@@ -546,7 +851,15 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
                         labelText: 'Child question 1',
                       ),
                     ),
-                    const SizedBox(height: 10),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: s2,
+                      decoration: const InputDecoration(
+                        labelText: 'Child 2 short title (optional)',
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
                     TextField(
                       controller: c2,
                       minLines: 2,
@@ -620,9 +933,13 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
         },
       ),
     );
+    final short1 = s1.text.trim();
     final t1 = c1.text.trim();
+    final short2 = s2.text.trim();
     final t2 = c2.text.trim();
+    s1.dispose();
     c1.dispose();
+    s2.dispose();
     c2.dispose();
     if (confirmed != true || t1.isEmpty || t2.isEmpty || !mounted) return;
 
@@ -645,6 +962,10 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
                 if ((assignment[wid] ?? 0) == 1) wid,
             ],
           ),
+        ],
+        childShortTitles: <String?>[
+          short1.isEmpty ? null : short1,
+          short2.isEmpty ? null : short2,
         ],
       );
       ref.invalidate(questionsProvider(widget.area.id));
@@ -670,6 +991,8 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
     }
 
     final selectedIds = <String>{};
+    final shortTitleController =
+        TextEditingController(text: survivor.shortTitle ?? '');
     final textController = TextEditingController(text: survivor.questionText);
 
     final confirmed = await showDialog<bool>(
@@ -690,6 +1013,14 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: <Widget>[
+                    TextField(
+                      controller: shortTitleController,
+                      decoration: const InputDecoration(
+                        labelText: 'Survivor short title (optional)',
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
                     TextField(
                       controller: textController,
                       minLines: 2,
@@ -763,7 +1094,9 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
         },
       ),
     );
+    final mergedShort = shortTitleController.text.trim();
     final mergedText = textController.text.trim();
+    shortTitleController.dispose();
     textController.dispose();
     if (confirmed != true || selectedIds.isEmpty || !mounted) return;
 
@@ -773,6 +1106,7 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
             survivorId: survivor.id,
             absorbedIds: selectedIds.toList(),
             mergedText: mergedText.isEmpty ? null : mergedText,
+            mergedShortTitle: mergedShort.isEmpty ? null : mergedShort,
           );
       ref.invalidate(questionsProvider(widget.area.id));
       _showSnack(
@@ -784,6 +1118,7 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
   }
 
   Future<void> _promoteAssistantMessage(AreaChatMessage message) async {
+    final shortTitleController = TextEditingController();
     final questionController = TextEditingController(
       text: _derivePromotedQuestionTitle(message.content),
     );
@@ -812,6 +1147,15 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: <Widget>[
+                    TextField(
+                      controller: shortTitleController,
+                      decoration: const InputDecoration(
+                        labelText: 'Short title (optional)',
+                        hintText: 'Concise scannable label for map & card header',
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
                     TextField(
                       controller: questionController,
                       minLines: 2,
@@ -982,10 +1326,12 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
       ),
     );
 
+    final shortTitle = shortTitleController.text.trim();
     final qText = questionController.text.trim();
     final rationale = rationaleController.text.trim();
     final unlock = unlockController.text.trim();
     final wedge = wedgeController.text.trim();
+    shortTitleController.dispose();
     questionController.dispose();
     rationaleController.dispose();
     unlockController.dispose();
@@ -997,6 +1343,7 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
           await ref.read(skimRepositoryProvider).createBridgeOrPromotedQuestion(
                 areaId: widget.area.id,
                 questionText: qText,
+                shortTitle: shortTitle.isEmpty ? null : shortTitle,
                 rationale: rationale.isEmpty ? null : rationale,
                 archetype: archetype,
                 tierProfile: tierProfile,
@@ -1011,6 +1358,7 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
       if (mounted) {
         setState(() {
           _focusedQuestionId = created.id;
+          _focusEpoch += 1;
           _selectedFilter = _FrontierFilter.activeFrontier;
           _viewMode = _FrontierViewMode.list;
         });
@@ -1023,8 +1371,19 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
 
   bool _matchesSearch(ScientificQuestion question, String lowerQuery) {
     if (lowerQuery.isEmpty) return true;
+    if (question.displayTitle.toLowerCase().contains(lowerQuery)) return true;
+    if (question.shortTitle?.toLowerCase().contains(lowerQuery) ?? false) {
+      return true;
+    }
     if (question.questionText.toLowerCase().contains(lowerQuery)) return true;
     if (question.rationale?.toLowerCase().contains(lowerQuery) ?? false) {
+      return true;
+    }
+    if (question.impactRationale?.toLowerCase().contains(lowerQuery) ?? false) {
+      return true;
+    }
+    if (question.feasibilityRationale?.toLowerCase().contains(lowerQuery) ??
+        false) {
       return true;
     }
     if (question.unlockSummary?.toLowerCase().contains(lowerQuery) ?? false) {
@@ -1153,6 +1512,29 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
                     runSpacing: 6,
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: <Widget>[
+                      OutlinedButton.icon(
+                        key: const ValueKey<String>(
+                          'frontier_export_pdf_button',
+                        ),
+                        onPressed: _isExportingPdf ? null : _exportPdfDossier,
+                        icon: _isExportingPdf
+                            ? const SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(
+                                Icons.picture_as_pdf_outlined,
+                                size: 17,
+                              ),
+                        label: Text(
+                          _isExportingPdf
+                              ? 'Exporting...'
+                              : 'Export PDF Dossier',
+                        ),
+                      ),
                       FilledButton.tonalIcon(
                         onPressed: isSynthBusy ? null : _runFrontierSynthesis,
                         icon: isSynthBusy
@@ -1301,14 +1683,25 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
               ),
             ),
             data: (List<ScientificQuestion> loadedQuestions) {
-              final gaugeMax = _resolveGaugeMax(loadedQuestions);
+              final flaggedQuestions =
+                  ScientificQuestion.computeParetoHullFlags(loadedQuestions);
+              final canonicalLabels =
+                  assignCanonicalQuestionLabels(flaggedQuestions);
+              final frontierEvaluation =
+                  evaluateParetoFrontier(flaggedQuestions);
+              final orderedQuestions = <ScientificQuestion>[
+                ...canonicalLabels.sortedActive,
+                ...canonicalLabels.sortedHistorical,
+              ];
+              final gaugeMax = _resolveGaugeMax(orderedQuestions);
               final questionById = <String, ScientificQuestion>{
-                for (final q in loadedQuestions) q.id: q,
+                for (final q in orderedQuestions) q.id: q,
               };
 
               if (_viewMode == _FrontierViewMode.pareto) {
                 return AreaParetoFrontierChart(
-                  questions: loadedQuestions,
+                  questions: flaggedQuestions,
+                  labels: canonicalLabels,
                   gaugeMax: gaugeMax,
                   isSynthBusy: isSynthBusy,
                   onRunSynthesis: _runFrontierSynthesis,
@@ -1322,7 +1715,8 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
 
               if (_viewMode == _FrontierViewMode.genealogy) {
                 return QuestionGenealogyView(
-                  questions: loadedQuestions,
+                  questions: orderedQuestions,
+                  labels: canonicalLabels,
                   onInspectQuestion: _inspectQuestionInList,
                   onAskInChat: _askInChat,
                 );
@@ -1330,8 +1724,8 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
 
               final lowerQuery = _searchQuery.trim().toLowerCase();
               final searchMatched = lowerQuery.isEmpty
-                  ? loadedQuestions
-                  : loadedQuestions
+                  ? orderedQuestions
+                  : orderedQuestions
                       .where(
                         (ScientificQuestion q) => _matchesSearch(q, lowerQuery),
                       )
@@ -1362,176 +1756,221 @@ class _QuestionsScreenState extends ConsumerState<QuestionsScreen>
                   await ref.read(questionsProvider(widget.area.id).future);
                 },
                 child: SelectionArea(
-                  child: ListView(
+                  child: SingleChildScrollView(
+                    controller: _listScrollController,
+                    physics: const AlwaysScrollableScrollPhysics(),
                     padding: const EdgeInsets.all(16),
-                    children: <Widget>[
-                      TextField(
-                        controller: _searchController,
-                        onChanged: (String value) {
-                          setState(() => _searchQuery = value);
-                        },
-                        decoration: InputDecoration(
-                          hintText:
-                              'Filter questions, unlock summaries, wedges, notes, or evidence...',
-                          isDense: true,
-                          prefixIcon: Icon(
-                            Icons.search_rounded,
-                            size: 19,
-                            color: skimColors.subtleText,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        TextField(
+                          controller: _searchController,
+                          onChanged: (String value) {
+                            setState(() => _searchQuery = value);
+                          },
+                          decoration: InputDecoration(
+                            hintText:
+                                'Filter questions, unlock summaries, wedges, notes, or evidence...',
+                            isDense: true,
+                            prefixIcon: Icon(
+                              Icons.search_rounded,
+                              size: 19,
+                              color: skimColors.subtleText,
+                            ),
+                            suffixIcon: _searchQuery.isNotEmpty
+                                ? IconButton(
+                                    tooltip: 'Clear search',
+                                    onPressed: () {
+                                      _searchController.clear();
+                                      setState(() => _searchQuery = '');
+                                    },
+                                    icon: const Icon(Icons.close, size: 17),
+                                  )
+                                : null,
                           ),
-                          suffixIcon: _searchQuery.isNotEmpty
-                              ? IconButton(
-                                  tooltip: 'Clear search',
-                                  onPressed: () {
-                                    _searchController.clear();
-                                    setState(() => _searchQuery = '');
-                                  },
-                                  icon: const Icon(Icons.close, size: 17),
-                                )
-                              : null,
                         ),
-                      ),
-                      const SizedBox(height: 12),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: <Widget>[
-                          for (final filter in _FrontierFilter.values)
-                            FilterChip(
-                              selected: _selectedFilter == filter,
-                              onSelected: (bool _) {
-                                setState(() => _selectedFilter = filter);
-                              },
-                              label: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: <Widget>[
-                                  Text(filter.label),
-                                  const SizedBox(width: 6),
-                                  _ChipCountPill(
-                                    count: filterCounts[filter] ?? 0,
-                                    selected: _selectedFilter == filter,
-                                  ),
-                                ],
-                              ),
-                            ),
-                          if (hasActiveFilter)
-                            TextButton.icon(
-                              onPressed: _resetFilters,
-                              icon: const Icon(
-                                Icons.filter_alt_off_outlined,
-                                size: 16,
-                              ),
-                              label: const Text('Reset'),
-                            ),
-                        ],
-                      ),
-                      const SizedBox(height: 16),
-                      if (filtered.isEmpty)
-                        Card(
-                          child: Padding(
-                            padding: const EdgeInsets.all(28),
-                            child: Center(
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: <Widget>[
-                                  Icon(
-                                    Icons.psychology_alt_outlined,
-                                    size: 46,
-                                    color: scheme.primary,
-                                  ),
-                                  const SizedBox(height: 12),
-                                  Text(
-                                    loadedQuestions.isEmpty
-                                        ? (isFrontierSynthRunning
-                                            ? 'Synthesizing frontier questions…'
-                                            : 'No frontier questions synthesized yet')
-                                        : 'No questions match your filters',
-                                    style: theme.textTheme.titleMedium,
-                                    textAlign: TextAlign.center,
-                                  ),
-                                  const SizedBox(height: 6),
-                                  Text(
-                                    loadedQuestions.isEmpty
-                                        ? (isFrontierSynthRunning
-                                            ? 'Analyzing your Core Anchors (Tier 1) and Peripheral / Partial (Tier 2) papers. New frontier questions will appear here automatically.'
-                                            : 'Frontier questions are synthesized on demand from your Core Anchors (Tier 1 · Defining) and Peripheral / Partial (Tier 2 · Bridging) papers using your selected reasoning model.')
-                                        : 'Try clearing the search query or selecting a different status filter.',
-                                    style:
-                                        theme.textTheme.bodySmall?.copyWith(
-                                      color: isFrontierSynthRunning &&
-                                              loadedQuestions.isEmpty
-                                          ? scheme.primary
-                                          : skimColors.subtleText,
-                                    ),
-                                    textAlign: TextAlign.center,
-                                  ),
-                                  if (loadedQuestions.isEmpty) ...<Widget>[
-                                    const SizedBox(height: 16),
-                                    FilledButton.icon(
-                                      onPressed: isSynthBusy
-                                          ? null
-                                          : _runFrontierSynthesis,
-                                      icon: isSynthBusy
-                                          ? const SizedBox(
-                                              width: 14,
-                                              height: 14,
-                                              child:
-                                                  CircularProgressIndicator(
-                                                strokeWidth: 2,
-                                              ),
-                                            )
-                                          : const Icon(
-                                              Icons.auto_awesome_outlined,
-                                              size: 18,
-                                            ),
-                                      label: Text(
-                                        isFrontierSynthRunning
-                                            ? 'Synthesizing...'
-                                            : (_isSynthesizing
-                                                ? 'Triggering...'
-                                                : 'Synthesize frontier'),
-                                      ),
-                                    ),
-                                  ] else if (hasActiveFilter) ...<Widget>[
-                                    const SizedBox(height: 14),
-                                    FilledButton.tonalIcon(
-                                      onPressed: _resetFilters,
-                                      icon: const Icon(
-                                        Icons.filter_alt_off_outlined,
-                                        size: 18,
-                                      ),
-                                      label: const Text('Reset filters'),
+                        const SizedBox(height: 12),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: <Widget>[
+                            for (final filter in _FrontierFilter.values)
+                              FilterChip(
+                                selected: _selectedFilter == filter,
+                                onSelected: (bool _) {
+                                  setState(() => _selectedFilter = filter);
+                                },
+                                label: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Text(filter.label),
+                                    const SizedBox(width: 6),
+                                    _ChipCountPill(
+                                      count: filterCounts[filter] ?? 0,
+                                      selected: _selectedFilter == filter,
                                     ),
                                   ],
-                                ],
+                                ),
+                              ),
+                            if (filtered.isNotEmpty)
+                              TextButton.icon(
+                                key: const ValueKey<String>(
+                                  'frontier_expand_collapse_all_button',
+                                ),
+                                onPressed: () {
+                                  setState(() {
+                                    _allExpanded = !_allExpanded;
+                                    _expandAllEpoch += 1;
+                                  });
+                                },
+                                icon: Icon(
+                                  _allExpanded
+                                      ? Icons.unfold_less_rounded
+                                      : Icons.unfold_more_rounded,
+                                  size: 16,
+                                ),
+                                label: Text(
+                                  _allExpanded ? 'Collapse all' : 'Expand all',
+                                ),
+                              ),
+                            if (hasActiveFilter)
+                              TextButton.icon(
+                                onPressed: _resetFilters,
+                                icon: const Icon(
+                                  Icons.filter_alt_off_outlined,
+                                  size: 16,
+                                ),
+                                label: const Text('Reset'),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 16),
+                        if (filtered.isEmpty)
+                          Card(
+                            child: Padding(
+                              padding: const EdgeInsets.all(28),
+                              child: Center(
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Icon(
+                                      Icons.psychology_alt_outlined,
+                                      size: 46,
+                                      color: scheme.primary,
+                                    ),
+                                    const SizedBox(height: 12),
+                                    Text(
+                                      loadedQuestions.isEmpty
+                                          ? (isFrontierSynthRunning
+                                              ? 'Synthesizing frontier questions…'
+                                              : 'No frontier questions synthesized yet')
+                                          : 'No questions match your filters',
+                                      style: theme.textTheme.titleMedium,
+                                      textAlign: TextAlign.center,
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Text(
+                                      loadedQuestions.isEmpty
+                                          ? (isFrontierSynthRunning
+                                              ? 'Analyzing your Core Anchors (Tier 1) and Peripheral / Partial (Tier 2) papers. New frontier questions will appear here automatically.'
+                                              : 'Frontier questions are synthesized on demand from your Core Anchors (Tier 1 · Defining) and Peripheral / Partial (Tier 2 · Bridging) papers using your selected reasoning model.')
+                                          : 'Try clearing the search query or selecting a different status filter.',
+                                      style:
+                                          theme.textTheme.bodySmall?.copyWith(
+                                        color: isFrontierSynthRunning &&
+                                                loadedQuestions.isEmpty
+                                            ? scheme.primary
+                                            : skimColors.subtleText,
+                                      ),
+                                      textAlign: TextAlign.center,
+                                    ),
+                                    if (loadedQuestions.isEmpty) ...<Widget>[
+                                      const SizedBox(height: 16),
+                                      FilledButton.icon(
+                                        onPressed: isSynthBusy
+                                            ? null
+                                            : _runFrontierSynthesis,
+                                        icon: isSynthBusy
+                                            ? const SizedBox(
+                                                width: 14,
+                                                height: 14,
+                                                child:
+                                                    CircularProgressIndicator(
+                                                  strokeWidth: 2,
+                                                ),
+                                              )
+                                            : const Icon(
+                                                Icons.auto_awesome_outlined,
+                                                size: 18,
+                                              ),
+                                        label: Text(
+                                          isFrontierSynthRunning
+                                              ? 'Synthesizing...'
+                                              : (_isSynthesizing
+                                                  ? 'Triggering...'
+                                                  : 'Synthesize frontier'),
+                                        ),
+                                      ),
+                                    ] else if (hasActiveFilter) ...<Widget>[
+                                      const SizedBox(height: 14),
+                                      FilledButton.tonalIcon(
+                                        onPressed: _resetFilters,
+                                        icon: const Icon(
+                                          Icons.filter_alt_off_outlined,
+                                          size: 18,
+                                        ),
+                                        label: const Text('Reset filters'),
+                                      ),
+                                    ],
+                                  ],
+                                ),
                               ),
                             ),
-                          ),
-                        )
-                      else
-                        for (final question in filtered) ...<Widget>[
-                          _QuestionCard(
-                            key: ValueKey<String>('question_card_${question.id}'),
-                            question: question,
-                            gaugeMax: gaugeMax,
-                            isFocused: _focusedQuestionId == question.id,
-                            paperById: paperById,
-                            questionById: questionById,
-                            onAskInChat: () => _askInChat(question),
-                            onTapPaper: _openPaper,
-                            onTogglePin: () => _togglePin(question),
-                            onEditNote: () => _editNote(question),
-                            onAdjustScores: () => _adjustScores(question),
-                            onSplit: () => _splitQuestion(question, paperById),
-                            onMerge: () =>
-                                _mergeQuestion(question, loadedQuestions),
-                            onDismiss: () => _dismissQuestion(question),
-                            onJumpToQuestion: _inspectQuestionInList,
-                          ),
-                          const SizedBox(height: 12),
-                        ],
-                    ],
+                          )
+                        else
+                          for (final question in filtered) ...<Widget>[
+                            KeyedSubtree(
+                              key: _keyForQuestion(question.id),
+                              child: _QuestionCard(
+                                key: ValueKey<String>(
+                                  'question_card_${question.id}',
+                                ),
+                                question: question,
+                                canonicalLabel:
+                                    canonicalLabels.labelFor(question.id),
+                                labelForQuestion: canonicalLabels.labelFor,
+                                isParetoStrict: frontierEvaluation
+                                    .strictNonDominatedIds
+                                    .contains(question.id),
+                                isParetoWeak: frontierEvaluation
+                                    .weakFrontierIds
+                                    .contains(question.id),
+                                gaugeMax: gaugeMax,
+                                isFocused: _focusedQuestionId == question.id,
+                                focusEpoch: _focusEpoch,
+                                allExpanded: _allExpanded,
+                                expandAllEpoch: _expandAllEpoch,
+                                paperById: paperById,
+                                questionById: questionById,
+                                onAskInChat: () => _askInChat(question),
+                                onTapPaper: _openPaper,
+                                onTogglePin: () => _togglePin(question),
+                                onEditTitle: () => _editTitle(question),
+                                onEditNote: () => _editNote(question),
+                                onAdjustScores: () => _adjustScores(question),
+                                onSplit: () =>
+                                    _splitQuestion(question, paperById),
+                                onMerge: () =>
+                                    _mergeQuestion(question, orderedQuestions),
+                                onDismiss: () => _dismissQuestion(question),
+                                onJumpToQuestion: _inspectQuestionInList,
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                          ],
+                      ],
+                    ),
                   ),
                 ),
               );
@@ -1820,17 +2259,25 @@ class _MomentumGauge extends StatelessWidget {
   }
 }
 
-class _QuestionCard extends StatelessWidget {
+class _QuestionCard extends StatefulWidget {
   const _QuestionCard({
     super.key,
     required this.question,
+    required this.canonicalLabel,
+    required this.labelForQuestion,
+    required this.isParetoStrict,
+    required this.isParetoWeak,
     required this.gaugeMax,
     required this.isFocused,
+    required this.focusEpoch,
+    required this.allExpanded,
+    required this.expandAllEpoch,
     required this.paperById,
     required this.questionById,
     required this.onAskInChat,
     required this.onTapPaper,
     required this.onTogglePin,
+    required this.onEditTitle,
     required this.onEditNote,
     required this.onAdjustScores,
     required this.onSplit,
@@ -1840,13 +2287,21 @@ class _QuestionCard extends StatelessWidget {
   });
 
   final ScientificQuestion question;
+  final String canonicalLabel;
+  final String Function(String id) labelForQuestion;
+  final bool isParetoStrict;
+  final bool isParetoWeak;
   final double gaugeMax;
   final bool isFocused;
+  final int focusEpoch;
+  final bool allExpanded;
+  final int expandAllEpoch;
   final Map<String, IncludedPaperItem> paperById;
   final Map<String, ScientificQuestion> questionById;
   final VoidCallback onAskInChat;
   final ValueChanged<String> onTapPaper;
   final VoidCallback onTogglePin;
+  final VoidCallback onEditTitle;
   final VoidCallback onEditNote;
   final VoidCallback onAdjustScores;
   final VoidCallback onSplit;
@@ -1854,9 +2309,56 @@ class _QuestionCard extends StatelessWidget {
   final VoidCallback onDismiss;
   final ValueChanged<ScientificQuestion> onJumpToQuestion;
 
+  @override
+  State<_QuestionCard> createState() => _QuestionCardState();
+}
+
+class _QuestionCardState extends State<_QuestionCard> {
+  late final ExpansibleController _expansionController = ExpansibleController();
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.isFocused || widget.allExpanded) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _expansionController.expand();
+        }
+      });
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _QuestionCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.isFocused &&
+        (!oldWidget.isFocused || widget.focusEpoch != oldWidget.focusEpoch)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _expansionController.expand();
+        }
+      });
+    } else if (widget.expandAllEpoch != oldWidget.expandAllEpoch) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (widget.allExpanded) {
+          _expansionController.expand();
+        } else {
+          _expansionController.collapse();
+        }
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _expansionController.dispose();
+    super.dispose();
+  }
+
   Future<void> _copyQuestion(BuildContext context) async {
-    final rationale = question.rationale?.trim();
-    final buffer = StringBuffer(question.questionText.trim());
+    final rationale = widget.question.rationale?.trim();
+    final buffer = StringBuffer(widget.question.questionText.trim());
     if (rationale != null && rationale.isNotEmpty) {
       buffer
         ..writeln()
@@ -1876,7 +2378,7 @@ class _QuestionCard extends StatelessWidget {
   }
 
   Color _statusAccent(ColorScheme scheme, SkimColors skimColors) {
-    return switch (question.status) {
+    return switch (widget.question.status) {
       QuestionStatus.open => skimColors.frontier,
       QuestionStatus.active => scheme.primary,
       QuestionStatus.partiallyAddressed => skimColors.defer,
@@ -1898,6 +2400,7 @@ class _QuestionCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final question = widget.question;
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final skimColors = SkimColors.of(context);
@@ -1912,19 +2415,24 @@ class _QuestionCard extends StatelessWidget {
     final sortedEvidence = sortRetrogradeEvidence(question.evidence);
     final hasLineage =
         question.parentEdges.isNotEmpty || question.childEdges.isNotEmpty;
+    final impactNote = question.impactRationale?.trim();
+    final feasibilityNote = question.feasibilityRationale?.trim();
+    final previewText = question.hasDistinctFullQuestion
+        ? question.questionText.trim()
+        : (question.rationale?.trim() ?? '');
 
     return Card(
       clipBehavior: Clip.antiAlias,
-      shape: (isFresh || isFocused || question.isPinned)
+      shape: (isFresh || widget.isFocused || question.isPinned)
           ? RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(14),
               side: BorderSide(
-                color: isFocused
+                color: widget.isFocused
                     ? scheme.primary
                     : (question.isPinned
                         ? skimColors.defer.withValues(alpha: 0.65)
                         : skimColors.include.withValues(alpha: 0.48)),
-                width: isFocused ? 1.6 : 1.2,
+                width: widget.isFocused ? 1.6 : 1.2,
               ),
             )
           : null,
@@ -1938,7 +2446,8 @@ class _QuestionCard extends StatelessWidget {
           ),
         ),
         child: ExpansionTile(
-          initiallyExpanded: isFocused,
+          controller: _expansionController,
+          initiallyExpanded: widget.isFocused || widget.allExpanded,
           tilePadding: const EdgeInsets.fromLTRB(16, 10, 14, 10),
           childrenPadding: const EdgeInsets.fromLTRB(16, 4, 16, 14),
           shape: const Border(),
@@ -1951,6 +2460,15 @@ class _QuestionCard extends StatelessWidget {
                 runSpacing: 6,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: <Widget>[
+                  StatusPill(
+                    label: widget.canonicalLabel,
+                    color: question.isActiveFrontier
+                        ? scheme.primary
+                        : skimColors.neutral,
+                    compact: true,
+                    emphasized: true,
+                    tabularFigures: true,
+                  ),
                   QuestionStatusBadge(status: question.status),
                   if (question.isPinned)
                     StatusPill(
@@ -1960,9 +2478,11 @@ class _QuestionCard extends StatelessWidget {
                       compact: true,
                       emphasized: true,
                     ),
-                  if (question.isParetoNonDominated)
+                  if (widget.isParetoStrict || widget.isParetoWeak)
                     StatusPill(
-                      label: 'Pareto Hull',
+                      label: widget.isParetoStrict
+                          ? 'Pareto Hull'
+                          : 'Pareto Frontier',
                       color: scheme.primary,
                       icon: Icons.polyline_rounded,
                       compact: true,
@@ -1985,6 +2505,9 @@ class _QuestionCard extends StatelessWidget {
                       color: scheme.secondary,
                       compact: true,
                       tabularFigures: true,
+                      tooltip: (impactNote != null && impactNote.isNotEmpty)
+                          ? 'Impact rationale: $impactNote'
+                          : null,
                     ),
                   if (question.feasibilityScore != null)
                     StatusPill(
@@ -1993,10 +2516,14 @@ class _QuestionCard extends StatelessWidget {
                       color: skimColors.include,
                       compact: true,
                       tabularFigures: true,
+                      tooltip:
+                          (feasibilityNote != null && feasibilityNote.isNotEmpty)
+                              ? 'Feasibility rationale: $feasibilityNote'
+                              : null,
                     ),
                   _MomentumGauge(
                     score: question.momentumScore,
-                    maxScore: gaugeMax,
+                    maxScore: widget.gaugeMax,
                   ),
                   if (isFresh)
                     StatusPill(
@@ -2024,73 +2551,126 @@ class _QuestionCard extends StatelessWidget {
               ),
               const SizedBox(height: 8),
               Text(
-                question.questionText,
-                style: theme.textTheme.titleMedium?.copyWith(height: 1.32),
+                question.displayTitle,
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w700,
+                  height: 1.32,
+                ),
               ),
             ],
           ),
-          subtitle: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              if (question.rationale != null &&
-                  question.rationale!.trim().isNotEmpty) ...<Widget>[
-                const SizedBox(height: 6),
-                Text(
+          subtitle: previewText.isNotEmpty
+              ? Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    previewText,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: skimColors.subtleText,
+                      height: 1.38,
+                    ),
+                  ),
+                )
+              : null,
+          children: <Widget>[
+            Divider(color: skimColors.border),
+            if (question.hasDistinctFullQuestion) ...<Widget>[
+              const SizedBox(height: 8),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  question.questionText,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    fontWeight: FontWeight.w500,
+                    height: 1.4,
+                  ),
+                ),
+              ),
+            ],
+            if (question.rationale != null &&
+                question.rationale!.trim().isNotEmpty) ...<Widget>[
+              const SizedBox(height: 8),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
                   question.rationale!,
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: skimColors.subtleText,
                     height: 1.42,
                   ),
                 ),
-              ],
-              if (question.unlockSummary != null &&
-                  question.unlockSummary!.trim().isNotEmpty) ...<Widget>[
-                const SizedBox(height: 8),
-                _StructuredCallout(
-                  label: 'WHY NOW / UNLOCKS',
-                  text: question.unlockSummary!.trim(),
-                  color: scheme.primary,
-                  icon: Icons.rocket_launch_outlined,
-                ),
-              ],
-              if (question.firstWedge != null &&
-                  question.firstWedge!.trim().isNotEmpty) ...<Widget>[
-                const SizedBox(height: 6),
-                _StructuredCallout(
-                  label: 'FIRST WEDGE',
-                  text: question.firstWedge!.trim(),
-                  color: skimColors.include,
-                  icon: Icons.science_outlined,
-                ),
-              ],
-              if (question.bridgeRecipe != null &&
-                  question.bridgeRecipe!.isNotEmpty) ...<Widget>[
-                const SizedBox(height: 6),
-                _BridgeRecipeCallout(recipe: question.bridgeRecipe!),
-              ],
-              if (question.researcherNote != null &&
-                  question.researcherNote!.trim().isNotEmpty) ...<Widget>[
-                const SizedBox(height: 6),
-                _StructuredCallout(
-                  label: 'RESEARCHER NOTE',
-                  text: question.researcherNote!.trim(),
-                  color: skimColors.defer,
-                  icon: Icons.sticky_note_2_outlined,
-                ),
-              ],
-              if (question.status == QuestionStatus.dismissed &&
-                  question.boundaryReason != null &&
-                  question.boundaryReason!.trim().isNotEmpty) ...<Widget>[
-                const SizedBox(height: 6),
-                _StructuredCallout(
-                  label: 'NEGATIVE BOUNDARY REASON',
-                  text: question.boundaryReason!.trim(),
-                  color: skimColors.exclude,
-                  icon: Icons.block_rounded,
-                ),
-              ],
+              ),
+            ],
+            if (impactNote != null && impactNote.isNotEmpty) ...<Widget>[
               const SizedBox(height: 8),
-              Wrap(
+              _StructuredCallout(
+                label: 'IMPACT RATIONALE',
+                text: impactNote,
+                color: scheme.secondary,
+                icon: Icons.trending_up_rounded,
+              ),
+            ],
+            if (feasibilityNote != null &&
+                feasibilityNote.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 6),
+              _StructuredCallout(
+                label: 'FEASIBILITY RATIONALE',
+                text: feasibilityNote,
+                color: skimColors.include,
+                icon: Icons.check_circle_outline_rounded,
+              ),
+            ],
+            if (question.unlockSummary != null &&
+                question.unlockSummary!.trim().isNotEmpty) ...<Widget>[
+              const SizedBox(height: 8),
+              _StructuredCallout(
+                label: 'WHY NOW / UNLOCKS',
+                text: question.unlockSummary!.trim(),
+                color: scheme.primary,
+                icon: Icons.rocket_launch_outlined,
+              ),
+            ],
+            if (question.firstWedge != null &&
+                question.firstWedge!.trim().isNotEmpty) ...<Widget>[
+              const SizedBox(height: 6),
+              _StructuredCallout(
+                label: 'FIRST WEDGE',
+                text: question.firstWedge!.trim(),
+                color: skimColors.include,
+                icon: Icons.science_outlined,
+              ),
+            ],
+            if (question.bridgeRecipe != null &&
+                question.bridgeRecipe!.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 6),
+              _BridgeRecipeCallout(recipe: question.bridgeRecipe!),
+            ],
+            if (question.researcherNote != null &&
+                question.researcherNote!.trim().isNotEmpty) ...<Widget>[
+              const SizedBox(height: 6),
+              _StructuredCallout(
+                label: 'RESEARCHER NOTE',
+                text: question.researcherNote!.trim(),
+                color: skimColors.defer,
+                icon: Icons.sticky_note_2_outlined,
+              ),
+            ],
+            if (question.status == QuestionStatus.dismissed &&
+                question.boundaryReason != null &&
+                question.boundaryReason!.trim().isNotEmpty) ...<Widget>[
+              const SizedBox(height: 6),
+              _StructuredCallout(
+                label: 'NEGATIVE BOUNDARY REASON',
+                text: question.boundaryReason!.trim(),
+                color: skimColors.exclude,
+                icon: Icons.block_rounded,
+              ),
+            ],
+            const SizedBox(height: 10),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Wrap(
                 spacing: 4,
                 runSpacing: 4,
                 children: <Widget>[
@@ -2100,39 +2680,44 @@ class _QuestionCard extends StatelessWidget {
                         : Icons.push_pin_outlined,
                     label: question.isPinned ? 'Unpin' : 'Pin',
                     color: question.isPinned ? skimColors.defer : null,
-                    onPressed: onTogglePin,
+                    onPressed: widget.onTogglePin,
                   ),
                   _ActionChipButton(
                     icon: Icons.edit_note_rounded,
                     label: 'Note',
-                    onPressed: onEditNote,
+                    onPressed: widget.onEditNote,
+                  ),
+                  _ActionChipButton(
+                    icon: Icons.title_rounded,
+                    label: 'Edit Title',
+                    onPressed: widget.onEditTitle,
                   ),
                   if (question.isActiveFrontier) ...<Widget>[
                     _ActionChipButton(
                       icon: Icons.tune_rounded,
                       label: 'Adjust Scores (±0.5)',
-                      onPressed: onAdjustScores,
+                      onPressed: widget.onAdjustScores,
                     ),
                     _ActionChipButton(
                       icon: Icons.call_split_rounded,
                       label: 'Split',
-                      onPressed: onSplit,
+                      onPressed: widget.onSplit,
                     ),
                     _ActionChipButton(
                       icon: Icons.merge_rounded,
                       label: 'Merge',
-                      onPressed: onMerge,
+                      onPressed: widget.onMerge,
                     ),
                     _ActionChipButton(
                       icon: Icons.block_rounded,
                       label: 'Dismiss',
-                      onPressed: onDismiss,
+                      onPressed: widget.onDismiss,
                     ),
                   ],
                   _ActionChipButton(
                     icon: Icons.forum_outlined,
                     label: 'Chat',
-                    onPressed: onAskInChat,
+                    onPressed: widget.onAskInChat,
                   ),
                   _ActionChipButton(
                     icon: Icons.content_copy_rounded,
@@ -2141,20 +2726,17 @@ class _QuestionCard extends StatelessWidget {
                   ),
                 ],
               ),
-            ],
-          ),
-          children: <Widget>[
-            Divider(color: skimColors.border),
+            ),
             if (hasLineage) ...<Widget>[
-              const SizedBox(height: 8),
+              const SizedBox(height: 10),
               _LineageChipsSection(
                 question: question,
-                questionById: questionById,
-                onJumpToQuestion: onJumpToQuestion,
+                questionById: widget.questionById,
+                labelForQuestion: widget.labelForQuestion,
+                onJumpToQuestion: widget.onJumpToQuestion,
               ),
-              const SizedBox(height: 10),
             ],
-            const SizedBox(height: 8),
+            const SizedBox(height: 10),
             if (sortedEvidence.isNotEmpty) ...<Widget>[
               Align(
                 alignment: Alignment.centerLeft,
@@ -2174,8 +2756,8 @@ class _QuestionCard extends StatelessWidget {
                 _EvidenceSpineItem(
                   item: sortedEvidence[i],
                   isLast: i == sortedEvidence.length - 1,
-                  paperById: paperById,
-                  onTapPaper: onTapPaper,
+                  paperById: widget.paperById,
+                  onTapPaper: widget.onTapPaper,
                 ),
               if (question.events.isNotEmpty) ...<Widget>[
                 const SizedBox(height: 6),
@@ -2195,8 +2777,8 @@ class _QuestionCard extends StatelessWidget {
                       _EventTimelineItem(
                         event: question.events[i],
                         isLast: i == question.events.length - 1,
-                        paperById: paperById,
-                        onTapPaper: onTapPaper,
+                        paperById: widget.paperById,
+                        onTapPaper: widget.onTapPaper,
                       ),
                   ],
                 ),
@@ -2218,8 +2800,8 @@ class _QuestionCard extends StatelessWidget {
                     _EventTimelineItem(
                       event: question.events[i],
                       isLast: i == question.events.length - 1,
-                      paperById: paperById,
-                      onTapPaper: onTapPaper,
+                      paperById: widget.paperById,
+                      onTapPaper: widget.onTapPaper,
                     ),
                 ],
               ),
@@ -2395,11 +2977,13 @@ class _LineageChipsSection extends StatelessWidget {
   const _LineageChipsSection({
     required this.question,
     required this.questionById,
+    required this.labelForQuestion,
     required this.onJumpToQuestion,
   });
 
   final ScientificQuestion question;
   final Map<String, ScientificQuestion> questionById;
+  final String Function(String id) labelForQuestion;
   final ValueChanged<ScientificQuestion> onJumpToQuestion;
 
   @override
@@ -2469,14 +3053,18 @@ class _LineageChipsSection extends StatelessWidget {
     String targetId,
   ) {
     final target = questionById[targetId];
+    final targetCode = labelForQuestion(targetId);
     final label = target != null
-        ? '${relationType.label}: ${target.questionText}'
+        ? '${relationType.label}: [$targetCode] ${target.displayTitle}'
         : '${relationType.label}: $targetId';
     return ActionChip(
       visualDensity: VisualDensity.compact,
       avatar: const Icon(Icons.account_tree_outlined, size: 14),
+      tooltip: (target != null && target.hasDistinctFullQuestion)
+          ? target.questionText
+          : null,
       label: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 280),
+        constraints: const BoxConstraints(maxWidth: 300),
         child: Text(
           label,
           maxLines: 1,
@@ -2609,15 +3197,29 @@ class _EvidenceSpineItem extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(height: 5),
-                  ActionChip(
-                    visualDensity: VisualDensity.compact,
-                    avatar: const Icon(Icons.article_outlined, size: 13),
-                    label: Text(
-                      paperLabel,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    onPressed: () => onTapPaper(item.workId),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: <Widget>[
+                      ActionChip(
+                        visualDensity: VisualDensity.compact,
+                        avatar: const Icon(Icons.article_outlined, size: 13),
+                        label: Text(
+                          paperLabel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        onPressed: () => onTapPaper(item.workId),
+                      ),
+                      if ((resolvedWork?.hasFulltextMismatch ?? false) ||
+                          (paperById[item.workId]?.hasFulltextMismatch ??
+                              false))
+                        FulltextMismatchBadge(
+                          work: resolvedWork ?? paperById[item.workId]?.work,
+                          compact: true,
+                        ),
+                    ],
                   ),
                 ],
               ),

@@ -15,6 +15,7 @@ from app.fulltext.providers import (
     OpenAccessPdfProvider,
     StorageUploadProvider,
 )
+from app.fulltext.verifier import verify_fulltext_metadata_match
 from app.models import FullTextResult
 
 logger = logging.getLogger(__name__)
@@ -49,9 +50,37 @@ class FullTextCascade:
 
             if not result.storage_path and work_id and repo is not None:
                 result = self._cache_in_storage(str(work_id), result, repo)
+            self._record_fulltext_match(work, result, repo)
             return result
 
         return FullTextResult(source="none")
+
+    def _record_fulltext_match(
+        self,
+        work: dict[str, Any],
+        result: FullTextResult,
+        repo: Any,
+    ) -> None:
+        """Persist conservative metadata verification result when supported by repo."""
+        work_id = work.get("id")
+        if not work_id or repo is None:
+            return
+        recorder = getattr(repo, "record_work_fulltext_match", None)
+        if not callable(recorder):
+            return
+        try:
+            match = verify_fulltext_metadata_match(
+                work,
+                text=result.text,
+                pdf_bytes=result.pdf_bytes,
+            )
+            recorder(str(work_id), match)
+        except Exception:
+            logger.warning(
+                "Failed to record full-text metadata match for work %s",
+                work_id,
+                exc_info=True,
+            )
 
     def _cache_in_storage(
         self,

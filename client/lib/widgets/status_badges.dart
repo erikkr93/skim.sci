@@ -377,3 +377,70 @@ class ScoreBadge extends StatelessWidget {
     );
   }
 }
+
+/// Warning indicator shown when an uploaded full-text file appears not to
+/// match the expected paper metadata.
+class FulltextMismatchBadge extends StatelessWidget {
+  const FulltextMismatchBadge({
+    super.key,
+    this.work,
+    this.match,
+    this.reason,
+    this.compact = true,
+    this.iconOnly = false,
+  });
+
+  final Work? work;
+  final FulltextMetadataMatch? match;
+  final String? reason;
+  final bool compact;
+  final bool iconOnly;
+
+  @override
+  Widget build(BuildContext context) {
+    final skimColors = SkimColors.of(context);
+    final effectiveMatch = match ?? work?.fulltextMatch;
+    final trimmedReason = reason?.trim();
+    final effectiveReason =
+        (trimmedReason != null && trimmedReason.isNotEmpty)
+            ? trimmedReason
+            : (effectiveMatch?.reason.trim() ?? '');
+
+    final String tooltipText;
+    if (effectiveMatch != null) {
+      tooltipText = effectiveMatch.tooltipMessageFor(work);
+    } else {
+      final lines = <String>['Possible wrong full-text file'];
+      if (effectiveReason.isNotEmpty) {
+        lines.add(effectiveReason);
+      }
+      if (work != null) {
+        lines.add('Expected: ${work!.title}');
+      }
+      tooltipText = lines.join('\n');
+    }
+
+    if (iconOnly) {
+      return MouseRegion(
+        cursor: SystemMouseCursors.help,
+        child: Tooltip(
+          message: tooltipText,
+          child: Icon(
+            Icons.warning_amber_rounded,
+            size: compact ? 16 : 18,
+            color: skimColors.defer,
+          ),
+        ),
+      );
+    }
+
+    return StatusPill(
+      label: 'File mismatch',
+      color: skimColors.defer,
+      icon: Icons.warning_amber_rounded,
+      compact: compact,
+      emphasized: true,
+      tooltip: tooltipText,
+    );
+  }
+}
